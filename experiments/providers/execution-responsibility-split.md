@@ -182,3 +182,142 @@ every experiment backing a cell in §3–§5:
 
 Contract/decision/environment identities needed to reproduce the result:
 TODO.
+
+Field evidence gathered so far: §9 (Tekton operational characteristics under
+sustained use — etcd load, retention, trigger-layer reliability, task-content
+failure modes — from the SSC deployment environment).
+
+## 9. Appendix — field evidence: Tekton operational characteristics under sustained use (SSC deployment)
+
+> **Status: field observations, not a decision.** Evidence gathered while
+> deploying and operating the SSC demo's Tekton layer end-to-end (analysis,
+> remediation, and test-generation flows driven by GitLab webhooks). It feeds
+> §4 (Option B), the cross-cutting rows in §2 (operational effort, blast
+> radius), and the retention/cleanup rows. It does not by itself select or
+> reject Tekton.
+
+### 9.1 Environment
+
+- OpenShift 4.20.12 (Kubernetes 1.33), 3 masters + 3 workers, etcd 3.5.24,
+  ~5 days of continuous operation, ~20 PipelineRuns (4–11 TaskRuns each)
+  across agentic analysis / remediation / test-generation pipelines.
+- OpenShift Pipelines operator v1.24.3 (Tekton Pipelines + Triggers +
+  Chains), Tekton Results API deployed, Argo CD (separate instance) watching
+  the pipeline namespace.
+- Agent-driven runs: each pipeline includes an LLM step (aider /
+  OpenAI-compatible SDK) with per-invocation timeouts (15–21 min) and
+  retry/verify loops inside Task scripts.
+
+### 9.2 etcd load under sustained use (measured + known mechanisms)
+
+Measured after ~5 days: etcd DB 153–221 MB per member (quota 8 GB), raft
+index ~9.6 M, 37 TaskRuns, 39 pods, 8 orphaned PVCs, ~1.4 k events
+cluster-wide. Healthy — but the load profile that scales badly is already
+visible, through four mechanisms:
+
+1. **Object accumulation.** Every run creates a PipelineRun + 4–11 TaskRuns
+   + pods + events (+ one PVC per run with `volumeClaimTemplate` workspaces).
+   The deployment's pruner (TektonConfig) was enabled for `pipelinerun` only
+   (`keep: 100`, daily) — **TaskRuns are not pruned by default** and
+   accumulate ~5–10× faster than runs; workspace PVCs are not pruned at all.
+   Sustained CI volume turns this into tens of thousands of CRs, growing db
+   size toward the 8 GB default quota and MVCC revision history before
+   compaction.
+2. **Status-update write amplification.** TaskRun status is rewritten on
+   every step transition; with the default `embedded-status: full`, the
+   parent PipelineRun embeds a copy of all child TaskRun statuses, so each
+   child update rewrites the (much larger) parent object too. This hot-object
+   pattern is the commonly reported etcd/API-server load source from Tekton
+   at scale; `embedded-status: minimal` is the mitigation and was not set in
+   this deployment.
+3. **Tekton Chains annotation bloat.** Chains stores signed
+   provenance/attestations as TaskRun annotations (tens of KB, base64, per
+   run). Annotations live in the object body, so every such write is a full
+   write of a large etcd key, and the bloat persists until the TaskRun is
+   pruned.
+4. **Watch fan-out.** Every status churn notifies every watcher of the CRs —
+   in this deployment both the Tekton controller and an Argo CD instance
+   watching the namespace, doubling informer traffic per update.
+
+Mitigations observed/available: pruner covering `taskrun` as well as
+`pipelinerun`; `embedded-status: minimal`; workspace PVC cleanup (cron or
+template change); Tekton Results already deployed to offload run history to
+its own postgres, enabling aggressive in-etcd pruning; periodic `etcdctl
+defrag` once db size passes ~0.5–1 GB.
+
+### 9.3 Trigger-layer reliability (webhook → PipelineRun)
+
+Failures in this layer are **silent**: a CEL interceptor filter that fails to
+compile (observed: `(\s|$)` — a single `\s` is an invalid CEL string escape)
+matches nothing, the EventListener still logs only `triggers.started` and
+returns 202 to the SCM, and no error surfaces anywhere (not in listener
+logs, not in the SCM's webhook view). Diagnosis required replaying a
+synthesized payload against the EventListener route; there is no built-in
+way to inspect the payload a listener actually received. Implication for
+Option B/C: trigger/filter definitions need compile-time validation and a
+dead-letter/observability path, or intake must bypass the interceptor layer.
+
+### 9.4 Task-content failure modes relevant to provider-owned execution
+
+Observed in the SSC tasks (all "runtime" failures of pipeline *content*,
+not of Tekton itself):
+
+- **Exit-code semantics can mask failure**: the agent task deliberately
+  tolerates non-zero agent exits and reports Succeeded while having produced
+  nothing ("Build file changes: 0"); the real error surfaced only
+  downstream. Any provider-owned option needs the provider→ATG state
+  translation to validate work products, not just exit codes.
+- **Per-task, inconsistent TLS/credential plumbing** (some tasks mount an
+  optional CA ConfigMap, others copy a bundle and run `update-ca-trust`,
+  others need explicit `GIT_SSL_CAINFO`-style env; SDK-based steps ignore
+  `SSL_CERT_FILE` entirely). The operator's cluster-CA injection into pods
+  is not uniformly consumed by images/tools.
+- **Bugs in embedded Task scripts surface only mid-run** (a bash heredoc
+  syntax error detonated after ~10 minutes of LLM work, after the branch was
+  already pushed). No linting exists between Task authoring and execution.
+- **Hardcoded timeouts in task scripts** (not params) required Task-body
+  patches to raise — and live patches of Tasks/Pipelines fight Argo CD
+  `selfHeal` unless `ignoreDifferences` is maintained per resource (a
+  recurring operational cost: array patches on `ignoreDifferences` replace,
+  not append).
+- **Debugging ergonomics**: `tkn` may be absent (runbook commands stop
+  working; fallback is raw PipelineRun YAML); TaskRun logs require resolving
+  pod + container names (`step-clone` vs taskrun `...-clone-repository`);
+  script errors reference `/tekton/scripts/script-N` line numbers that must
+  be re-mapped to the Task YAML.
+
+### 9.5 What worked well (for balance)
+
+Pipeline execution itself was dependable once inputs were correct: repeated
+end-to-end runs of 11-task analysis, remediation (agent → verify → commit →
+push → MR), and test-generation flows; task results/params plumbing through
+TriggerTemplates; in-task retry/backoff (model retries) and Argo's retry on
+the Tekton CRD install race. TaskRun/PipelineRun status and the Results API
+provide usable audit surfaces.
+
+### 9.6 Mapping to §2 concerns
+
+| §2 concern | Evidence from this appendix |
+|---|---|
+| 7 Cleanup | PVCs and TaskRuns accumulate without explicit pruner coverage (§9.2.1) |
+| 8 Retention | Chains annotations bloat retained objects; Results offload exists but must be wired to policy (§9.2.3) |
+| Cross-cutting: operational effort | Live patching vs. selfHeal; trigger-layer silent failures; per-task TLS/credential plumbing (§9.3–§9.4) |
+| Cross-cutting: blast radius | etcd pressure is cluster-global, not namespace-local: unpruned CR growth and status write amplification affect the shared control plane (§9.2) |
+| Cross-cutting: observability | No payload visibility at the trigger layer; log targeting is pod/container-name-based (§9.3, §9.4) |
+
+### 9.7 Reproduction (environment identities)
+
+- Cluster: `scc-demo` on titan90 (OpenShift 4.20.12), kubeconfig
+  `/home/kni/clusterconfigs/auth/kubeconfig_scc-demo`.
+- Tekton layer: OpenShift Pipelines operator v1.24.3 (Pipelines, Triggers,
+  Chains, Results API), namespace `tssc-app-ci`, Argo CD Applications
+  `ssc-tekton-*` in `platform-gitops`.
+- Measurement commands: `oc -n openshift-etcd exec etcd-<master>-0 -c etcd --
+  etcdctl endpoint status -w table --cluster`; `oc -n tssc-app-ci get
+  pipelinerun|taskrun|pvc --no-headers | wc -l`; pruner config via
+  `oc -n openshift-operators get tektonconfig config -o jsonpath='{.spec.pruner}'`.
+- Limitations: demo-scale volume (~20 runs over 5 days), not CI-fleet
+  volume; single cluster, single observer; etcd numbers are point-in-time,
+  not a time series. The load-growth conclusions rest on the identified
+  mechanisms plus the measured accumulation trend, not on observed etcd
+  saturation.
