@@ -224,12 +224,15 @@ visible, through four mechanisms:
    size toward the 8 GB default quota and MVCC revision history before
    compaction.
 2. **Status-update write amplification.** TaskRun status is rewritten on
-   every step transition; with the default `embedded-status: full`, the
-   parent PipelineRun embeds a copy of all child TaskRun statuses, so each
-   child update rewrites the (much larger) parent object too. This hot-object
-   pattern is the commonly reported etcd/API-server load source from Tekton
-   at scale; `embedded-status: minimal` is the mitigation and was not set in
-   this deployment.
+   every step transition. Where `embedded-status` is `full`, the parent
+   PipelineRun additionally embeds all child TaskRun statuses, so each child
+   update rewrites the (much larger) parent object too — the commonly
+   reported etcd/API-server load source from Tekton at scale. **Correction
+   after measurement (§9.8):** OpenShift Pipelines 1.24 defaults to the
+   `minimal` behavior here (PipelineRun status carries `childReferences`
+   only, no embedded TaskRun statuses), so this mechanism does NOT apply to
+   this deployment; the measured amplification comes from events, pods, and
+   CR churn instead (§9.8).
 3. **Tekton Chains annotation bloat.** Chains stores signed
    provenance/attestations as TaskRun annotations (tens of KB, base64, per
    run). Annotations live in the object body, so every such write is a full
@@ -321,3 +324,46 @@ provide usable audit surfaces.
   not a time series. The load-growth conclusions rest on the identified
   mechanisms plus the measured accumulation trend, not on observed etcd
   saturation.
+
+### 9.8 Load-test measurements (2026-11-23)
+
+Controlled load test on the same environment: 101 no-op PipelineRuns (3
+sequential `sleep` tasks each, no workspace/PVC/AI), submitted at ~3/second;
+all completed in ~8 minutes. Measurements via `etcdctl endpoint status` and
+object listing:
+
+| Metric | Baseline | During load (peak) | After (steady state) |
+|---|---|---|---|
+| etcd db size (leader) | 154.7 MB | 216.7 MB (climbing) | **219.6 MB — does not shrink** |
+| Raft write rate | idle | ~74 writes/s sustained | idle |
+| Total raft writes | — | +25.5 k for 101 runs (~250 per run) | — |
+| PipelineRuns / TaskRuns | 8 / 37 | — | +101 / +303 |
+| Pods | 39 | — | **336 completed pods lingering** |
+| Namespace events | ~few hundred | — | 6.4 k (~63 per run) |
+| Avg object size | — | — | PR 2.4 KB, TR 2.8 KB |
+
+Findings:
+
+1. **~0.6 MB sticky etcd growth per trivial run.** db size rose 64 MB and
+   stayed there after load ended and compaction ran — etcd backend size is a
+   high-water mark that only `defrag` reclaims. Sustained CI volume
+   ratchets the file upward monotonically (extrapolated ~600 MB/day at
+   1,000 runs/day, against the 8 GB default quota).
+2. **~250 raft writes per no-op run** — pure orchestration overhead (CR
+   creation, status transitions, events, leases), before any real workload
+   work.
+3. **Completed pods are the biggest retention gap.** 336 completed pods
+   (full pod specs, no requests) linger in etcd/API-server memory; nothing
+   deletes them until their TaskRun is deleted, and the deployment's pruner
+   covers `pipelinerun` only. Pods, not CRs, dominate the lingering
+   footprint.
+4. **~63 events per run** with 1 h TTL — transient but a steady write-churn
+   contributor while runs are flowing.
+5. **`embedded-status` is effectively `minimal`** in OpenShift Pipelines
+   1.24 (PipelineRun status contains `childReferences` only) — see the
+   correction in §9.2.2.
+
+Reproduction: task/pipeline `atg-load-noop` (label
+`app.kubernetes.io/part-of=atg-load-test`) in `tssc-app-ci`; submit
+PipelineRuns with `generateName: atg-load-noop-`; measure with
+`etcdctl endpoint status --cluster -w json` before/during/after.
