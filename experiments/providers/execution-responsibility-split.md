@@ -367,3 +367,54 @@ Reproduction: task/pipeline `atg-load-noop` (label
 `app.kubernetes.io/part-of=atg-load-test`) in `tssc-app-ci`; submit
 PipelineRuns with `generateName: atg-load-noop-`; measure with
 `etcdctl endpoint status --cluster -w json` before/during/after.
+
+### 9.9 Wave 2 — 500 runs with retention configured and automatic defrag observed
+
+Follow-up on §9.8 (same environment). Before the wave: wave-1 objects fully
+deleted (PR/TR/pods back to pre-test counts) — db did **not** shrink from
+deletion (222.6 MB); a manual `etcdctl defrag` reclaimed it to 145.7 MB.
+Then `taskrun` was added to the TektonConfig pruner (`keep: 100`, schedule
+temporarily `*/5 * * * *`), and 500 no-op runs were submitted.
+
+| t | db (leader) | PR | TR | pods |
+|---|---|---|---|---|
+| 0 (submit) | 145.7 MB | — | — | — |
+| +5 min | 287.6 MB | 500 | 766 | 748 |
+| +10 min | 346.2 MB | 500 | 1244 | 1189 |
+| +15 min | 380.1 MB | 496 | 1290 | 1327 |
+| +20 min | 381.0 MB | 445 | **409** | 448 |
+| +25 min | 382.9 MB | 408 | 306 | 323 |
+| +30 min | **193.4 MB** | 311 | 214 | 216 |
+| +35 min | 202.5 MB | 213 | 168 | 170 |
+| steady state | 202.5 MB | **100** | **85** | **87** |
+
+Findings:
+
+1. **Retention works once `taskrun` is covered.** The pruner's sawtooth is
+   clearly visible (TR 1290 → 409 → … → 85); deleting a TaskRun garbage-
+   collects its completed pod via ownerReference, so the pod footprint
+   tracks TaskRuns down automatically. Wave 1 (pruner covering
+   `pipelinerun` only) left 303 TaskRuns + 336 completed pods lingering
+   indefinitely; wave 2 converges to ~100/85/87.
+2. **The pruner cannot keep up during sustained submission** (~3 runs/s):
+   objects still peaked at ~1.3 k TaskRuns / ~1.3 k pods before the first
+   effective cycle. Pruner cadence must be sized to submission rate, or the
+   peak footprint (and the etcd high-water mark it drives) still spikes.
+3. **OpenShift's etcd operator defragments automatically.** At the wave-2
+   peak the db dropped 383 → 193 MB with no manual action; the etcd member
+   log records `starting defragment` via the maintenance API at 14:39.
+   This qualifies §9.8.1: the high-water ratchet is real between defrags,
+   but on OpenShift the operator reclaims it without operator intervention
+   (defrag events are visible in the etcd member log, not the operator's).
+4. **~0.47 MB db growth per run** at the 500-run scale (145.7 → ~383 peak),
+   consistent with wave 1's ~0.6 MB/run.
+5. Retention side effect worth knowing: an aggressive pruner also deletes
+   *historical* demo runs (the 8 pre-test PipelineRuns were swept; run
+   outputs — MRs, issues, images — live outside Tekton and were unaffected).
+   If run history matters, Tekton Results must be the retention layer and
+   in-etcd pruning can stay aggressive.
+
+Reproduction: identical to §9.8, with TektonConfig
+`spec.pruner.resources: ["pipelinerun","taskrun"]` and a shortened schedule.
+All load-test objects and the `atg-load-noop` task/pipeline were removed
+afterwards; pruner restored to `0 8 * * *` with taskrun coverage kept.
