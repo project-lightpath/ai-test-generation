@@ -418,3 +418,46 @@ Reproduction: identical to §9.8, with TektonConfig
 `spec.pruner.resources: ["pipelinerun","taskrun"]` and a shortened schedule.
 All load-test objects and the `atg-load-noop` task/pipeline were removed
 afterwards; pruner restored to `0 8 * * *` with taskrun coverage kept.
+
+### 9.10 Wave 3 — 1,000 runs without active pruning (daily schedule)
+
+Same fixtures and submission rate (~2.6 runs/s; 1,000 submitted over
+6.5 min — `oc create` round-trips slow under load). Pruner left at the
+daily `0 8 * * *` schedule, so this wave measures pure accumulation.
+
+| t | db (leader) | PR | TR | pods |
+|---|---|---|---|---|
+| 0 (baseline) | 205.9 MB | 0 | 0 | 2 |
+| +10 min | 318.5 MB | 1000 | 919 | 862 |
+| +20 min | 368.6 MB | 1000 | 2063 | 1718 |
+| +40 min (drained) | 444.0 MB | 1000 | 3000 | 3000 |
+| +60 min (idle) | 447.3 MB | 1000 | 3000 | 3000 |
+| +70 min | 459.7 MB | 1000 | 3000 | 3000 |
+| +75 min | **598.0 MB** | 1000 | 3000 | 3000 |
+| +80 min | 612.2 MB | 1000 | 3000 | 3000 |
+| +85 min | **290.5 MB** | 1000 | 3000 | 3000 |
+
+998/1000 runs Succeeded (2 transient failures, 0.2%). Findings:
+
+1. **Per-run transient db growth without pruning is ~0.24 MB** (205.9 →
+   444 MB for 1,000 runs) — *lower* than the ~0.5 MB/run of waves 1–2.
+   With no pruning during load, each object is written fewer times (no
+   delete/GC churn), so aggressive pruning during a load burst actually
+   *increases* peak write pressure while bounding the retained footprint.
+2. **Everything lingers without pruning**: 3,000 TaskRuns + 3,000
+   completed pods sit in etcd/API-server memory indefinitely (daily
+   pruner would eventually cap PipelineRuns at 100, but only at 08:00).
+3. **A second unprompted auto-defrag.** db crept to ~460 MB while fully
+   idle post-completion, jumped to 612 MB (bbolt page churn / scheduled
+   compaction window), then dropped to 290.5 MB — the etcd member log
+   shows one `starting defragment` in the window. Retained footprint of
+   the full 1,000-run wave after defrag: **~85 MB (~0.085 MB/run)** —
+   the difference between transient revision history and live objects.
+4. Peak db 612 MB was ~3x baseline but nowhere near the 8 GB quota;
+   extrapolated, a no-pruning CI day of ~10k small runs would reach
+   ~2.5 GB steady — uncomfortable but survivable; the pod/CR API-server
+   memory footprint (13k objects) is the sharper constraint.
+
+Reproduction: identical to §9.8 with the pruner on its daily schedule.
+Artifacts removed afterwards (see §9.9 note on historical-run sweeping —
+this cleanup again deleted all load-test objects).
