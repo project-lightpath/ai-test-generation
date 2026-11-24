@@ -124,6 +124,94 @@ which).
 - Supporting components required: TODO
 - Trade-offs, limitations, evidence: TODO
 
+### 4.1 Provider candidates beyond Tekton
+
+Candidate survey for Option B/C, evaluated against the §2 concerns and the
+§9 field evidence. Survey only — selection happens in §6.
+
+**Plain Kubernetes Jobs + thin ATG controller.** The ATG service creates
+`batch/v1 Jobs` directly and owns all run state in its own journal. Run
+events stay where `expected_revision` CAS is enforced — no provider-state
+translation. Smallest etcd footprint (one Job + one Pod per worker, zero
+new CRDs, per §9 roughly a quarter of the object churn Tekton produces);
+no trigger layer to fail silently. Cost: retries, cancellation, timeouts,
+and reconciliation are built by hand — exactly the ownership question this
+spike exists to answer. Ops burden lowest, engineering burden highest.
+
+**Argo Workflows (+ direct webhook receiver; Argo Events optional).** Most
+direct like-for-like replacement; Argo CD already runs on the reference
+environment. Retention is built into the CR (`workflowHistory.limit`,
+`ttlStrategy`) — directly addresses the biggest measured §9 gap (lingering
+TaskRuns/pods; no separate pruner to misconfigure), and the TTL controller
+garbage-collects pods with the workflow. One CR per run instead of four.
+Artifacts are first-class (object store), mapping well to versioned
+artifact handoffs. Caveat: Argo Events has its own sensor/filter layer
+with the same class of silent-failure risk as the Tekton CEL case (§9.3);
+intake should be an ATG API or small webhook receiver that submits
+Workflows, not the event engine. Ops: one additional controller.
+
+**GitLab CI (present in the SSC environment).** The trigger layer is the
+product — comment-to-pipeline is native, eliminating the entire §9.3
+failure category. Runners are containers; isolation comparable. But run
+state lives in GitLab (its DB, its UI), the ATG contract would be webhook
+glue against GitLab's pipeline model, and checkpoint/review/CAS would all
+be indirection. Weakest fit for the FLPATH-5051 contract-preservation
+objective. Reasonable for an SSC-shaped demo; wrong shape for the ATG
+service.
+
+**Ansible automation (AAP / AWX controller + Execution Environments).**
+Execution model: playbooks run inside EE containers launched by a
+controller cluster; job records live in the controller's own database, not
+etcd — which incidentally removes the control-plane accumulation problem
+measured in §9 entirely (pods still exist; CRs do not). Strengths: native
+webhook receivers on job templates (no CEL); Event-Driven Ansible provides
+a YAML rulebook trigger layer (simpler to lint than CEL expressions, though
+it has its own silent-failure modes); built-in job retention/cleanup
+schedules; EE containers give the same untrusted-code isolation story; task
+idempotency is a first-class design principle, aligning with the spike's
+idempotent-retry constraint; Red Hat supported. Weaknesses: playbook YAML
+is an indirection layer between ATG contracts and execution (the exact
+wrapper friction that hurt in the §9.4 Tekton experience — a bash bug in a
+Task script becomes a playbook bug in an EE); state translation from
+controller job records to ATG run events is still needed; per-run latency
+and EE image weight are worse than a Job or a Workflow step; controller is
+a clustered service with its own ops (and AAP licensing, or AWX without
+support). Best fit is Day-0/Day-2 automation around the platform; a
+plausible but awkward fit for per-run Execute-stage work.
+
+**Temporal (durable execution engine).** Conceptually the closest match to
+the §1 hard constraints: workflows are event-sourced with replay (nearly
+the same model as the ATG append-only journal with idempotent replay);
+retries, cancellation signals, and human-review-as-a-long-running-workflow
+(signals/timers) are primitive operations. Workers execute activities as
+containers. Costs: a new clustered service (server + database), a
+programming-model commitment (Go/Java/Python SDK), and Temporal's own
+history must not leak into or duplicate the ATG journal — effectively
+"Option A with a framework."
+
+Also considered and set aside: Concourse (stalled community; no advantage
+over Argo Workflows), Jenkins/Jenkins X (ops burden and plugin surface),
+Airflow/Prefect/Dagster (scheduling-first data orchestrators; wrong
+primitives for untrusted generated-code execution).
+
+| Concern (§2 / §9 evidence) | Jobs+controller | Argo Workflows | GitLab CI | Ansible (AAP/AWX) | Temporal |
+|---|---|---|---|---|---|
+| Run-state ownership | ATG owns (best) | provider | GitLab | controller DB | Temporal (duplication risk) |
+| etcd/control-plane accumulation (§9.2, §9.8–9.10) | minimal | low (built-in TTL) | GitLab-managed | **none (own DB)** | external DB |
+| Trigger-layer risk (§9.3) | none (API intake) | same class as Tekton | **native** | native receivers; EDA rules | none (API intake) |
+| Retries / cancellation / reconciliation | build by hand | built-in | built-in | playbook-level | **best-in-class** |
+| Retention built in | no (manual) | **yes** | GitLab policy | **yes (cleanup schedules)** | history in DB |
+| Untrusted-code isolation | container | container | container | container (EE) | container (activity) |
+| New ops on cluster | **none** | one controller | runner fleet | controller cluster (+license) | server + DB |
+| Contract fit (FLPATH-5051) | **best** | good | weak | weak-medium (playbook indirection) | good if wrapped |
+
+Read of the survey (not a decision): the strongest candidates are a thin
+controller over plain Jobs (full state control, zero platform additions —
+the §9 evidence says the Kube-native primitives were never the problem,
+the wrapper was) and Argo Workflows (proven engine with retention that
+does not need a spike to configure). Tekton's remaining edges are
+ecosystem (Chains signing, Results API) and already-deployed status.
+
 ## 5. Option C — hybrid
 
 A thin ATG-side intake/reconciliation controller launches and monitors
