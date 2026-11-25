@@ -226,32 +226,63 @@ FLPATH-5018 candidate shape: thin controller + Tekton `PipelineRun`s.)
 
 ## 6. Comparison matrix and Tekton verdict
 
-| Concern (§2) | A: service-owned | B: provider-owned | C: hybrid |
+Filled from the §9 evidence (waves 1–5 and the §9.13 functional ports);
+every cell cites its backing section. "Jobs" below means plain
+`batch/v1 Jobs` as the execution primitive.
+
+| Concern (§2) | A: service-owned (Jobs) | B: provider-owned (Tekton/Argo/AWX) | C: hybrid (ATG controller + Jobs; Argo for DAGs) |
 |---|---|---|---|
-| Run/stage state | TODO | TODO | TODO |
-| Artifact handoffs | TODO | TODO | TODO |
-| Retries | TODO | TODO | TODO |
-| Cancellation | TODO | TODO | TODO |
-| Stale-input detection | TODO | TODO | TODO |
-| Reconciliation | TODO | TODO | TODO |
-| Cleanup | TODO | TODO | TODO |
-| Retention | TODO | TODO | TODO |
-| Credentials | TODO | TODO | TODO |
-| Workspace isolation | TODO | TODO | TODO |
-| Resource limits | TODO | TODO | TODO |
+| Run/stage state | **ATG owns the journal; CAS enforced where state lives; no translation** (§9.11: Jobs have no state of their own) | provider state must be translated into ATG events; provider state can be wrong (§9.11: 3 Argo workflows stuck Running forever) | **same as A** — controller verifies terminal state itself, never trusts provider phase |
+| Artifact handoffs | object store + digests recorded by ATG workers | engine artifact plumbing (Argo artifacts, Tekton workspaces) | object store for artifacts; Jobs receive input refs, not engine-managed workspaces |
+| Retries | ATG decides retry vs. `retry_requested` vs. terminal; idempotency from contract (§1) | engine retry semantics mask agent failure (§9.4 exit-code masking) | **ATG owns retry decisions**; Job `backoffLimit: 0` — the engine never retries on its own |
+| Cancellation | delete the Job; observable as a run event | engine cancellation paths vary; Tekton timeout cancels finally-tasks (§9 known edges) | delete the Job; ATG records the terminal event |
+| Stale-input detection | ATG compares input digests at execution admission | not offered by any measured engine | **ATG-owned** at intake and before each stage |
+| Reconciliation | ATG controller compares desired vs. actual Jobs — small, testable surface | engines reconcile their own objects, not ATG truth (§9.11 stuck-Running gap) | **ATG-owned**; Argo used only where its DAG value justifies the phase-verification burden |
+| Cleanup | `ttlSecondsAfterFinished` per Job (§9.11 correction: built-in) | Tekton needs a correctly-configured pruner (§9.2/§9.9 misconfig gap); Argo needs opt-in `podGC` (verified §9.11); AWX built-in (§9.12) | TTL on Jobs; `ttlStrategy`+`podGC` if Argo is used |
+| Retention | TTL + ATG journal is the record | Tekton Results exists but must be wired to policy (§9.2.1) | **ATG journal is the retention layer**; engine objects are ephemeral |
+| Credentials | injected into the worker pod by ATG; one mechanism, one place | per-task/per-template plumbing, inconsistent across tasks (§9.4, §9.13) | single ATG injection mechanism (the §9.13 ports show the per-engine cost of alternatives) |
+| Workspace isolation | one Job per worker; k8s namespace + SCC isolation; no shared PVC between base/candidate | engine workspaces often shared-PVC based (§9.13 ports) | per-run ephemeral workspace; no cross-run volume sharing |
+| Resource limits | set on the Job spec by ATG from contract limits | engine-level or omitted (§9.2: request-saturation incident) | **ATG sets requests/limits explicitly** — the §9.2 incident showed omitted requests are the failure mode |
 
-**Tekton verdict (required by acceptance criteria):** TODO — selected /
-optional / rejected for the MVP, with reasoning.
+**Tekton verdict (required by acceptance criteria): OPTIONAL — not
+selected for the ATG service MVP; retained for the SSC demo.** Reasoning:
+Tekton executed the full demo faithfully and its stock controller was the
+most resilient under burst (1,000 concurrent runs, §9.10), but it carries
+the heaviest per-run control-plane cost measured (0.24–0.6 MB and ~250
+raft writes per trivial run vs ~15 KB / ~34 writes for Jobs, §9.8–§9.11),
+its trigger layer has a silent-failure mode (CEL, §9.3), its task-content
+failure modes consumed most of the deployment effort (§9.4), and its
+state must still be translated into ATG run events. The SSC demo keeps
+Tekton (already deployed, Chains signing, Results installed); the ATG
+service does not adopt it.
 
-**Recommendation:** TODO — the selected split, required supporting
-components, and implementation follow-up for TG-6 (FLPATH-5048), without
-changing ATG contract semantics.
+**Recommendation (proposed, pending §7 review): Option C — hybrid, with
+plain Kubernetes Jobs as the execution primitive.** A thin ATG
+intake/reconciliation controller owns the run journal, enforces
+`expected_revision` CAS, performs stale-input checks, decides retries and
+cancellation, and launches `batch/v1 Jobs` (backoffLimit 0,
+`ttlSecondsAfterFinished`, explicit resource requests) for stage
+execution. Intake is the ATG API (or the ~90-line receiver pattern
+validated in §9.13: token-validated, plain-HTTP, no CEL). Argo Workflows
+is the sanctioned optional engine for genuinely multi-step DAG
+execution — proven by the §9.13 functional port — with the documented
+caveats: parallelism must be sized to node capacity (§9.11), per-step
+pods are 2–3 containers, and ATG must verify terminal state itself
+rather than trust Workflow phase. AWX is not recommended for the
+Execute stage (playbook/EE indirection, §9.12–§9.13) though its trigger
+and retention story is the cleanest measured. Implementation follow-up
+for TG-6 (FLPATH-5048): build the controller and Job launcher against
+the existing contracts — no contract changes are required by this
+recommendation.
 
 ## 7. Review and decision record
 
-- Reviewed by: TODO
-- Date: TODO
-- Outcome: TODO (draft / reviewed / superseded)
+- Reviewed by: **PROPOSED — not yet reviewed**
+- Date: 2026-11-25 (proposal)
+- Outcome: **draft** — §6 verdict and recommendation proposed from the
+  §9 evidence (field deployment, five load waves, two functional ports,
+  three interim conclusions corrected by measurement). Requires review
+  per this section before TG-6 (FLPATH-5048) proceeds on it.
 
 ## 8. Reproduction and evidence
 
