@@ -684,3 +684,80 @@ all candidates measured.
 Artifacts: AWX instance retained in namespace `awx` (admin credentials in
 secret `awx-admin-password`); job template `atg-load-noop` (id 9) with its
 GitLab webhook; playbook on branch `awx-spike` of the app repository.
+
+### 9.13 Functional ports — the /generate-tests flow on Argo Workflows and AWX
+
+The waves in §9.8–§9.12 measured platform behavior with no-op workloads.
+This section records **functional ports** of the demo's real
+`/generate-tests` flow (clone the GitLab repo through the self-signed-CA
+intranet → `mvn package` via Artifactory → aider agent generates JUnit
+tests → `mvn package` verify → push branch → open MR), wired into the
+**real GitLab webhook** so the UX matches the Tekton original: a comment
+on an issue.
+
+**Argo Workflows port** (v4.1.6, namespace `argo`):
+- `WorkflowTemplate atg-generate-tests`: five step templates (clone /
+  mvn / generate / verify / push-mr), all on the same
+  `ai-agent-maven-aider` image as Tekton; secrets and ConfigMaps copied
+  from `tssc-app-ci` (maven-settings, scm-clone-basic-auth,
+  ai-agent-config, ai-agent-secret, agent-skills CM, trusted-ca); RWX
+  PVC workspace (steps are separate pods).
+- Trigger: a ~90-line stdlib-Python webhook receiver (Deployment +
+  Route + minimal RBAC: create workflows only) registered as a second
+  GitLab project webhook; it validates `X-Gitlab-Token`, filters on the
+  exact `/generate-tests-argo` note, and submits a Workflow via the
+  service-account token. No CEL anywhere; failures are plain HTTP codes
+  and receiver logs.
+- Result: end-to-end **Succeeded in 4m51s** (manual) and ~15 min
+  (webhook-driven), producing MR !4 / MR !5 with AI-generated test
+  classes (3 files, ~300 lines).
+
+**AWX port** (24.6.1, namespace `awx`):
+- Custom execution environment `quay.../tssc/awx-ee-aider:v2` — awx-ee
+  base + java-17/maven/aider-chat + the cluster router CA **baked into
+  the image** (EE pods cannot mount ConfigMaps; `update-ca-trust` in the
+  build). Built with a one-off buildah pod, pushed to the demo Quay,
+  registered in AWX with a Container Registry credential.
+- Credentials via a custom AWX credential type with **env injectors**
+  (SCM/AI/Artifactory values injected as environment variables into the
+  job). Two AWX-specific traps found: multiline env injection silently
+  delivers empty values (the maven settings.xml had to be generated in
+  the playbook from single-line user/password fields instead), and a
+  credential type's injectors cannot be patched while credentials of
+  that type exist (delete credential → patch type → recreate).
+- Playbook `atg-generate.yml` on branch `awx-spike-2` (with the agent
+  skill committed alongside): the **first playbook task is the command
+  filter** (`meta: end_host` unless the note is exactly
+  `/generate-tests-awx`) — trigger filtering moves from the interceptor
+  layer into the job itself.
+- Trigger: AWX's native GitLab webhook receiver (auth via
+  `X-Gitlab-Token` header), registered as a third GitLab project
+  webhook. Zero custom intake code.
+- Result: end-to-end **successful in ~3.5 min**, producing MR !6 with
+  AI-generated test classes (2 files, ~210 lines).
+
+**Comparative observations (functional, not just platform):**
+
+| | Tekton (original) | Argo Workflows port | AWX port |
+|---|---|---|---|
+| Trigger layer | CEL interceptor (silent-failure mode, §9.3) | custom receiver (~90 lines, plain HTTP errors) | **native receiver; filter lives in the playbook** |
+| Credential/CA plumbing | per-task mounts + env, inconsistent (§9.4) | per-template volume mounts (declared once at spec level) | **credential-type env injection; CA baked into EE image** |
+| Steps run in | one pod per task, shared PVC | one pod per step, shared PVC | **one EE pod for the whole job** |
+| Agent/tool image | shared with Tekton tasks | same image reused | **custom EE build required** (build+push+registry credential) |
+| End-to-end wall time | ~10 min | ~5-15 min | **~3.5 min** |
+| Output | MR with tests | MR !4/!5 with tests (plus aider cache files — the port commits them; the Tekton task excludes them) | MR !6 with tests (same wart) |
+
+Both ports reproduce the demo flow faithfully, including the failure
+modes that belong to the *content* (aider latency, model choice) rather
+than the engine. The porting effort itself is the finding: the Argo
+port is mostly re-declaring the same containers/mounts in Workflow
+syntax plus a small receiver; the AWX port requires an image build, a
+credential-type design, and moves filtering into the playbook —
+confirming §4.1's "playbook/EE indirection" cost — while giving the
+cleanest trigger story of the three.
+
+Artifacts retained: WorkflowTemplate `atg-generate-tests` and receiver
+`atg-receiver` (namespace `argo`); AWX JT `atg-generate-tests-awx`
+(id 11), EE `awx-ee-aider`, credential type "ATG Demo Secrets"; GitLab
+webhooks 3 (Argo receiver) and 4 (AWX receiver); playbook on branch
+`awx-spike-2`.
