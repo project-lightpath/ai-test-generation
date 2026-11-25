@@ -623,3 +623,64 @@ no external pruner. The §4.1 retention claim holds as written.
 All wave artifacts removed; the Argo Workflows installation (tuned
 controller, `atg-load-wf` RBAC) was left in namespace `argo` for further
 spike work.
+
+### 9.12 Wave 5 — AWX (Ansible) controller on the same cluster
+
+AWX 24.6.1 via awx-operator 2.19.1 (note: 2.19.1, mid-2024, is the newest
+operator release — the release cadence has slowed), installed in namespace
+`awx` with minimal resource requests on every component.
+
+**Install experience (OpenShift-specific friction, all resolved):**
+- The operator's kube-rbac-proxy sidecar pulls from gcr.io, which the
+  cluster egress policy blocks — the sidecar must be removed (careful:
+  it is container index 0, not 1, in the rendered manifest).
+- CRD fields such as `extra_volumes`, `task_extra_env`,
+  `ee_extra_volume_mounts` are **YAML-in-string** (block scalars), not
+  arrays, in this operator version.
+- The by-now-familiar router-CA trust gap hit project git sync; the CA
+  must be mounted and `GIT_SSL_CAINFO` set in **both** the task and the
+  EE containers (`task_extra_env` and `ee_extra_env`) — project sync runs
+  in the EE.
+- Webhook authentication is the `X-Gitlab-Token` header (compared against
+  the template's webhook key), not a query parameter — a `?key=` attempt
+  is an anonymous 403.
+- A project-scoped GitLab bot token cannot create new repositories; the
+  test playbook was committed to a dedicated branch of the existing app
+  repository.
+
+**Load wave: 100 jobs fired through the native GitLab webhook** (plus the
+1 smoke-test job; playbook = one sleep-3 task, `allow_simultaneous` on):
+
+| Metric | Result |
+|---|---|
+| Jobs | **101/101 successful** |
+| Wall time | ~2.5 min for all 100 (high concurrency; ~62 s per job incl. EE startup) |
+| etcd db growth | **0 MB (236.9 MB flat)** |
+| EE pods | created per job (`automation-job-N`), **auto-deleted after completion** |
+| Job records | in AWX postgres, not etcd |
+| Retention | **built-in weekly cleanup schedules**, zero configuration |
+
+Comparison with the earlier waves: Tekton costs 0.24–0.6 MB and ~250 etcd
+writes per run and lingers until pruned; plain Jobs cost ~15 KB/pod and
+linger; Argo cost ~0.5 MB/run in a degraded run and lingers without
+opt-in TTL/podGC. AWX's per-run control-plane cost in etcd measured
+**zero** (job state in its own database; EE pods transient and
+self-cleaning). The costs move instead to: a standing controller stack
+(web + task + redis + postgres + operator ≈ 6 pods), ~62 s per trivial
+job (EE startup dominates vs ~12–35 min-equivalent drain times being
+*worse* only in aggregate), and the playbook/EE indirection layer
+documented in §4.1.
+
+Caveats for the verdict: the AWX job model (playbook runs against an
+inventory) does not map to "execute untrusted generated code and capture
+structured evidence" without the same wrapper-translation cost that hurt
+Tekton; reconciliation of failed webhooks and jobs is AWX-internal (not
+observable in Kubernetes state); and the operator's slowed release
+cadence is itself a platform risk. What the wave does establish: the
+trigger layer is native and reliable (no CEL equivalent), the retention
+story is zero-config, and the control-plane footprint is the smallest of
+all candidates measured.
+
+Artifacts: AWX instance retained in namespace `awx` (admin credentials in
+secret `awx-admin-password`); job template `atg-load-noop` (id 9) with its
+GitLab webhook; playbook on branch `awx-spike` of the app repository.
