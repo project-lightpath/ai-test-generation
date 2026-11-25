@@ -579,9 +579,17 @@ wave (same 3-sequential-step shape) hit three walls in sequence:
 
 1. **Controller rate-limiter collapse** on stock settings: the default
    kubeclient QPS starved (`client rate limiter Wait returned an error`),
-   workflows flipping to Error. Required `--kubeclient-qps=100
-   --kubeclient-burst=200`. Tekton's controller absorbed 1,000 concurrent
-   runs on default operator settings; stock Argo did not survive 500.
+   workflows flipping to Error. **Correction (post-hoc):** the attempted
+   remedy of `--kubeclient-qps/--kubeclient-burst` flags is INVALID on
+   v4.1.6 — the flags do not exist, and adding them makes the binary print
+   usage and exit (the deployment then crashloops behind the still-running
+   old ReplicaSet, which masks the failure). What actually recovered
+   throughput was lowering controller `parallelism` to 25 via the config
+   map, which the running controller hot-reloads. The observation stands —
+   Tekton's controller absorbed 1,000 concurrent runs on default operator
+   settings while stock Argo collapsed at 500 — but the fix is parallelism
+   capping, not client QPS flags (which may not exist in this release at
+   all).
 2. **API-server timeouts** under churn (`oc get pods` timing out).
 3. **Node runtime saturation**: `CreateContainerError: context deadline
    exceeded` from kubelet — Argo pods carry 2–3 containers per step
