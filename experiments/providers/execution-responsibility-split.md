@@ -200,7 +200,7 @@ primitives for untrusted generated-code execution).
 | etcd/control-plane accumulation (§9.2, §9.8–9.10) | minimal | low (built-in TTL) | GitLab-managed | **none (own DB)** | external DB |
 | Trigger-layer risk (§9.3) | none (API intake) | same class as Tekton | **native** | native receivers; EDA rules | none (API intake) |
 | Retries / cancellation / reconciliation | build by hand | built-in | built-in | playbook-level | **best-in-class** |
-| Retention built in | no (manual) | **yes** | GitLab policy | **yes (cleanup schedules)** | history in DB |
+| Retention built in | yes, opt-in (`ttlSecondsAfterFinished`) | **yes** | GitLab policy | **yes (cleanup schedules)** | history in DB |
 | Untrusted-code isolation | container | container | container | container (EE) | container (activity) |
 | New ops on cluster | **none** | one controller | runner fleet | controller cluster (+license) | server + DB |
 | Contract fit (FLPATH-5051) | **best** | good | weak | weak-medium (playbook indirection) | good if wrapped |
@@ -549,3 +549,69 @@ daily `0 8 * * *` schedule, so this wave measures pure accumulation.
 Reproduction: identical to §9.8 with the pruner on its daily schedule.
 Artifacts removed afterwards (see §9.9 note on historical-run sweeping —
 this cleanup again deleted all load-test objects).
+
+### 9.11 Wave 4 — plain Jobs and Argo Workflows (comparative)
+
+Two further waves on the same environment to compare the §4.1 candidates
+against the Tekton baselines (§9.8–§9.10).
+
+**Jobs wave: 1,499 `batch/v1 Jobs`** (one sleep-3 pod each — structurally
+equivalent to the Tekton 500-run wave's 1,500 TaskRun/pod work units),
+submitted at the same rate, no TTL set:
+
+| Metric | Tekton (per work unit) | Jobs (per work unit) |
+|---|---|---|
+| etcd writes | ~83/pod | **~34/pod** (~2.4x fewer) |
+| db growth | ~80–160 KB/pod | **~15 KB/pod** (~6–10x less) |
+| Drain time (equivalent work) | ~35 min | **~12 min** |
+
+Transient db growth for the whole 1,499-Job wave was +22.8 MB; a further
+automatic etcd defrag then took the db *below* the pre-wave baseline. This
+quantifies the "wrapper tax": Tekton's CR orchestration costs roughly 2–3x
+the etcd writes and an order of magnitude more db bytes per unit of work
+than plain Jobs. Correction applied to the §4.1 table: Jobs *do* have
+built-in retention via the TTL controller (`ttlSecondsAfterCompletion`),
+opt-in per Job.
+
+**Argo Workflows v4.1.6** (namespace install; CRDs required server-side
+apply — client-side apply exceeds the 256 KB annotation limit). A 500-work
+wave (same 3-sequential-step shape) hit three walls in sequence:
+
+1. **Controller rate-limiter collapse** on stock settings: the default
+   kubeclient QPS starved (`client rate limiter Wait returned an error`),
+   workflows flipping to Error. Required `--kubeclient-qps=100
+   --kubeclient-burst=200`. Tekton's controller absorbed 1,000 concurrent
+   runs on default operator settings; stock Argo did not survive 500.
+2. **API-server timeouts** under churn (`oc get pods` timing out).
+3. **Node runtime saturation**: `CreateContainerError: context deadline
+   exceeded` from kubelet — Argo pods carry 2–3 containers per step
+   (init + wait sidecar + main) vs Tekton's 1, and the parallelism=100
+   create-burst overwhelmed the container runtime. Lowered to
+   parallelism=25, after which the controller drained ~37 workflows/min.
+
+Outcome: 479/491 Succeeded (97.6%), 9 Failed, **3 stuck in Running
+forever** — pods that died in the saturation window were never reconciled
+by the controller (maps to §2 row 6, reconciliation: someone must own
+re-submission). Avg workflow CR size 4.8 KB (vs Tekton's PR 2.4 KB + 3 x
+TR 2.8 KB — fewer but bigger objects). db growth ~0.47 MB/workflow,
+comparable to Tekton per-run in this (degraded, retry-laden) run; the
+clean-throughput period suggests lower steady-state cost. 1,457 pods
+lingered with no TTL set.
+
+**Built-in retention verified**: a 20-workflow batch with
+`ttlStrategy.secondsAfterCompletion: 120` and `podGC.deleteDelayDuration:
+60s` — every workflow and pod vanished within ~2–4 minutes of completion,
+no external pruner. The §4.1 retention claim holds as written.
+
+| | Tekton | Jobs+controller | Argo Workflows |
+|---|---|---|---|
+| Stock-config burst survival (500) | yes | n/a (no controller) | **no — needs QPS + parallelism tuning** |
+| etcd writes / work unit | ~83/pod | **~34/pod** | not cleanly measurable (degraded run) |
+| db growth / run | 0.24–0.6 MB | **~0.015 MB** (per pod) | ~0.47 MB (degraded) |
+| Stuck runs without reconciliation | no (observed) | n/a | **yes — 3/491 stuck Running** |
+| Retention | pruner (misconfigurable, §9.2) | TTL, opt-in per Job | **ttlStrategy + podGC, verified** |
+| Per-step pod overhead | 1 container | 1 container | **2–3 containers** |
+
+All wave artifacts removed; the Argo Workflows installation (tuned
+controller, `atg-load-wf` RBAC) was left in namespace `argo` for further
+spike work.
