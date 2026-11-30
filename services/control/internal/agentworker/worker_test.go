@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -45,7 +46,7 @@ const fixturePolicy = `{
   "network_policy": "public-egress-development"
 }`
 
-const fixtureProbe = `{"schema_version":"1","worker_version":"0.6.0","python_version":"3.12.9","model_calls_allowed":false,"live_integration":"not_verified","harnesses":{"pydantic_ai":{"installed":true,"version":"2.68.0","expected_version":"2.68.0","live_supported":true},"aider":{"installed":false,"version":null,"expected_version":"0.86.2","live_supported":false,"limitation":"hard_request_token_and_shell_safety_limits_unverified"}}}`
+const fixtureProbe = `{"schema_version":"1","worker_version":"0.8.0","python_version":"3.12.9","model_calls_allowed":false,"live_integration":"not_verified","harnesses":{"pydantic_ai":{"installed":true,"version":"2.68.0","expected_version":"2.68.0","live_supported":true},"aider":{"installed":false,"version":null,"expected_version":"0.86.2","live_supported":false,"limitation":"hard_request_token_and_shell_safety_limits_unverified"}}}`
 
 func repositoryAsset(t *testing.T, parts ...string) string {
 	t.Helper()
@@ -177,7 +178,7 @@ func (f *fakeEngine) command(_ context.Context, input []byte, _ int64, args ...s
 		if harness == "" {
 			harness = "pydantic_ai"
 		}
-		return []byte(`[{"Id":"` + f.image + `","Config":{"Labels":{"io.lightpath.atg.worker":"generation-v6","io.lightpath.atg.harness":"` + harness + `"}}}]`), nil
+		return []byte(`[{"Id":"` + f.image + `","Config":{"Labels":{"io.lightpath.atg.worker":"generation-v8","io.lightpath.atg.harness":"` + harness + `"}}}]`), nil
 	case "run":
 		if f.probeOverride != nil {
 			return bytes.Clone(f.probeOverride), nil
@@ -335,7 +336,7 @@ func fixtureResult(task Task, raw []byte) Result {
 		output = Code{Summary: "Proposed test", Files: []localworker.TestFile{{Path: generatedPath, Content: "package example;\nclass GeneratedTest { void reviewed() {} }\n"}}, SuggestedTestIDs: []string{"example.GeneratedTest#modelSuggested"}, Limitations: []string{}}
 	}
 	outputRaw, _ := json.Marshal(output)
-	return Result{SchemaVersion: "1", JobID: task.JobID, RunID: task.RunID, Attempt: task.Attempt, Phase: task.Phase, RequestDigest: artifact.Digest(raw), SourceCommit: task.Source.Commit, ProfileDigest: task.ProfileDigest, PolicyDigest: task.PolicyDigest, Harness: task.Harness, Model: task.Model, Status: "completed", Output: outputRaw, Usage: &Usage{}, Versions: map[string]string{"worker": "0.6.0", "python": "3.12.9", "live_integration": "not_verified"}}
+	return Result{SchemaVersion: "1", JobID: task.JobID, RunID: task.RunID, Attempt: task.Attempt, Phase: task.Phase, RequestDigest: artifact.Digest(raw), SourceCommit: task.Source.Commit, ProfileDigest: task.ProfileDigest, PolicyDigest: task.PolicyDigest, Harness: task.Harness, Model: task.Model, Status: "completed", Output: outputRaw, Usage: &Usage{}, Versions: map[string]string{"worker": "0.8.0", "python": "3.12.9", "live_integration": "not_verified"}}
 }
 
 func tarBytes(t *testing.T, files map[string][]byte) []byte {
@@ -449,12 +450,12 @@ func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	}
 	r.ReconcileOnly = true
 	again, err := w.RunStage(context.Background(), StageRequest{Work: r, Phase: "analyze"})
-	if err != nil || again != analyzed {
+	if err != nil || !reflect.DeepEqual(again, analyzed) {
 		t.Fatalf("reconcile: %+v %v", again, err)
 	}
 	beforeRecovery := len(f.calls)
 	recovered, err := w.RunStage(context.Background(), StageRequest{Work: r, Phase: "analyze", RecoveryOnly: true})
-	if err != nil || recovered != analyzed {
+	if err != nil || !reflect.DeepEqual(recovered, analyzed) {
 		t.Fatalf("completed-only recovery: %+v %v", recovered, err)
 	}
 	for _, args := range f.calls[beforeRecovery:] {
@@ -561,6 +562,36 @@ func TestResultIndependentValidationAndRedaction(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestResultRetainsRetryableCitationDiagnostics(t *testing.T) {
+	w, _, r, _ := fixture(t)
+	task, taskRaw, err := w.task(context.Background(), StageRequest{Work: r, Phase: "analyze"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := fixtureResult(task, taskRaw)
+	result.Status = "inconclusive"
+	result.Output = json.RawMessage(`{}`)
+	result.Diagnostic = "invalid_citation"
+	result.Retryable = true
+	result.DiagnosticDetails = DiagnosticDetails{
+		InvalidCitations:     []CitationDiagnostic{{Path: "src/main/java/example/Missing.java", Reason: "not_in_context"}},
+		AvailableSourcePaths: []string{"pom.xml", "README.md"},
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validated, err := validateResult(raw, taskRaw, task)
+	if err != nil || !validated.Retryable || len(validated.DiagnosticDetails.InvalidCitations) != 1 || validated.DiagnosticDetails.InvalidCitations[0].Path != "src/main/java/example/Missing.java" {
+		t.Fatalf("retryable citation diagnostics lost or rejected: %+v %v", validated, err)
+	}
+	result.Status = "blocked"
+	raw, _ = json.Marshal(result)
+	if _, err = validateResult(raw, taskRaw, task); err == nil {
+		t.Fatal("non-inconclusive result accepted retryable marker")
 	}
 }
 

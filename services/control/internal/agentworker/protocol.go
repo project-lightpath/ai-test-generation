@@ -46,23 +46,35 @@ type Usage struct {
 	Requests     *int `json:"requests"`
 }
 
+type CitationDiagnostic struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+type DiagnosticDetails struct {
+	InvalidCitations     []CitationDiagnostic `json:"invalid_citations,omitempty"`
+	AvailableSourcePaths []string             `json:"available_source_paths,omitempty"`
+}
+
 type Result struct {
-	SchemaVersion string            `json:"schema_version"`
-	JobID         string            `json:"job_id"`
-	RunID         string            `json:"run_id"`
-	Attempt       int               `json:"attempt"`
-	Phase         string            `json:"phase"`
-	RequestDigest string            `json:"request_digest"`
-	SourceCommit  string            `json:"source_commit"`
-	ProfileDigest string            `json:"profile_digest"`
-	PolicyDigest  string            `json:"policy_digest"`
-	Harness       string            `json:"harness"`
-	Model         Model             `json:"model"`
-	Status        string            `json:"status"`
-	Output        json.RawMessage   `json:"output"`
-	Usage         *Usage            `json:"usage"`
-	Versions      map[string]string `json:"versions"`
-	Diagnostic    string            `json:"diagnostic"`
+	SchemaVersion     string            `json:"schema_version"`
+	JobID             string            `json:"job_id"`
+	RunID             string            `json:"run_id"`
+	Attempt           int               `json:"attempt"`
+	Phase             string            `json:"phase"`
+	RequestDigest     string            `json:"request_digest"`
+	SourceCommit      string            `json:"source_commit"`
+	ProfileDigest     string            `json:"profile_digest"`
+	PolicyDigest      string            `json:"policy_digest"`
+	Harness           string            `json:"harness"`
+	Model             Model             `json:"model"`
+	Status            string            `json:"status"`
+	Output            json.RawMessage   `json:"output"`
+	Usage             *Usage            `json:"usage"`
+	Versions          map[string]string `json:"versions"`
+	Diagnostic        string            `json:"diagnostic"`
+	Retryable         bool              `json:"retryable"`
+	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details"`
 }
 
 type Citation struct {
@@ -126,14 +138,33 @@ func texts(ss []string) bool {
 
 func validateResult(raw, taskRaw []byte, t Task) (Result, error) {
 	var r Result
-	if len(raw) == 0 || len(raw) > t.Limits.MaxOutputBytes || strictJSON(raw, &r) != nil || !requiredJSON(raw, "schema_version", "job_id", "run_id", "attempt", "phase", "request_digest", "source_commit", "profile_digest", "policy_digest", "harness", "model", "status", "output", "usage", "versions", "diagnostic") {
+	if len(raw) == 0 || len(raw) > t.Limits.MaxOutputBytes || strictJSON(raw, &r) != nil || !requiredJSON(raw, "schema_version", "job_id", "run_id", "attempt", "phase", "request_digest", "source_commit", "profile_digest", "policy_digest", "harness", "model", "status", "output", "usage", "versions", "diagnostic", "retryable", "diagnostic_details") {
 		return r, fmt.Errorf("invalid bounded generation result JSON")
 	}
 	if r.SchemaVersion != "1" || r.JobID != t.JobID || r.RunID != t.RunID || r.Attempt != t.Attempt || r.Phase != t.Phase || r.RequestDigest != artifact.Digest(taskRaw) || r.SourceCommit != t.Source.Commit || r.ProfileDigest != t.ProfileDigest || r.PolicyDigest != t.PolicyDigest || r.Harness != t.Harness || r.Model != t.Model {
 		return r, fmt.Errorf("generation result identity mismatch")
 	}
-	if !slices.Contains([]string{"completed", "blocked", "inconclusive", "failed"}, r.Status) || r.Usage == nil || len(r.Versions) < 1 || len(r.Versions) > 16 || len(r.Diagnostic) > 2048 {
+	if !slices.Contains([]string{"completed", "blocked", "inconclusive", "failed"}, r.Status) || r.Usage == nil || len(r.Versions) < 1 || len(r.Versions) > 16 || len(r.Diagnostic) > 2048 || r.Retryable && r.Status != "inconclusive" {
 		return r, fmt.Errorf("invalid generation result status/metadata")
+	}
+	if len(r.DiagnosticDetails.InvalidCitations) > 32 || len(r.DiagnosticDetails.AvailableSourcePaths) > 128 {
+		return r, fmt.Errorf("invalid diagnostic detail bounds")
+	}
+	for _, citation := range r.DiagnosticDetails.InvalidCitations {
+		if len(citation.Path) > 240 || !safePath(citation.Path) && citation.Path != "<invalid-path>" || !slices.Contains([]string{"invalid_path", "not_in_context", "invalid_line_range", "line_range_out_of_bounds"}, citation.Reason) {
+			return r, fmt.Errorf("invalid citation diagnostic detail")
+		}
+	}
+	seenDiagnosticPaths := map[string]bool{}
+	for _, path := range r.DiagnosticDetails.AvailableSourcePaths {
+		if !safePath(path) || seenDiagnosticPaths[path] {
+			return r, fmt.Errorf("invalid available source path diagnostic")
+		}
+		seenDiagnosticPaths[path] = true
+	}
+	detailsRaw, err := json.Marshal(r.DiagnosticDetails)
+	if err != nil || len(detailsRaw) > 32*1024 {
+		return r, fmt.Errorf("diagnostic details exceed bounds")
 	}
 	var outer map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &outer)

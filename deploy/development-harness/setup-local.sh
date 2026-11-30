@@ -49,7 +49,7 @@ podman build --pull=never -t localhost/atg-java17-maven-v3:local \
 podman build --pull=never \
   --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
   --build-arg HARNESS=pydantic_ai \
-  -t localhost/atg-generation-pydantic-v6:local \
+  -t localhost/atg-generation-pydantic-v8:local \
   -f "$REPO_ROOT/workers/generation/Containerfile" "$REPO_ROOT"
 
 if [ "${ATG_SKIP_SEED:-0}" = "1" ]; then

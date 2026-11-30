@@ -53,9 +53,11 @@ type StageRequest struct {
 	RecoveryOnly         bool `json:"-"`
 }
 type StageResult struct {
-	ArtifactRef string `json:"artifact_ref"`
-	Status      string `json:"status"`
-	Diagnostic  string `json:"diagnostic,omitempty"`
+	ArtifactRef       string            `json:"artifact_ref"`
+	Status            string            `json:"status"`
+	Diagnostic        string            `json:"diagnostic,omitempty"`
+	Retryable         bool              `json:"retryable,omitempty"`
+	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details,omitempty"`
 }
 
 func New(c Config) (*Worker, error) {

@@ -659,6 +659,15 @@ protocol/process seam but live execution is deliberately blocked until its
 budget and shell/tool limits can be verified. Neither harness owns run status,
 review decisions, retry authorization, task recovery, Maven or SCM.
 
+Generation-worker protocol-validation failures (for example, citations that
+do not bind to the supplied repository context) receive one bounded retry for
+that phase with a distinct idempotency key. Retained evidence includes the
+invalid citations and available source paths, and retry feedback carries that
+bounded diagnostic context. Model-declared `blocked`/`inconclusive` outcomes,
+credential violations, and policy-budget failures are not retried; they remain
+explicit non-success outcomes. Exhausting the protocol retry also returns
+explicit `inconclusive` evidence.
+
 Each phase binds source snapshots, selected context, policy/image, model identity
 and exact serialized task bytes. Prior analyses/plans and repository contents
 are untrusted data, never tool or approval authority. Model-suggested test IDs

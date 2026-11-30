@@ -163,6 +163,64 @@ func TestGenerationServicePreservesStatedUncertaintyWithoutLaterModelOrMavenWork
 	}
 }
 
+func TestGenerationServiceRetriesOnlyProtocolValidationFailureWithCitationFeedback(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.model.retryableOnce = map[string]bool{"analyze": true}
+	h.model.retryableUsed = map[string]bool{}
+	h.create(t)
+	plan := h.checkpoint(t, "plan")
+	var analyze []agentworker.StageRequest
+	for _, call := range h.model.calls {
+		if call.Phase == "analyze" {
+			analyze = append(analyze, call)
+		}
+	}
+	if len(analyze) != 2 {
+		t.Fatalf("protocol failure should make exactly one bounded retry, got %d analyze calls", len(analyze))
+	}
+	if analyze[0].Work.IdempotencyKey == analyze[1].Work.IdempotencyKey || !strings.Contains(analyze[1].Work.IdempotencyKey, ":protocol-retry:1") {
+		t.Fatalf("retry did not use a distinct deterministic operation key: %q %q", analyze[0].Work.IdempotencyKey, analyze[1].Work.IdempotencyKey)
+	}
+	for _, want := range []string{"invalid_citation", "src/main/java/example/Missing.java", "src/main/java/example/Service.java", "Retained evidence:"} {
+		if !strings.Contains(analyze[1].Work.RepairFeedback, want) {
+			t.Fatalf("retry feedback lost %q: %s", want, analyze[1].Work.RepairFeedback)
+		}
+	}
+	if plan.Status != testgenflow.StatusWaitingReview {
+		t.Fatalf("retried analysis did not continue to Plan: %#v", plan)
+	}
+	h.review(t, plan, "approve", nil)
+	code := h.checkpoint(t, "code")
+	h.review(t, code, "approve", []string{"example.GeneratedTest#humanSelected"})
+	completed := h.terminal(t)
+	if completed.Status != testgenflow.StatusCompleted || completed.TestsAdded != 1 {
+		t.Fatalf("run did not continue after protocol retry: %#v", completed)
+	}
+	if len(analyze) != 2 {
+		t.Fatalf("phase retry exceeded its configured bound: %d analyze calls", len(analyze))
+	}
+}
+
+func TestGenerationServiceProtocolRetryExhaustionIsExplicitInconclusive(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.model.retryableAlways = map[string]bool{"analyze": true}
+	h.model.retryableUsed = map[string]bool{}
+	h.create(t)
+	blocked := h.terminal(t)
+	if blocked.Status != testgenflow.StatusBlocked || blocked.GenerationOutcome != "inconclusive" || !strings.Contains(blocked.LastError, "protocol validation retry exhausted") {
+		t.Fatalf("exhausted protocol retry was not explicit inconclusive: %#v", blocked)
+	}
+	analyzeCalls := 0
+	for _, call := range h.model.calls {
+		if call.Phase == "analyze" {
+			analyzeCalls++
+		}
+	}
+	if analyzeCalls != 2 {
+		t.Fatalf("protocol retry was not bounded to one extra call: got %d analyze calls", analyzeCalls)
+	}
+}
+
 func TestGenerationServiceDisabledGateMakesZeroReadinessOrStageCalls(t *testing.T) {
 	h := newGenerationServiceFixture(t, false)
 	if service, err := New(h.config); service != nil || !errors.Is(err, agentworker.ErrExternalOperationsDisabled) {
@@ -1174,6 +1232,9 @@ type generationFakeModel struct {
 	files                   artifact.Store
 	policy                  string
 	status                  map[string]string
+	retryableOnce           map[string]bool
+	retryableUsed           map[string]bool
+	retryableAlways         map[string]bool
 	jobs                    map[string]agentworker.StageResult
 	calls                   []agentworker.StageRequest
 	readyCalls, cancelCalls int
@@ -1204,6 +1265,25 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 	}
 	if request.Work.ReconcileOnly {
 		return agentworker.StageResult{}, &testgenflow.WorkerFailure{Diagnostic: "synthetic prepared model job missing", OutcomeUnknown: true}
+	}
+	if w.retryableAlways[request.Phase] || w.retryableOnce[request.Phase] && !w.retryableUsed[request.Phase] {
+		if w.retryableUsed == nil {
+			w.retryableUsed = map[string]bool{}
+		}
+		w.retryableUsed[request.Phase] = true
+		result := agentworker.StageResult{
+			Status: "inconclusive", Diagnostic: "invalid_citation", Retryable: true,
+			DiagnosticDetails: agentworker.DiagnosticDetails{
+				InvalidCitations:     []agentworker.CitationDiagnostic{{Path: "src/main/java/example/Missing.java", Reason: "not_in_context"}},
+				AvailableSourcePaths: []string{"src/main/java/example/Service.java", "pom.xml"},
+			},
+		}
+		ref, err := generationPut(ctx, w.files, map[string]any{"synthetic": true, "component": "fake_generation_protocol_retry", "phase": request.Phase, "status": result.Status, "diagnostic": result.Diagnostic})
+		result.ArtifactRef = ref
+		if err == nil {
+			w.jobs[request.Work.IdempotencyKey] = result
+		}
+		return result, err
 	}
 	status := w.status[request.Phase]
 	if status == "" {

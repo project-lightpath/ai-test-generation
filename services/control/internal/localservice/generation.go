@@ -30,6 +30,8 @@ type GenerationWorker interface {
 	RunEvidence(context.Context, string) ([]string, error)
 }
 
+const maxProtocolValidationRetries = 1
+
 type modelGenerationClaims interface {
 	ClaimNextModelGenerationRun(context.Context, string, string, string, time.Duration) (*testgenflow.FlowClaim, error)
 }
@@ -247,21 +249,41 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 		return testgenflow.GenerationResult{}, err
 	}
 	for _, phase := range []string{"analyze", "plan", "code"} {
-		stageWork := work
-		stageWork.IdempotencyKey = work.IdempotencyKey + ":" + phase
+		baseStageWork := work
+		baseStageWork.IdempotencyKey = work.IdempotencyKey + ":" + phase
 		// Reviews authorize later dispatch in the controller. They are not
 		// mutable inputs to already-completed model phases or model context.
-		stageWork.Reviews = nil
-		request := agentworker.StageRequest{Work: stageWork, Phase: phase, AnalysisRef: analysisRef, PlanRef: planRef, PreviousCandidateRef: previous}
+		baseStageWork.Reviews = nil
 		var result agentworker.StageResult
-		err := o.execute(ctx, stageWork.IdempotencyKey, "generation:"+phase, request, func(reconcile bool) (any, error) {
-			// An authorized generation attempt is not itself a submitted phase.
-			// Only this phase's write-ahead intent controls reconciliation-only mode.
-			request.Work.ReconcileOnly = reconcile
-			return s.config.Generation.RunStage(ctx, request)
-		}, &result)
-		if err != nil {
-			return testgenflow.GenerationResult{}, err
+		var validationFeedback string
+		for validationRetry := 0; ; validationRetry++ {
+			result = agentworker.StageResult{}
+			stageWork := baseStageWork
+			if validationRetry > 0 {
+				stageWork.IdempotencyKey = fmt.Sprintf("%s:protocol-retry:%d", baseStageWork.IdempotencyKey, validationRetry)
+				stageWork.RepairFeedback = appendProtocolFeedback(work.RepairFeedback, validationFeedback)
+			}
+			request := agentworker.StageRequest{Work: stageWork, Phase: phase, AnalysisRef: analysisRef, PlanRef: planRef, PreviousCandidateRef: previous}
+			err := o.execute(ctx, stageWork.IdempotencyKey, "generation:"+phase, request, func(reconcile bool) (any, error) {
+				// An authorized generation attempt is not itself a submitted phase.
+				// Only this phase's write-ahead intent controls reconciliation-only mode.
+				request.Work.ReconcileOnly = reconcile
+				return s.config.Generation.RunStage(ctx, request)
+			}, &result)
+			if err != nil {
+				return testgenflow.GenerationResult{}, err
+			}
+			if !result.Retryable {
+				break
+			}
+			if result.Status != "inconclusive" {
+				return testgenflow.GenerationResult{}, &testgenflow.WorkerFailure{Diagnostic: "worker marked a non-inconclusive protocol result retryable", OutcomeUnknown: true}
+			}
+			if validationRetry >= maxProtocolValidationRetries {
+				diagnostic := fmt.Sprintf("%s protocol validation retry exhausted after %d bounded retry: %s", phase, validationRetry, result.Diagnostic)
+				return testgenflow.GenerationResult{Outcome: "inconclusive", EvidenceRef: result.ArtifactRef, Diagnostic: diagnostic}, nil
+			}
+			validationFeedback = formatProtocolValidationFeedback(phase, result)
 		}
 		if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxDevelopmentArtifactBytes); err != nil {
 			return testgenflow.GenerationResult{}, fmt.Errorf("%w: generation evidence unavailable", testgenflow.ErrWorkPending)
@@ -329,6 +351,24 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 	var result testgenflow.GenerationResult
 	err = o.execute(ctx, prepared.IdempotencyKey, "generation:materialize", prepared, func(bool) (any, error) { return s.config.Worker.PrepareTestArtifact(ctx, prepared) }, &result)
 	return result, err
+}
+
+func formatProtocolValidationFeedback(phase string, result agentworker.StageResult) string {
+	details, err := json.Marshal(result.DiagnosticDetails)
+	if err != nil {
+		details = []byte(`{}`)
+	}
+	if len(details) > 12*1024 {
+		details = details[:12*1024]
+	}
+	return fmt.Sprintf("Previous %s output failed independent protocol validation (%s). Retry the phase once, correcting only the invalid output fields. For invalid citations, use exact paths and line ranges from available_source_paths and do not invent repository paths. Diagnostic details: %s. Retained evidence: %s", phase, result.Diagnostic, details, result.ArtifactRef)
+}
+
+func appendProtocolFeedback(existing, validation string) string {
+	if existing == "" {
+		return validation
+	}
+	return existing + "\n\n" + validation
 }
 
 // Repair context is retained data, not permission to change commands or reuse a

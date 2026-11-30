@@ -313,6 +313,7 @@ class WorkerTests(unittest.TestCase):
         result = run_task(encode(task_for()), allow_model_calls=True, harness=adapter)
         self.assertEqual((result["status"], result["output"], result["diagnostic"]),
                          ("inconclusive", {}, "noncompleted_output"))
+        self.assertTrue(result["retryable"])
 
     def test_citations_must_reference_supplied_files_and_existing_line_ranges(self):
         for changes in ({"path": "missing.java"}, {"start_line": 3, "end_line": 3},
@@ -323,6 +324,32 @@ class WorkerTests(unittest.TestCase):
             result = run_task(encode(task_for()), allow_model_calls=True, harness=adapter)
             with self.subTest(changes=changes):
                 self.assertEqual((result["status"], result["output"]), ("inconclusive", {}))
+                self.assertTrue(result["retryable"])
+                self.assertEqual(result["diagnostic"], "invalid_citation")
+                self.assertIn("available_source_paths", result["diagnostic_details"])
+                self.assertTrue(result["diagnostic_details"]["available_source_paths"])
+                self.assertTrue(result["diagnostic_details"]["invalid_citations"])
+        details = result["diagnostic_details"]["invalid_citations"][0]
+        self.assertIn(details["reason"], {"not_in_context", "invalid_line_range", "line_range_out_of_bounds"})
+
+    def test_model_output_protocol_failures_are_retryable_but_blocked_is_not(self):
+        output = output_for()
+        output["facts"][0]["citations"][0]["path"] = "src/main/java/example/Missing.java"
+        adapter, _ = stub_for(response=HarnessResponse(encode(output)))
+        result = run_task(encode(task_for()), allow_model_calls=True, harness=adapter)
+        self.assertEqual((result["status"], result["diagnostic"], result["retryable"]),
+                         ("inconclusive", "invalid_citation", True))
+        self.assertEqual(result["diagnostic_details"]["invalid_citations"], [
+            {"path": "src/main/java/example/Missing.java", "reason": "not_in_context"}
+        ])
+        self.assertEqual(result["diagnostic_details"]["available_source_paths"], [
+            "src/main/java/example/Account.java"
+        ])
+
+        adapter, _ = stub_for(response=HarnessResponse(encode({}), status="blocked", diagnostic="insufficient context"))
+        result = run_task(encode(task_for()), allow_model_calls=True, harness=adapter)
+        self.assertEqual((result["status"], result["retryable"], result["diagnostic_details"]),
+                         ("blocked", False, {}))
 
     def test_plan_requires_real_context_paths_and_nonempty_scenarios(self):
         for paths in (["missing.java"], []):

@@ -20,8 +20,8 @@ import (
 
 const ProtocolVersion = "1"
 const PromptVersion = "generation-stage-v4"
-const workerVersion = "0.6.0"
-const workerLabel = "generation-v6"
+const workerVersion = "0.8.0"
+const workerLabel = "generation-v8"
 const maxTaskBytes = 2 * 1024 * 1024
 const maxArchiveBytes = 32 * 1024 * 1024
 

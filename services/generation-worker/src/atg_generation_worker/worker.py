@@ -60,7 +60,8 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
     )}
     result.update(request_digest=request_digest, source_commit=task["source"]["commit"], status="blocked", output={},
                   usage={"input_tokens": None, "output_tokens": None, "requests": None},
-                  versions=versions(task["harness"]), diagnostic="model_calls_disabled")
+                  versions=versions(task["harness"]), diagnostic="model_calls_disabled",
+                  retryable=False, diagnostic_details={})
     if allow_model_calls:
         harness = harness or {"pydantic_ai": PydanticAIHarness, "aider": AiderHarness}[task["harness"]]()
         try:
@@ -74,20 +75,32 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
             if time.monotonic() - started > task["limits"]["timeout_seconds"]:
                 raise TimeoutError
             if response.status not in ("completed", "blocked", "inconclusive", "failed"):
+                result["retryable"] = True
                 raise ProtocolError("result_status")
             result["usage"] = response.usage
             result["status"] = response.status
             result["diagnostic"] = sanitize(response.diagnostic, (credential,))
             if response.status == "completed":
-                output = decode(response.output, task["limits"]["max_output_bytes"])
+                try:
+                    output = decode(response.output, task["limits"]["max_output_bytes"])
+                except ProtocolError as error:
+                    result["retryable"] = True
+                    result["diagnostic_details"] = error.details
+                    raise
                 if credential and _contains_secret(output, credential):
                     raise ProtocolError("credential_present_in_output")
-                validate_output(output, task)
+                try:
+                    validate_output(output, task)
+                except ProtocolError as error:
+                    result["retryable"] = True
+                    result["diagnostic_details"] = error.details
+                    raise
                 if REVIEW_LIMITATION not in output["limitations"]:
                     output["limitations"].append(REVIEW_LIMITATION)
                 result["output"] = output
                 result["diagnostic"] = "unreviewed_generation_no_execution_evidence; live_integration_not_verified"
             elif response.output != b"{}":
+                result["retryable"] = True
                 raise ProtocolError("noncompleted_output")
             validate_result(encode(result) + b"\n", task, request_digest)
         except HarnessBlocked as error:

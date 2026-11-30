@@ -19,22 +19,24 @@ const maxCollectionBytes = 4 * 1024 * 1024
 const receiptMarker = "ATG_GENERATION_RECEIPT="
 
 type Evidence struct {
-	SchemaVersion string `json:"schema_version"`
-	WorkerID      string `json:"worker_id"`
-	RunID         string `json:"run_id"`
-	JobID         string `json:"job_id"`
-	InputDigest   string `json:"input_digest"`
-	PolicyDigest  string `json:"policy_digest"`
-	ImageID       string `json:"image_id"`
-	Phase         string `json:"phase"`
-	TaskRef       string `json:"task_ref,omitempty"`
-	ResultRef     string `json:"result_ref,omitempty"`
-	LogRef        string `json:"log_ref,omitempty"`
-	ExitCode      int    `json:"exit_code"`
-	Partial       bool   `json:"partial"`
-	InvalidResult bool   `json:"invalid_result"`
-	Status        string `json:"status"`
-	Diagnostic    string `json:"diagnostic,omitempty"`
+	SchemaVersion     string            `json:"schema_version"`
+	WorkerID          string            `json:"worker_id"`
+	RunID             string            `json:"run_id"`
+	JobID             string            `json:"job_id"`
+	InputDigest       string            `json:"input_digest"`
+	PolicyDigest      string            `json:"policy_digest"`
+	ImageID           string            `json:"image_id"`
+	Phase             string            `json:"phase"`
+	TaskRef           string            `json:"task_ref,omitempty"`
+	ResultRef         string            `json:"result_ref,omitempty"`
+	LogRef            string            `json:"log_ref,omitempty"`
+	ExitCode          int               `json:"exit_code"`
+	Partial           bool              `json:"partial"`
+	InvalidResult     bool              `json:"invalid_result"`
+	Status            string            `json:"status"`
+	Diagnostic        string            `json:"diagnostic,omitempty"`
+	Retryable         bool              `json:"retryable,omitempty"`
+	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details,omitempty"`
 }
 
 func collection(raw []byte) (map[string][]byte, error) {
@@ -172,6 +174,8 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 		} else {
 			e.Status = r.Status
 			e.Diagnostic = string(w.redact([]byte(r.Diagnostic)))
+			e.Retryable = r.Retryable
+			e.DiagnosticDetails = r.DiagnosticDetails
 		}
 		if len(redacted) > 0 {
 			if e.ResultRef, err = w.put(ctx, redacted); err != nil {
@@ -181,7 +185,7 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 	}
 	content, _ := json.Marshal(e)
 	ref, err := w.put(ctx, content)
-	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic}, err
+	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, err
 }
 
 func (w *Worker) loadEvidence(ctx context.Context, ref string) (Evidence, Task, Result, error) {
@@ -374,7 +378,7 @@ func (w *Worker) receiptResult(ctx context.Context, s containerState, input stri
 	if err != nil || e.Partial || e.ExitCode != s.State.ExitCode {
 		return StageResult{}, unknown("completed generation receipt cannot be reconciled")
 	}
-	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic}, nil
+	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, nil
 }
 
 func (w *Worker) seal(ctx context.Context, s containerState, ref string, cancel bool) error {

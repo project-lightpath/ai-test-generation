@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 MAX_TASK_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 2048
+MAX_DIAGNOSTIC_DETAILS_BYTES = 32 * 1024
 LIMITS = {
     "timeout_seconds": (1, 600),
     "max_output_bytes": (4096, MAX_OUTPUT_BYTES),
@@ -36,7 +37,7 @@ OPTIONAL_TASK_KEYS = {"context_input"}
 RESULT_KEYS = {
     "schema_version", "job_id", "run_id", "attempt", "phase", "request_digest",
     "source_commit", "profile_digest", "policy_digest", "harness", "model", "status",
-    "output", "usage", "versions", "diagnostic",
+    "output", "usage", "versions", "diagnostic", "retryable", "diagnostic_details",
 }
 REVIEW_LIMITATION = (
     "Human review required; suggested_test_ids are non-authoritative. "
@@ -99,8 +100,30 @@ class CodeOutput(TypedDict):
     limitations: list[str]
 
 
+class CitationDiagnostic(TypedDict):
+    path: str
+    reason: str
+
+
+class DiagnosticDetails(TypedDict, total=False):
+    invalid_citations: list[CitationDiagnostic]
+    available_source_paths: list[str]
+
+
 class ProtocolError(ValueError):
     """Only fixed category codes, never untrusted values, cross this boundary."""
+
+    def __init__(self, code: str, *, details: DiagnosticDetails | None = None):
+        super().__init__(code)
+        self.details = details or {}
+
+
+def _safe_diagnostic_path(value: object) -> str:
+    if (type(value) is str and len(value) <= 240 and "\\" not in value
+            and "\x00" not in value and not any(part in (".", "..") for part in value.split("/"))
+            and re.fullmatch(PATH, value)):
+        return value
+    return "<invalid-path>"
 
 
 def digest(raw: bytes) -> str:
@@ -298,20 +321,38 @@ def validate_output(output: dict, task: dict) -> None:
     source = {item["path"]: item["content"] for item in task["source"]["files"]}
     if phase == "analyze":
         _strings(output["gaps"])
+        invalid_citations: list[CitationDiagnostic] = []
         for fact in _array(output["facts"]):
             _object(fact, {"claim", "citations"})
             _text(fact["claim"])
             for citation in _array(fact["citations"], minimum=1):
                 _object(citation, {"path", "start_line", "end_line"})
-                path = _path(citation["path"])
-                start = _integer(citation["start_line"], 1, MAX_OUTPUT_BYTES)
-                end = _integer(citation["end_line"], 1, MAX_OUTPUT_BYTES)
+                try:
+                    path = _path(citation["path"])
+                except ProtocolError:
+                    invalid_citations.append({"path": _safe_diagnostic_path(citation["path"]), "reason": "invalid_path"})
+                    continue
+                try:
+                    start = _integer(citation["start_line"], 1, MAX_OUTPUT_BYTES)
+                    end = _integer(citation["end_line"], 1, MAX_OUTPUT_BYTES)
+                except ProtocolError:
+                    invalid_citations.append({"path": path, "reason": "invalid_line_range"})
+                    continue
                 if path not in source:
-                    raise ProtocolError("invalid_citation")
+                    invalid_citations.append({"path": path, "reason": "not_in_context"})
+                    continue
                 content = source[path]
                 lines = content.count("\n") + int(bool(content) and not content.endswith("\n"))
                 if not start <= end <= lines:
-                    raise ProtocolError("invalid_citation")
+                    invalid_citations.append({"path": path, "reason": "line_range_out_of_bounds"})
+        if invalid_citations:
+            details: DiagnosticDetails = {
+                "invalid_citations": invalid_citations[:32],
+                "available_source_paths": sorted(source)[:128],
+            }
+            if len(encode(details)) > MAX_DIAGNOSTIC_DETAILS_BYTES:
+                details["available_source_paths"] = sorted(source)[:32]
+            raise ProtocolError("invalid_citation", details=details)
     elif phase == "plan":
         names = set()
         for scenario in _array(output["scenarios"], minimum=1):
@@ -391,6 +432,19 @@ def validate_result(raw: bytes, task: dict, request_digest: str) -> dict:
     status = result["status"]
     if status not in ("completed", "blocked", "inconclusive", "failed"):
         raise ProtocolError("result_status")
+    if type(result["retryable"]) is not bool or result["retryable"] and status != "inconclusive":
+        raise ProtocolError("result_retryable_status")
+    details = _object(result["diagnostic_details"], set(), {"invalid_citations", "available_source_paths"})
+    for item in _array(details.get("invalid_citations", []), maximum=32):
+        _object(item, {"path", "reason"})
+        _text(item["path"], 240)
+        if item["reason"] not in ("invalid_path", "not_in_context", "invalid_line_range", "line_range_out_of_bounds"):
+            raise ProtocolError("diagnostic_detail_reason")
+    for path in _strings(details.get("available_source_paths", []), maximum=240, unique=True):
+        if _path(path) != path:
+            raise ProtocolError("diagnostic_detail_path")
+    if len(encode(details)) > MAX_DIAGNOSTIC_DETAILS_BYTES:
+        raise ProtocolError("diagnostic_details_size")
     if status == "completed":
         validate_output(result["output"], task)
     elif result["output"] != {}:

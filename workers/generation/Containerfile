@@ -18,7 +18,7 @@ RUN case "$HARNESS" in \
 COPY workers/generation/entrypoint.sh /opt/atg/entrypoint.sh
 RUN chmod 0555 /opt/atg/entrypoint.sh
 RUN mkdir -p /work && chown 65532:65532 /work
-LABEL io.lightpath.atg.worker="generation-v6" \
+LABEL io.lightpath.atg.worker="generation-v8" \
       io.lightpath.atg.harness="${HARNESS}"
 USER 65532:65532
 WORKDIR /work
