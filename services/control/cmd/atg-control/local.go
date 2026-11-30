@@ -99,6 +99,7 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 		apiConfig.ReviewerID = settings.reviewer.ReviewerID
 		apiConfig.ReviewerRole = settings.reviewer.ReviewerRole
 		apiConfig.ReviewAuthorizationRef = settings.reviewer.ReviewAuthorizationRef
+		apiConfig.ReviewGateMode = settings.reviewer.ReviewGateMode
 	}
 	store, err := postgres.Open(ctx, getenv("ATG_DATABASE_URL"))
 	if err != nil {

@@ -701,14 +701,31 @@ After those runs, oracle enforcement moved to the provider-neutral coordinator
 (`testgenflow.DifferentialOracleMismatch` behind an `ArtifactReader` seam) so a
 non-discriminating pair — a subject the approved plan declared to fail actually
 passed — fails the focused observation into the repair loop with pair-aware
-repair feedback. Review gates became configurable (`manual` default,
-`automatic` with attributable, replay-stable decisions marked
-`decision_mode: automatic`). Both behaviors are covered by the component test
-suites; neither has yet been exercised by an additional live run. Local
-development infrastructure (compose-based postgres + GitLab, deterministic fix
-candidate seeding) is documented in the development harness. Production
-object-storage/provider wiring, VPE/VEX integration, and demo integration
-remain out of scope as stated above. The
+repair feedback. The check is tri-state: conflicting or malformed oracle
+evidence fails the observation closed, temporarily unavailable evidence is a
+retryable pending outcome, and only the absence of a declared oracle disables
+it. Review gates became configurable (`manual` default, `automatic` with
+attributable, replay-stable decisions marked `decision_mode: automatic`).
+Both behaviors are covered by the component test suites and have been
+exercised live: run `testgen-run-cdb5e1ea7f9f89145990314f71abc2c2` completed
+through both automatically decided checkpoints with full attribution and a
+model-suggested inventory, and run
+`testgen-run-4863536c31c23d6b1dcb02d436f7ea9c` exercised the pair-aware repair
+loop end to end (attempt 1 candidate failure, attempt 2 regenerated from
+retained pair evidence and accepted). Live exercise of these paths found and
+fixed three composition wiring gaps that the component suites had missed
+(reviewer-mode validation before mode wiring, gate decisions skipped on
+pending checkpoint acknowledgements, and the gate mode dropped during API
+config composition). The non-discrimination mismatch trigger itself did not
+engage in the remaining live attempts: the model gateway produced invalid
+citations or omitted the structured `expected_outcomes` declaration, so those
+runs honestly blocked or completed without a declared oracle. That trigger
+remains covered by the coordinator-level wiring test, and reliable structured
+oracle declaration is an input-quality consideration for FLPATH-5049's gates.
+Local development infrastructure (compose-based postgres + GitLab,
+deterministic fix candidate seeding) is documented in the development harness.
+Production object-storage/provider wiring, VPE/VEX integration, and demo
+integration remain out of scope as stated above. The
 [verification gates](../../deploy/development-harness/README.md#generation-verification-gates)
 still apply to any production claim.
 

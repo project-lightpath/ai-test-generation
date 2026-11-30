@@ -114,3 +114,17 @@ func TestEnabledGenerationSettingsRequireExplicitPolicyAndReviewer(t *testing.T)
 		t.Fatalf("accepted unknown mode: %v", err)
 	}
 }
+
+func TestAutomaticReviewGateModeRequiresModelGeneration(t *testing.T) {
+	settings := completeGenerationSettings()
+	settings["ATG_GENERATION_REVIEW_GATE_MODE"] = "automatic"
+	get := func(key string) string { return settings[key] }
+	actual, err := loadGenerationSettings(get)
+	if err != nil || actual.reviewer.ReviewGateMode != "automatic" || actual.reviewer.InputMode != testgenflow.InputModeModelGeneration {
+		t.Fatalf("automatic gate rejected in model mode: %#v %v", actual.reviewer, err)
+	}
+	settings["ATG_GENERATION_REVIEW_GATE_MODE"] = "sometimes"
+	if _, err := loadGenerationSettings(get); err == nil {
+		t.Fatal("unknown gate mode accepted")
+	}
+}

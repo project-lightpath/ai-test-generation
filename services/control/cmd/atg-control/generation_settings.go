@@ -51,6 +51,7 @@ func loadGenerationSettings(getenv func(string) string) (generationSettings, err
 	s.reviewer.ReviewerRole = getenv("ATG_DEVELOPMENT_REVIEWER_ROLE")
 	s.reviewer.ReviewAuthorizationRef = getenv("ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF")
 	s.reviewer.ReviewGateMode = getenv("ATG_GENERATION_REVIEW_GATE_MODE")
+	s.reviewer.InputMode = s.mode
 	if !httpapi.ValidDevelopmentReviewer(s.reviewer) {
 		return s, fmt.Errorf("model mode requires a configured reviewer identity, developer/reviewer role, authorization reference, and a manual or automatic review gate mode")
 	}

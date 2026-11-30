@@ -270,8 +270,12 @@ func (s *Service) DriveOnce(ctx context.Context) (bool, error) {
 			coordinator.Generation = workers
 		}
 		_, err = coordinator.Advance(workCtx, run.RunID)
-		if err == nil {
-			err = s.decideAutomaticReview(workCtx, *claim, run.RunID)
+		// The automatic gate decides while this pass still holds the run
+		// claim: a waiting_review run is not claimable afterwards, and the
+		// staged worker may return ErrWorkPending after journaling the
+		// checkpoint, which must not skip the decision.
+		if gateErr := s.decideAutomaticReview(workCtx, *claim, run.RunID); gateErr != nil && (err == nil || errors.Is(err, testgenflow.ErrWorkPending)) {
+			err = gateErr
 		}
 	}
 	close(heartbeatStop)
