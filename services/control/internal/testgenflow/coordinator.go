@@ -300,7 +300,11 @@ func (c *Coordinator) runMaven(ctx context.Context, run Run, phase MavenPhase, e
 		return c.fail(ctx, run, workerFailure(err))
 	}
 	if phase == MavenPhaseFocusedTests && result.Succeeded && run.Request.InputMode == InputModeModelGeneration {
-		if diagnostic, mismatch := DifferentialOracleMismatch(ctx, c.Artifacts, run, MavenWorkRequest{WorkRequest: work, Phase: phase}, result); mismatch {
+		diagnostic, mismatch, checkErr := DifferentialOracleMismatch(ctx, c.Artifacts, run, MavenWorkRequest{WorkRequest: work, Phase: phase}, result)
+		if checkErr != nil {
+			return run, checkErr
+		}
+		if mismatch {
 			result.Succeeded = false
 			result.Diagnostic = diagnostic
 		}
