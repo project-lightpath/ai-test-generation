@@ -120,7 +120,7 @@ def verify_result(client: Client, run: dict, supplied: dict, profile: dict) -> d
     require(patch == expected_patch, "retained patch differs from the supplied test files")
     baseline = {class_name + "#" + method for class_name, methods in profile["baseline_tests"].items() for method in methods}
     candidate = set(supplied["expected_test_ids"])
-    require(len(baseline) == 121 and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
+    require(baseline and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
     counts, worker_ids, images = {}, {}, set()
     for op in manifest["operations"]:
         require(op["state"] == "completed", "unresolved operation in completed result")

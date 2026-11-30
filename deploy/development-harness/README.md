@@ -35,6 +35,18 @@ the cluster. Supplying a test artifact is explicit, not a fake model result.
 Opt-in staged generation is separately offline-validated; see
 [generation verification gates](#generation-verification-gates).
 
+Pull requests run this slice in CI (`.github/workflows/atg-control.yml`): the
+`service-e2e` job starts the control service in artifact-input mode against the
+unit-online profile and drives `scripts/validate_local_execution.py` as a
+black-box client, so the composition level (drive loop, durable operations,
+real worker containers, patch publication) is exercised on every change.
+The `localworker-oci` job runs the real-container readiness, online baseline,
+protocol, admission, and cancellation tests under rootless Podman; the
+`generation-worker-image` job builds the digest-pinned-base generation image
+and runs the full worker suite including the pinned-SDK mock-transport tests;
+and `harness-lint` checks this harness's script and compose syntax. Live model
+calls remain excluded from CI.
+
 Run commands from the repository root. Build the shared Java 17 worker locally:
 
 ```bash

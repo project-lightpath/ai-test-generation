@@ -6,6 +6,8 @@ on:
       - ".dockerignore"
       - ".github/workflows/atg-control.yml"
       - "contracts/**"
+      - "deploy/**"
+      - "scripts/validate_local_execution.py"
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
@@ -16,6 +18,8 @@ on:
       - ".dockerignore"
       - ".github/workflows/atg-control.yml"
       - "contracts/**"
+      - "deploy/**"
+      - "scripts/validate_local_execution.py"
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
@@ -76,6 +80,125 @@ jobs:
             --tmpfs /tmp:rw,size=64m,mode=1777 \
             atg-java17-maven:ci probe
 
+  harness-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check the local development harness syntax
+        run: |
+          bash -n deploy/development-harness/setup-local.sh
+          docker compose --file deploy/development-harness/compose.yaml config --quiet
+
+  localworker-oci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: services/control/go.mod
+          cache-dependency-path: services/control/go.mod
+      - name: Build the Maven worker image into the podman store
+        run: podman build --file workers/java17-maven/Containerfile --tag localhost/atg-java17-maven-v3:local workers/java17-maven
+      - name: Online-mode baseline against the pinned repository
+        working-directory: services/control
+        env:
+          ATG_TEST_LOCALWORKER_OCI: "1"
+          ATG_TEST_LOCALWORKER_MODE: online
+        run: go test ./internal/localworker -run 'TestOCIUnitProfileRunsExactBaseline$' -count=1 -v
+      - name: Offline namespace readiness, protocol, admission, and cancellation
+        working-directory: services/control
+        env:
+          ATG_TEST_LOCALWORKER_OCI: "1"
+        run: go test ./internal/localworker -run 'TestOCIOfflineReadinessProbe|TestOCIReadinessSourceRecoveryAndCleanup|TestOCIAdmissionRejectsOverwriteAndCancellationRetainsEvidence' -count=1 -v
+
+  generation-worker-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build the digest-pinned-base generation image
+        run: podman build --file workers/generation/Containerfile
+          --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+          --build-arg HARNESS=pydantic_ai
+          --tag localhost/atg-generation-pydantic-v8:local .
+      - name: Probe and dependency consistency inside the image
+        run: |
+          podman run --rm --entrypoint python localhost/atg-generation-pydantic-v8:local -m atg_generation_worker probe
+          podman run --rm --entrypoint python localhost/atg-generation-pydantic-v8:local -m pip check
+      - name: Run the full worker suite including pinned-SDK mock-transport tests
+        run: |
+          podman run --rm --entrypoint python \
+            --volume "$PWD/services/generation-worker:/worker:ro" \
+            localhost/atg-generation-pydantic-v8:local -m unittest discover -s /worker/tests -p 'test_*.py' -v
+
+  service-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          POSTGRES_USER: atg
+          POSTGRES_PASSWORD: atg-test-password
+          POSTGRES_DB: atg
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U atg -d atg"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      ATG_DATABASE_URL: postgres://atg:atg-test-password@localhost:5432/atg?sslmode=disable
+      ATG_DEVELOPMENT_BEARER_TOKEN: ci-artifact-input-token-3f9d2b7c4e1a8d6f
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: services/control/go.mod
+          cache-dependency-path: services/control/go.mod
+      - name: Build the Maven worker image into the podman store
+        run: podman build --file workers/java17-maven/Containerfile --tag localhost/atg-java17-maven-v3:local workers/java17-maven
+      - name: Build the control service
+        run: go build -C services/control -o "$RUNNER_TEMP/atg-control" ./cmd/atg-control
+      - name: Start the control service in artifact-input mode
+        run: |
+          mkdir -p "$RUNNER_TEMP/atg-artifacts"
+          env ATG_MODE=local-development ATG_LISTEN_ADDR=127.0.0.1:18080 \
+            "ATG_DATABASE_URL=$ATG_DATABASE_URL" \
+            "ATG_ARTIFACT_ROOT=$RUNNER_TEMP/atg-artifacts" \
+            "ATG_LOCAL_PROFILE=$GITHUB_WORKSPACE/workers/java17-maven/profile-unit-online.json" \
+            ATG_LOCAL_ENGINE=podman ATG_LOCAL_IMAGE=localhost/atg-java17-maven-v3:local \
+            "ATG_DEVELOPMENT_BEARER_TOKEN=$ATG_DEVELOPMENT_BEARER_TOKEN" \
+            "$RUNNER_TEMP/atg-control" > "$RUNNER_TEMP/atg-control.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/atg-control.pid"
+      - name: Wait for service readiness
+        run: |
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:18080/health/ready > /dev/null; then
+              curl -sf http://127.0.0.1:18080/health/ready
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "control service not ready"
+          cat "$RUNNER_TEMP/atg-control.log" || true
+          exit 1
+      - name: Run the black-box execution E2E
+        run: |
+          python3 scripts/validate_local_execution.py \
+            --profile workers/java17-maven/profile-unit-online.json \
+            --timeout-seconds 1500 \
+            --output "$RUNNER_TEMP/e2e-summary.json"
+          cat "$RUNNER_TEMP/e2e-summary.json"
+      - name: Stop the control service
+        if: always()
+        run: kill "$(cat "$RUNNER_TEMP/atg-control.pid")" 2>/dev/null || true
+      - name: Service log on failure
+        if: failure()
+        run: cat "$RUNNER_TEMP/atg-control.log" || true
+
   generation-worker:
     runs-on: ubuntu-latest
     env:
@@ -99,5 +222,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/generation-core"
           "$RUNNER_TEMP/generation-core/bin/pip" install --no-deps "$RUNNER_TEMP"/generation-wheels/atg_generation_worker-*.whl
           "$RUNNER_TEMP/generation-core/bin/python" -m atg_generation_worker probe
-      # Model SDK installs, generation image builds and live calls require a
-      # separately approved base-image/configuration and are not CI side effects.
+      # Live model calls require real credentials and remain excluded from CI;
+      # the digest-pinned-base generation image build, its no-network probe,
+      # and the pinned-SDK mock-transport tests run in the
+      # generation-worker-image job.
