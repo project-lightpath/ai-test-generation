@@ -931,7 +931,7 @@ func TestRecipeRemainsExplicitAndHostNeutral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, required := range []string{"ARG PYTHON_BASE\n", "FROM ${PYTHON_BASE}", "@sha256:", "ARG HARNESS=", "extra=pydantic-ai", "extra=aider", "services/generation-worker", "io.lightpath.atg.harness"} {
+	for _, required := range []string{"ARG PYTHON_BASE\n", "FROM ${PYTHON_BASE}", "@sha256:", "ARG HARNESS=", "--require-hashes", "requirements-pydantic.lock", "generation-worker[aider]", "services/generation-worker", "io.lightpath.atg.harness"} {
 		if !bytes.Contains(raw, []byte(required)) {
 			t.Fatalf("recipe missing explicit boundary %q", required)
 		}

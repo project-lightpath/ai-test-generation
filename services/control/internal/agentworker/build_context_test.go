@@ -43,8 +43,10 @@ func TestGenerationBuildContextIncludesOnlyExplicitRegularInputs(t *testing.T) {
 		t.Fatal("generation context must exclude everything by default")
 	}
 	wanted := map[string]bool{
-		"services/generation-worker/pyproject.toml": true,
-		"workers/generation/Containerfile":          true, "workers/generation/entrypoint.sh": true,
+		"services/generation-worker/pyproject.toml":             true,
+		"services/generation-worker/requirements-pydantic.in":   true,
+		"services/generation-worker/requirements-pydantic.lock": true,
+		"workers/generation/Containerfile":                      true, "workers/generation/entrypoint.sh": true,
 	}
 	for _, name := range []string{"__init__.py", "__main__.py", "harnesses.py", "protocol.py", "worker.py"} {
 		wanted["services/generation-worker/src/atg_generation_worker/"+name] = true

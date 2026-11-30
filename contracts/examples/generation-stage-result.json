@@ -20,13 +20,34 @@
     "facts": [
       {
         "claim": "The supplied balance method returns zero.",
-        "citations": [{"path": "src/main/java/example/Account.java", "start_line": 2, "end_line": 2}]
+        "citations": [
+          {
+            "path": "src/main/java/example/Account.java",
+            "start_line": 2,
+            "end_line": 2
+          }
+        ]
       }
     ],
-    "gaps": ["Runtime behavior was not exercised."],
-    "limitations": ["Synthetic fixture only; human review required; no execution or approval is attested."]
+    "gaps": [
+      "Runtime behavior was not exercised."
+    ],
+    "limitations": [
+      "Synthetic fixture only; human review required; no execution or approval is attested."
+    ]
   },
-  "usage": {"input_tokens": null, "output_tokens": null, "requests": null},
-  "versions": {"worker": "0.1.0", "python": "unknown", "pydantic-ai-slim": "not_installed", "live_integration": "not_verified"},
-  "diagnostic": "synthetic_fixture_only"
+  "usage": {
+    "input_tokens": null,
+    "output_tokens": null,
+    "requests": null
+  },
+  "versions": {
+    "worker": "0.8.0",
+    "python": "unknown",
+    "pydantic-ai-slim": "not_installed",
+    "live_integration": "not_verified"
+  },
+  "diagnostic": "synthetic_fixture_only",
+  "retryable": false,
+  "diagnostic_details": {}
 }
