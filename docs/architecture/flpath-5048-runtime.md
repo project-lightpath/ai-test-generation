@@ -682,12 +682,33 @@ Python 3.12 dependency lock is hash-checked. A bounded live Pydantic AI run,
 `testgen-run-29a863d0d481546b0cae6dc0ee766454`, completed Analyze, Plan, Code,
 review, materialization, focused Maven execution, and verification using
 repository discovery; seven baseline IDs plus the generated unit-test ID passed.
-This is same-tree generation/execution evidence only, not differential
-execution, VPE-policy evaluation, or CVE fix validation. The local online profile
-permits development egress and is not an approved production profile. The
-remaining 5048 execution milestone is an attributable base/candidate pair run;
-production object-storage/provider wiring and VPE integration remain separate
-deployment/upstream work. Demo integration remains optional stretch work. The
+That run was same-tree generation/execution evidence. The 5048 execution
+milestone was then closed by differential pair runs: machinery pair run
+`testgen-run-3147e9313d48ff45066f82e3ea550cd5` executed the same approved test
+against both pinned upstream revisions with per-subject evidence, and CVE
+fix-pinning run `testgen-run-a48174f5ce2a3b5aeb464e87f2cc3ff0` (local-GitLab
+pair profile, base Woodstox 6.0.3, candidate 6.4.0) recorded
+`differential_observed: true` under the approved plan oracle: the vulnerable
+base accepted the deeply nested DTD content model without a bound while the
+fixed candidate rejected it through the service's documented exception path.
+Precision on that evidence: the literal stack overflow on the base was not
+reproduced at the tested depth; the demonstrated distinction is the missing
+versus present depth bound, which is the fix the advisory ships. A prior
+entity-nesting candidate honestly recorded no discrimination (both versions
+bound entity depth) and was revised from its own evidence.
+
+After those runs, oracle enforcement moved to the provider-neutral coordinator
+(`testgenflow.DifferentialOracleMismatch` behind an `ArtifactReader` seam) so a
+non-discriminating pair — a subject the approved plan declared to fail actually
+passed — fails the focused observation into the repair loop with pair-aware
+repair feedback. Review gates became configurable (`manual` default,
+`automatic` with attributable, replay-stable decisions marked
+`decision_mode: automatic`). Both behaviors are covered by the component test
+suites; neither has yet been exercised by an additional live run. Local
+development infrastructure (compose-based postgres + GitLab, deterministic fix
+candidate seeding) is documented in the development harness. Production
+object-storage/provider wiring, VPE/VEX integration, and demo integration
+remain out of scope as stated above. The
 [verification gates](../../deploy/development-harness/README.md#generation-verification-gates)
 still apply to any production claim.
 
