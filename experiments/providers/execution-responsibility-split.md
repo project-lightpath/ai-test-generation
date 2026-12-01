@@ -1,9 +1,11 @@
 # Execution Responsibility Split — TG-S2 (FLPATH-5051)
 
-> **Status: DRAFT — not reviewed.** This document is a skeleton for the TG-S2
-> spike. Sections marked TODO are unresolved; example rows are illustrative
-> placeholders, not findings. Nothing here is a decision until the review
-> recorded in §7 is complete.
+> **Status: evidence complete, verdict PROPOSED — not yet reviewed (§7).**
+> Sections 1–2 define scope and criteria; §3–§5 evaluate the three options;
+> §4.1 surveys provider candidates; §6 carries the comparison matrix, the
+> Tekton verdict, and the proposed recommendation; §9 is the evidence
+> appendix (field deployment, five load waves, two functional ports).
+> Nothing is a decision until the review recorded in §7 is complete.
 
 ## 1. Purpose and scope
 
@@ -90,14 +92,41 @@ The ATG service owns execution end-to-end: it schedules workers (processes,
 containers it manages, or Jobs it creates directly), writes all run events,
 and performs reconciliation.
 
-- State: TODO
-- Artifact handoffs: TODO
-- Retries / cancellation: TODO
-- Stale-input / reconciliation: TODO
-- Cleanup / retention: TODO
-- Credentials / workspace isolation / resource limits: TODO
-- Supporting components required: TODO
-- Trade-offs, limitations, evidence: TODO
+Evaluated with plain `batch/v1 Jobs` as the worker mechanism (the §9.11
+wave); the §6 matrix row-by-row findings apply here and are not repeated.
+Summary against the §2 rows:
+
+- State: the ATG journal is the only state; CAS, replay, and atomic
+  journal/snapshot are enforced where the data lives. There is no
+  provider state to translate. Evidence: Jobs carry no meaningful state
+  of their own (§9.11).
+- Artifact handoffs: object store keyed by digest; workers receive
+  references, ATG records digests with the run events.
+- Retries / cancellation: ATG decides retry vs. `retry_requested` vs.
+  terminal (the §1 idempotency contract governs); cancellation is Job
+  deletion plus a terminal run event.
+- Stale-input / reconciliation: both ATG-owned — digest comparison at
+  admission and before each stage; a small reconcile loop comparing
+  desired vs. actual Jobs. The reconciliation surface is deliberately
+  tiny because the primitive is stateless.
+- Cleanup / retention: `ttlSecondsAfterFinished` per Job (§9.11
+  correction: built in); the journal and object store are the retention
+  layer, so engine-object retention and evidence retention are
+  decoupled by construction.
+- Credentials / workspace isolation / resource limits: one injection
+  mechanism at Job creation; per-worker ephemeral workspace (no shared
+  PVC between base and candidate); requests/limits set explicitly —
+  the §9.2 request-saturation incident showed omission is the failure
+  mode.
+- Supporting components required: the ATG controller itself (intake,
+  reconcile) and a token-validated intake receiver (~90 lines,
+  validated in §9.13's Argo port). No new operators, CRDs, or
+  controllers.
+- Trade-offs, limitations, evidence: the lifecycle machinery (retry,
+  cancel, reconcile) is built rather than reused — but §1 already
+  mandates that machinery in the contract regardless of engine, so the
+  marginal cost is the launcher/reconciler only. Evidence: §9.11
+  (cheapest control plane measured), §9.13 (receiver pattern).
 
 ## 4. Option B — execution-provider-owned
 
@@ -110,19 +139,45 @@ a worker or job" — this option must be evaluated against that framing, and
 against the five triggers the same doc lists for justifying a coordinator API
 (human review clients, multiple workers on one run, concurrent CAS writes,
 external status/retry/cancel/recovery, central authorization/audit/evidence
-publication). The FLPATH-5030 DoD appears to trigger at least: TODO (record
-which).
+publication).
 
-- State: TODO — who translates provider run state into ATG run events without
-  breaking replay/revision invariants?
-- Artifact handoffs: TODO
-- Retries / cancellation: TODO
-- Stale-input / reconciliation: TODO — provider reconciliation vs. ATG
-  `AssessmentRun`-equivalent state (coordinate with FLPATH-5018).
-- Cleanup / retention: TODO
-- Credentials / workspace isolation / resource limits: TODO
-- Supporting components required: TODO
-- Trade-offs, limitations, evidence: TODO
+**Which FLPATH-5030 coordinator-API triggers fire (recorded):** at least
+three of the five fire in every measured provider. (a) *External
+status/retry/cancel/recovery* — the §9.11 Argo wave left 3 workflows stuck
+in Running forever with no external repair path short of manual deletion;
+engine reconciliation repairs engine objects, not consumer intent. (b)
+*Central authorization/audit/evidence publication* — the §9.4 exit-code
+masking and the §9.13 evidence shape show engines cannot be the evidence
+authority. (c) *Concurrent CAS writes* — any external status write (the
+SSC demo's own issue-comment triggers, for example) races the engine's
+status updates unless a coordinator serializes them. The remaining two
+(human review clients, multiple workers per run) are workload-dependent
+but are exactly what the Execute stage of the ATG lifecycle requires.
+
+Evaluated against the §2 rows (details in §6, evidence in §9):
+
+- State: a translation layer must map provider run state into ATG run
+  events without breaking replay/revision invariants — double
+  bookkeeping, and the provider half can be wrong (§9.11).
+- Artifact handoffs: engine artifact plumbing (Argo artifacts, Tekton
+  workspaces, AWX projects) — functional but each with its own
+  credential and CA story (§9.13).
+- Retries / cancellation: engine semantics actively harmful in places —
+  §9.4 exit-code masking made a failed agent look successful; Tekton
+  run timeouts cancel finally-tasks (§9 known edges).
+- Stale-input / reconciliation: not offered by any measured engine;
+  provider reconciliation ≠ ATG state (coordinate with FLPATH-5018).
+- Cleanup / retention: per-engine and misconfigurable — Tekton's pruner
+  gap (§9.2/§9.9), Argo opt-in podGC (§9.11), AWX built-in (§9.12).
+- Credentials / workspace isolation / resource limits: per-task plumbing,
+  inconsistent across tasks (§9.4); engine workspaces lean on shared
+  PVCs (§9.13 ports).
+- Supporting components required: the engine install itself plus a
+  translation/reconciliation layer that ends up reimplementing much of
+  Option A's controller against a harder interface.
+- Trade-offs, limitations, evidence: least engineering for the happy
+  path, most operational surface for the failure paths. Evidence:
+  §9.1–§9.4 (the deployment effort), §9.11 (stuck-state gap).
 
 ### 4.1 Provider candidates beyond Tekton
 
@@ -216,13 +271,24 @@ ecosystem (Chains signing, Results API) and already-deployed status.
 
 A thin ATG-side intake/reconciliation controller launches and monitors
 provider runs; the provider owns stage execution mechanics. (Mirrors the
-FLPATH-5018 candidate shape: thin controller + Tekton `PipelineRun`s.)
+FLPATH-5018 candidate shape: thin controller + Tekton `PipelineRun`s —
+this spike's proposal instantiates it with Jobs as the primitive.)
 
-- Which responsibilities stay with the service, which move to the provider,
-  and where exactly the boundary sits: TODO
-- All §2 rows: TODO
-- Supporting components required: TODO
-- Trade-offs, limitations, evidence: TODO
+- Which responsibilities stay with the service, which move to the
+  provider, and where exactly the boundary sits: **the boundary is the
+  Job (or Workflow) object**. ATG owns intake, the run journal, CAS,
+  stale-input checks, retry/cancellation decisions, evidence recording,
+  and reconciliation; the provider owns nothing but executing one
+  submitted unit of work to completion. Row-by-row in §6.
+- Supporting components required: the ATG controller + Job launcher;
+  a token-validated intake receiver (~90 lines, §9.13); Argo Workflows
+  only where a stage is genuinely a multi-step DAG (installed and
+  tuned on the reference cluster, §9.11/§9.13).
+- Trade-offs, limitations, evidence: keeps Option A's state story
+  (contract-mandated anyway) while reusing the platform's scheduling
+  and pod lifecycle. The residual risk is provider-side drift, which
+  the controller must verify rather than trust (§9.11 stuck-Running
+  case) — i.e. the reconcile loop is not optional.
 
 ## 6. Comparison matrix and Tekton verdict
 
@@ -243,6 +309,15 @@ every cell cites its backing section. "Jobs" below means plain
 | Credentials | injected into the worker pod by ATG; one mechanism, one place | per-task/per-template plumbing, inconsistent across tasks (§9.4, §9.13) | single ATG injection mechanism (the §9.13 ports show the per-engine cost of alternatives) |
 | Workspace isolation | one Job per worker; k8s namespace + SCC isolation; no shared PVC between base/candidate | engine workspaces often shared-PVC based (§9.13 ports) | per-run ephemeral workspace; no cross-run volume sharing |
 | Resource limits | set on the Job spec by ATG from contract limits | engine-level or omitted (§9.2: request-saturation incident) | **ATG sets requests/limits explicitly** — the §9.2 incident showed omitted requests are the failure mode |
+
+Cross-cutting criteria (§2 footer), recorded per option:
+
+| Cross-cutting | A: Jobs | B: provider-owned | C: hybrid (proposed) |
+|---|---|---|---|
+| Operational effort | lowest (nothing to install; TTL built in) | highest (installs, tuning, retention config; §9.11 Argo needed parallelism + QPS diagnosis; §9.12 AWX needed image build) | low (controller is ATG's own code; Argo optional and pre-tuned) |
+| Local-kind development effort | trivial (Jobs are core k8s) | engine-specific (port-forward + CRDs per engine) | trivial for the Jobs path; Argo testable via the §9.13 template |
+| Observability | worker logs + ATG events; no hidden state | engine UI/APIs useful, but trigger layer opaque (§9.3: silent CEL failures; no payload visibility) | ATG events are the audit surface; receiver logs are plain HTTP |
+| Blast radius when owner fails | a failed ATG controller stalls new runs; in-flight Jobs run to completion and are reconciled on restart | engine-controller failure stalls ALL runs platform-wide (§9.11 rate-limiter collapse; §9.2 request saturation) | same as A; an Argo failure affects only DAG stages, and ATG still holds truth |
 
 **Tekton verdict (required by acceptance criteria): OPTIONAL — not
 selected for the ATG service MVP; retained for the SSC demo.** Reasoning:
@@ -291,16 +366,20 @@ every experiment backing a cell in §3–§5:
 
 | Item | Value |
 |---|---|
-| Source revision (repo commit) | TODO |
-| Candidate versions (Tekton / controllers / kind) | TODO |
-| Configuration and manifests | TODO |
-| Local reproduction command | TODO |
-| Evidence artifacts produced | TODO |
-| Limitations | TODO |
-| Removal or promotion decision | TODO |
+| Source revision (repo commit) | this repository, branch `tg-s2-execution-ownership`, commits `b6ee72d..02f95d6` (evidence appendices §9.8–§9.13 and this proposal); demo source `project-lightpath/ssc-demo@79cd122` (main) with live overrides documented in §9.7 |
+| Candidate versions | OpenShift 4.20.12 / k8s 1.33 / etcd 3.5.24; OpenShift Pipelines 1.24.3 (Tekton + Triggers + Chains + Results API); Argo Workflows v4.1.6 (namespace-install); AWX 24.6.1 via awx-operator 2.19.1; plain `batch/v1` Jobs (k8s core) |
+| Configuration and manifests | §9.7 (environment identities), §9.8/§9.9 (load fixtures + pruner settings), §9.11 (Argo install: server-side CRD apply, RBAC, parallelism=25; Jobs fixture), §9.12 (AWX CR with minimal requests, CA wiring), §9.13 (WorkflowTemplate `atg-generate-tests`, receiver, EE Dockerfile, playbook branch `awx-spike-2`) |
+| Local reproduction command | measurement: `etcdctl endpoint status --cluster -w json` before/during/after waves; submission loops with `oc create -f -` (fixtures above) or `curl` to the webhook receivers; object sizes via `oc get <kind> -o json` + serialized length |
+| Evidence artifacts produced | GitLab MRs !1–!6 on the demo project (Tekton ×2, Argo ×2, AWX ×1, manual-API ×1); the wave tables in §9.8–§9.12; the comparative tables in §9.11/§9.13 |
+| Limitations | single cluster, single observer, demo-scale volumes (~20 real runs; load waves up to 1,500 objects); Argo cost figures come from a degraded-then-recovered run; no kind-based local development was exercised; intermittent `oc`-over-SSH failures required retries throughout (environment artifact, not a finding about any candidate); agent/model variance is a confounder for wall-time comparisons (§9.14) |
+| Removal or promotion decision | promoted: the §6 recommendation (Jobs primitive + Argo optional) proposes the §9.13 Argo port's WorkflowTemplate and receiver pattern as TG-6 starting points; all installed candidates (Argo ns `argo`, AWX ns `awx`) retained on the reference cluster for reviewer inspection; the AWX Execute-stage port is retained as a negative result (trigger/retention excellent, model fit poor) |
 
 Contract/decision/environment identities needed to reproduce the result:
-TODO.
+the SSC demo cluster on titan90 (kubeconfig
+`/home/kni/clusterconfigs/auth/kubeconfig_scc-demo`); the ENMAAS AI
+endpoint profile (§9.14); the GitLab project
+`development/spring-boot-example-application` with its three live
+webhooks (Tekton EventListener, Argo receiver, AWX receiver).
 
 Field evidence gathered so far: §9 (Tekton operational characteristics under
 sustained use — etcd load, retention, trigger-layer reliability, task-content
@@ -792,3 +871,48 @@ Artifacts retained: WorkflowTemplate `atg-generate-tests` and receiver
 (id 11), EE `awx-ee-aider`, credential type "ATG Demo Secrets"; GitLab
 webhooks 3 (Argo receiver) and 4 (AWX receiver); playbook on branch
 `awx-spike-2`.
+
+### 9.14 Agent and model findings relevant to the Execute stage
+
+The Execute stage runs an LLM coding agent (aider) as its worker, so the
+agent-layer findings are execution findings even though they are not
+engine findings. All observed on the SSC deployment:
+
+- **Model selection is workload-dependent and must be configurable.**
+  `rits/zai-org/glm-5-3` completed the small remediation task (single
+  pom edit) reliably but never converged on test generation — 15–21
+  minutes of chat reflection with zero applied edits, timing out on
+  every attempt. Switching the same harness to `gpt-5.6-luna` produced
+  passing tests in ~5 minutes. An execution design that hardcodes a
+  model (or a single provider) inherits this failure mode.
+- **Model identifiers are not portable across client libraries.**
+  aider/litellm requires the provider-qualified form (`openai/<id>`)
+  when the id contains slashes, while the OpenAI SDK sends the model
+  string verbatim and rejects the prefixed form — one configuration
+  value cannot serve both consumers. TG-6 should keep a single
+  canonical model id in the contract and qualify per-client at the
+  adapter boundary.
+- **Agent time budgets belong in the execution contract, not the task
+  script.** The original pipeline hardcoded `AGENT_TIMEOUT`/budgets in
+  a Task body (§9.4); raising them required live patching plus an Argo
+  ignore rule. Timeouts, retry counts, and budgets are execution
+  policy and should flow from the run/admission parameters.
+- **SDK trust stores age independently of the platform.** The
+  `ai-python` image's certifi bundle predated the endpoint's 2026
+  Let's Encrypt root hierarchy and failed TLS while system-tooling
+  verification succeeded (§9.7-era finding); the fix (a CA-bundle
+  ConfigMap + `AI_CA_BUNDLE`) is another per-image dependency that a
+  single ATG credential/CA injection mechanism (§6) would collapse.
+- **Agent artifacts leak into commits.** Both functional ports
+  committed aider's `.aider.*` cache/history files because the
+  "commit everything" publication step did not exclude them; the
+  Tekton task does. Any Execute design must define the worker's
+  commit hygiene (excludes, or a dedicated artifact path).
+
+Also recorded for reproducibility: large CRD server-side applies
+(Argo install) timed out against etcd while a load wave was running —
+control-plane changes and load bursts contend; and intermittent
+`oc`-over-SSH failures required retries throughout the measurement
+campaign (an environment artifact of the SSH session handling, not a
+finding about any candidate, but it explains occasional retries in the
+reproduction transcripts).
