@@ -2,7 +2,7 @@ GO ?= go
 OUT ?= bin/atg-control
 GOFILES := $(shell $(GO) list -f '{{.Dir}}/*.go' ./...)
 
-.PHONY: check fmt test race vet build package clean
+.PHONY: check fmt test test-integration race vet build package clean
 
 check: fmt test vet build package
 
@@ -11,6 +11,10 @@ fmt:
 
 test:
 	$(GO) test ./...
+
+test-integration:
+	@test -n "$${ATG_TEST_DATABASE_URL:-}" || { printf '%s\n' 'ATG_TEST_DATABASE_URL must point to a disposable PostgreSQL test database'; exit 2; }
+	ATG_TEST_DATABASE_URL="$${ATG_TEST_DATABASE_URL}" $(GO) test -count=1 -v ./...
 
 race:
 	$(GO) test -race ./...

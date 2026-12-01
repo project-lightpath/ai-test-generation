@@ -34,7 +34,13 @@ resolver must produce matching approved task specifications. Authentication,
 authorization, resolution, and audit are required ports, and unconfigured
 operations return 503. The executable deliberately wires none of these adapters
 until their production implementations are selected. PostgreSQL integration tests
-run when `ATG_TEST_DATABASE_URL` is set. `internal/testkit` contains only
+run when `ATG_TEST_DATABASE_URL` is set. Run all database-backed control flows,
+including the HTTP quality decision/persistence/replay path, with
+`ATG_TEST_DATABASE_URL=<disposable PostgreSQL URL> make test-integration`; the
+target fails instead of silently skipping when the variable is unset. The quality
+flow uses test-only authorization and evidence adapters and seeds terminal task
+records, so it verifies the API and durable decision boundary without claiming a
+production adapter composition. `internal/testkit` contains only
 deterministic development/test substitutes; the production executable does not
 import or select them. S3-compatible storage and a concrete cluster API client
 remain open. `internal/provider/tekton` supplies provisional resource rendering,

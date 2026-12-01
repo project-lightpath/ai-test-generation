@@ -43,7 +43,7 @@ func TestReadinessFailsClosedForUnconfiguredDependencies(t *testing.T) {
 	if body.Status != "not_ready" {
 		t.Fatalf("readiness status = %q, want not_ready", body.Status)
 	}
-	for _, name := range []string{"postgres", "artifact_store", "provider", "execution_api"} {
+	for _, name := range []string{"postgres", "artifact_store", "provider", "execution_api", "quality_api"} {
 		if body.Checks[name] != "unconfigured" {
 			t.Errorf("check %q = %q, want unconfigured", name, body.Checks[name])
 		}
@@ -59,6 +59,11 @@ func TestReadinessRequiresEveryDependency(t *testing.T) {
 		{name: "missing artifact store", deps: Dependencies{Postgres: true, Provider: true, Execution: readyExecutionAPI()}},
 		{name: "missing provider", deps: Dependencies{Postgres: true, ArtifactStore: true, Execution: readyExecutionAPI()}},
 		{name: "missing execution API adapters", deps: Dependencies{Postgres: true, ArtifactStore: true, Provider: true}},
+		{name: "missing quality analyzer", deps: Dependencies{Postgres: true, ArtifactStore: true, Provider: true, Execution: func() *ExecutionAPI {
+			api := readyExecutionAPI()
+			api.QualityAnalyzer = nil
+			return api
+		}()}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -79,5 +84,21 @@ func TestReadinessSucceedsOnlyWhenEveryDependencyIsReady(t *testing.T) {
 	)
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
+	}
+}
+
+func TestQualityRoutesFailClosedWhenUnconfigured(t *testing.T) {
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/execution-pairs/pair-1/quality"},
+		{method: http.MethodGet, path: "/execution-pairs/pair-1/quality/quality-1"},
+	} {
+		response := httptest.NewRecorder()
+		NewHandler(Dependencies{}).ServeHTTP(response, httptest.NewRequest(route.method, route.path, nil))
+		if response.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s status = %d, want %d", route.method, route.path, response.Code, http.StatusServiceUnavailable)
+		}
 	}
 }

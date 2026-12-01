@@ -23,6 +23,8 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	} else {
 		mux.HandleFunc("POST /execution-pairs", unavailable)
 		mux.HandleFunc("GET /execution-pairs/{pairID}", unavailable)
+		mux.HandleFunc("POST /execution-pairs/{pairID}/quality", unavailable)
+		mux.HandleFunc("GET /execution-pairs/{pairID}/quality/{qualityID}", unavailable)
 		mux.HandleFunc("GET /executions/{taskID}", unavailable)
 		mux.HandleFunc("POST /execution-pairs/{pairID}/cancel", unavailable)
 	}
@@ -43,6 +45,7 @@ func ready(w http.ResponseWriter, dependencies Dependencies) {
 		"artifact_store": dependencyStatus(dependencies.ArtifactStore),
 		"provider":       dependencyStatus(dependencies.Provider),
 		"execution_api":  dependencyStatus(dependencies.Execution.Ready()),
+		"quality_api":    dependencyStatus(dependencies.Execution.QualityReady()),
 	}
 	status := http.StatusOK
 	state := "ready"
