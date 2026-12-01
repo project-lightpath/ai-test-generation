@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"slices"
@@ -119,19 +120,32 @@ type Generation struct {
 }
 
 type TestFact struct {
-	ID                     string   `json:"test_id"`
-	Path                   string   `json:"path"`
-	Fingerprint            string   `json:"fingerprint"`
-	AssertionCount         int      `json:"assertion_count"`
-	TrivialAssertions      int      `json:"trivial_assertions"`
-	StrongAssertions       int      `json:"strong_assertions"`
-	Symbols                []string `json:"symbols"`
-	TargetCalls            []string `json:"target_calls"`
-	TargetAnalysisComplete bool     `json:"target_analysis_complete"`
-	PreviousAssertions     int      `json:"previous_assertions"`
-	PreviousTrivial        int      `json:"previous_trivial_assertions"`
-	PreviousStrong         int      `json:"previous_strong_assertions"`
-	HadPreviousTest        bool     `json:"had_previous_test"`
+	ID                                string          `json:"test_id"`
+	Path                              string          `json:"path"`
+	Fingerprint                       string          `json:"fingerprint"`
+	AssertionCount                    int             `json:"assertion_count"`
+	TrivialAssertions                 int             `json:"trivial_assertions"`
+	StrongAssertions                  int             `json:"strong_assertions"`
+	Assertions                        []AssertionFact `json:"assertions"`
+	AssertionAnalysisComplete         bool            `json:"assertion_analysis_complete"`
+	Symbols                           []string        `json:"symbols"`
+	TargetCalls                       []string        `json:"target_calls"`
+	TargetAnalysisComplete            bool            `json:"target_analysis_complete"`
+	PreviousAssertions                int             `json:"previous_assertions"`
+	PreviousTrivial                   int             `json:"previous_trivial_assertions"`
+	PreviousStrong                    int             `json:"previous_strong_assertions"`
+	PreviousFingerprint               string          `json:"previous_fingerprint,omitempty"`
+	PreviousAssertionFacts            []AssertionFact `json:"previous_assertions_detail,omitempty"`
+	PreviousTargetCalls               []string        `json:"previous_target_calls,omitempty"`
+	PreviousAssertionAnalysisComplete bool            `json:"previous_assertion_analysis_complete,omitempty"`
+	PreviousTargetAnalysisComplete    bool            `json:"previous_target_analysis_complete,omitempty"`
+	HadPreviousTest                   bool            `json:"had_previous_test"`
+}
+
+type AssertionFact struct {
+	API                   string   `json:"api"`
+	ExpectedExceptionType string   `json:"expected_exception_type,omitempty"`
+	TargetCalls           []string `json:"target_calls,omitempty"`
 }
 
 type Analysis struct {
@@ -167,10 +181,17 @@ func (a JavaSourceAnalyzer) Analyze(testsBytes, baselineBytes []byte, testsDiges
 
 type SubjectEvidence struct {
 	TaskID              string
+	TaskStatus          string
 	SpecificationBytes  []byte
 	ResultBytes         []byte
 	ResultRef           execution.Artifact
+	Reports             []ReportArtifactEvidence
 	CurrentTaskRevision int64
+}
+
+type ReportArtifactEvidence struct {
+	Reference execution.Artifact
+	Bytes     []byte
 }
 
 type Input struct {
@@ -197,14 +218,17 @@ type Evidence struct {
 	Generation           Generation
 	BaseResultBytes      []byte
 	CandidateResultBytes []byte
+	BaseReports          []ReportArtifactEvidence
+	CandidateReports     []ReportArtifactEvidence
 	PolicyID             string
 	PolicyDigest         string
 }
 
 type decodedSubject struct {
-	spec      execution.TaskSpec
-	result    execution.ExecutionResult
-	resultRef execution.Artifact
+	spec       execution.TaskSpec
+	result     execution.ExecutionResult
+	resultRef  execution.Artifact
+	taskStatus string
 }
 
 func Evaluate(input Input) Result {
@@ -270,6 +294,11 @@ func inputArtifacts(input Input) []execution.Artifact {
 		input.Plan.Artifact, input.Generation.Manifest, input.Generation.Tests, input.Generation.BaselineTests,
 		input.Base.ResultRef, input.Candidate.ResultRef,
 	}
+	for _, evidence := range [][]ReportArtifactEvidence{input.Base.Reports, input.Candidate.Reports} {
+		for _, report := range evidence {
+			values = append(values, report.Reference)
+		}
+	}
 	byID := make(map[string]execution.Artifact, len(values))
 	for _, value := range values {
 		if value.ArtifactID == "" {
@@ -321,7 +350,136 @@ func decodeSubject(evidence SubjectEvidence, role string) (decodedSubject, Check
 	if result.Status == execution.ResultProvisional || !result.Cleanup.TerminationConfirmed {
 		return decodedSubject{}, Check{Status: CheckNotRun, Reason: role + " execution is provisional or termination is unconfirmed"}
 	}
-	return decodedSubject{spec: spec, result: result, resultRef: evidence.ResultRef}, Check{Status: CheckPass}
+	if status, reason := validateTestReports(result.Tests, evidence.Reports); status != CheckPass {
+		return decodedSubject{}, Check{Status: status, Reason: reason}
+	}
+	return decodedSubject{spec: spec, result: result, resultRef: evidence.ResultRef, taskStatus: evidence.TaskStatus}, Check{Status: CheckPass}
+}
+
+type junitCase struct {
+	Classname string          `xml:"classname,attr"`
+	Name      string          `xml:"name,attr"`
+	Children  []junitCaseNode `xml:",any"`
+}
+
+type junitCaseNode struct {
+	XMLName xml.Name
+}
+
+type junitSuite struct {
+	Cases  []junitCase  `xml:"testcase"`
+	Suites []junitSuite `xml:"testsuite"`
+}
+
+type junitDocument struct {
+	XMLName xml.Name
+	Cases   []junitCase  `xml:"testcase"`
+	Suites  []junitSuite `xml:"testsuite"`
+}
+
+func validateTestReports(summary execution.TestExecutionEvidence, reports []ReportArtifactEvidence) (CheckStatus, string) {
+	const maxTotalReportBytes = 10_000_000
+	if len(summary.ReportArtifacts) == 0 || len(reports) != len(summary.ReportArtifacts) {
+		return CheckInconclusive, "execution result report references have no matching report bytes"
+	}
+	byID := make(map[string]ReportArtifactEvidence, len(reports))
+	totalBytes := 0
+	for _, report := range reports {
+		if len(report.Bytes) > maxTotalReportBytes-totalBytes {
+			return CheckInconclusive, "JUnit report evidence exceeds the analyzer size bound"
+		}
+		totalBytes += len(report.Bytes)
+		if report.Reference.ArtifactID == "" || len(report.Bytes) == 0 || report.Reference.Validate() != nil ||
+			report.Reference.Digest != digest(report.Bytes) || report.Reference.SizeBytes != int64(len(report.Bytes)) {
+			return CheckInconclusive, "JUnit report bytes do not match their artifact reference"
+		}
+		if _, duplicate := byID[report.Reference.ArtifactID]; duplicate {
+			return CheckInconclusive, "JUnit report artifact references are ambiguous"
+		}
+		byID[report.Reference.ArtifactID] = report
+	}
+	reported := map[string]string{}
+	for _, ref := range summary.ReportArtifacts {
+		report, ok := byID[ref.ArtifactID]
+		if !ok || report.Reference != ref || ref.MediaType != "application/xml" && ref.MediaType != "text/xml" && ref.MediaType != "application/junit+xml" {
+			return CheckInconclusive, "JUnit report reference differs from execution-result summary"
+		}
+		var document junitDocument
+		if err := xml.Unmarshal(report.Bytes, &document); err != nil || document.XMLName.Local != "testsuite" && document.XMLName.Local != "testsuites" {
+			return CheckInconclusive, "JUnit report is malformed or uses an unsupported root element"
+		}
+		cases := append([]junitCase(nil), document.Cases...)
+		for _, suite := range document.Suites {
+			collectJUnitCases(suite, &cases)
+		}
+		if len(cases) == 0 {
+			if len(summary.ExecutedTestIDs) == 0 && len(summary.FailedTestIDs) == 0 && len(summary.SkippedTestIDs) == 0 {
+				continue
+			}
+			return CheckInconclusive, "JUnit report contains no test cases"
+		}
+		for _, testCase := range cases {
+			if testCase.Classname == "" || testCase.Name == "" {
+				return CheckInconclusive, "JUnit test case has no class or method identity"
+			}
+			id := testCase.Classname + "#" + testCase.Name
+			status, failedCase, skippedCase := "passed", false, false
+			for _, child := range testCase.Children {
+				switch child.XMLName.Local {
+				case "failure", "error", "rerunFailure", "rerunError", "flakyFailure":
+					failedCase = true
+				case "skipped":
+					skippedCase = true
+				case "system-out", "system-err":
+				default:
+					return CheckInconclusive, "JUnit report contains an unsupported test-case outcome element"
+				}
+			}
+			if failedCase && skippedCase {
+				return CheckInconclusive, "JUnit test case is both failed and skipped"
+			}
+			if failedCase {
+				status = "failed"
+			} else if skippedCase {
+				status = "skipped"
+			}
+			if _, duplicate := reported[id]; duplicate {
+				return CheckInconclusive, "JUnit report contains duplicate test identities"
+			}
+			reported[id] = status
+		}
+	}
+	if !sameSet(mapKeysString(reported), summary.ExecutedTestIDs) {
+		return CheckInconclusive, "JUnit test identities do not match executed-test summary"
+	}
+	var failed, skipped []string
+	for id, status := range reported {
+		if status == "failed" {
+			failed = append(failed, id)
+		}
+		if status == "skipped" {
+			skipped = append(skipped, id)
+		}
+	}
+	if !sameSet(failed, summary.FailedTestIDs) || !sameSet(skipped, summary.SkippedTestIDs) {
+		return CheckInconclusive, "JUnit outcomes conflict with execution-result test summary"
+	}
+	return CheckPass, ""
+}
+
+func collectJUnitCases(suite junitSuite, cases *[]junitCase) {
+	*cases = append(*cases, suite.Cases...)
+	for _, nested := range suite.Suites {
+		collectJUnitCases(nested, cases)
+	}
+}
+
+func mapKeysString(values map[string]string) []string {
+	result := make([]string, 0, len(values))
+	for value := range values {
+		result = append(result, value)
+	}
+	return result
 }
 
 func pairStatus(input Input, base, candidate decodedSubject) CheckStatus {
@@ -444,6 +602,9 @@ func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
 	if len(plan.Objectives) == 0 {
 		return CheckNotRun
 	}
+	if len(plan.ObjectiveRefs) != len(plan.Objectives) || !uniqueStrings(plan.ObjectiveRefs) {
+		return CheckInconclusive
+	}
 	seen := map[string]struct{}{}
 	plannedTests := map[string]struct{}{}
 	for _, objective := range plan.Objectives {
@@ -489,7 +650,7 @@ func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
 			return CheckInconclusive
 		}
 	}
-	if !sameSet(mapKeys(plannedTests), generation.ExpectedTestIDs) {
+	if !sameSet(mapKeys(seen), plan.ObjectiveRefs) || !sameSet(mapKeys(plannedTests), generation.ExpectedTestIDs) {
 		return CheckInconclusive
 	}
 	if _, ok := approvedExpectedOutcomes(plan); !ok {
@@ -502,8 +663,10 @@ func sameCoverage(left, right []Objective) bool {
 	normalize := func(values []Objective) []Objective {
 		result := append([]Objective(nil), values...)
 		for i := range result {
-			result[i].TestIDs = compactIDs(result[i].TestIDs)
-			result[i].TargetSymbols = compactIDs(result[i].TargetSymbols)
+			result[i].TestIDs = append([]string(nil), result[i].TestIDs...)
+			result[i].TargetSymbols = append([]string(nil), result[i].TargetSymbols...)
+			slices.Sort(result[i].TestIDs)
+			slices.Sort(result[i].TargetSymbols)
 			slices.SortFunc(result[i].ExpectedOutcomes, func(a, b ExpectedOutcome) int { return strings.Compare(a.TestID, b.TestID) })
 		}
 		slices.SortFunc(result, func(a, b Objective) int { return strings.Compare(a.Ref, b.Ref) })
@@ -550,11 +713,11 @@ func analysisStatus(input Input) CheckStatus {
 	if !validIdentity(input.Analysis.Identity) || input.Analysis.InputDigest == "" || input.Analysis.InputDigest != AnalysisInputDigest(input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest) || len(input.Analysis.Tests) == 0 {
 		return CheckInconclusive
 	}
-	expected := map[string]Objective{}
+	expected := map[string][]Objective{}
 	for _, objective := range input.Plan.Objectives {
 		if objective.Disposition == "planned" {
 			for _, testID := range objective.TestIDs {
-				expected[testID] = objective
+				expected[testID] = append(expected[testID], objective)
 			}
 		}
 	}
@@ -570,22 +733,38 @@ func analysisStatus(input Input) CheckStatus {
 			return CheckFail
 		}
 		seenIDs[fact.ID] = struct{}{}
+		objectives, planned := expected[fact.ID]
+		if !planned {
+			if unchangedExistingTest(fact) {
+				continue
+			}
+			return CheckFail
+		}
 		if _, duplicate := seenFingerprints[fact.Fingerprint]; duplicate {
 			return CheckFail
 		}
 		seenFingerprints[fact.Fingerprint] = struct{}{}
-		if _, approved := expected[fact.ID]; !approved {
-			return CheckFail
+		if !fact.AssertionAnalysisComplete || !fact.TargetAnalysisComplete {
+			return CheckInconclusive
 		}
 		if fact.AssertionCount < 1 || fact.TrivialAssertions >= fact.AssertionCount {
 			return CheckFail
 		}
-		if fact.HadPreviousTest && (fact.AssertionCount < fact.PreviousAssertions || fact.TrivialAssertions > fact.PreviousTrivial || fact.StrongAssertions < fact.PreviousStrong) {
+		if fact.HadPreviousTest && (fact.AssertionCount < fact.PreviousAssertions || fact.TrivialAssertions > fact.PreviousTrivial || fact.StrongAssertions < fact.PreviousStrong || !assertionsNotWeaker(fact.PreviousAssertionFacts, fact.Assertions)) {
 			return CheckFail
 		}
-		objective := expected[fact.ID]
-		if !containsTargetCall(fact.TargetCalls, objective.TargetSymbols) {
-			if !fact.TargetAnalysisComplete {
+		for _, objective := range objectives {
+			if containsTargetAssertion(fact.Assertions, objective.TargetSymbols) {
+				continue
+			}
+			var assertedCalls []string
+			for _, assertion := range fact.Assertions {
+				assertedCalls = append(assertedCalls, assertion.TargetCalls...)
+			}
+			if len(assertedCalls) > 0 {
+				return CheckFail
+			}
+			if len(fact.TargetCalls) > 0 {
 				return CheckInconclusive
 			}
 			return CheckFail
@@ -604,11 +783,61 @@ func analysisStatus(input Input) CheckStatus {
 	return CheckPass
 }
 
+func unchangedExistingTest(fact TestFact) bool {
+	return fact.HadPreviousTest && fact.Fingerprint == fact.PreviousFingerprint &&
+		fact.AssertionAnalysisComplete == fact.PreviousAssertionAnalysisComplete &&
+		fact.TargetAnalysisComplete == fact.PreviousTargetAnalysisComplete &&
+		slices.Equal(fact.TargetCalls, fact.PreviousTargetCalls) && sameAssertionFacts(fact.Assertions, fact.PreviousAssertionFacts)
+}
+
+func sameAssertionFacts(left, right []AssertionFact) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i].API != right[i].API || left[i].ExpectedExceptionType != right[i].ExpectedExceptionType || !sameSet(left[i].TargetCalls, right[i].TargetCalls) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsTargetAssertion(assertions []AssertionFact, targets []string) bool {
+	for _, assertion := range assertions {
+		if containsTargetCall(assertion.TargetCalls, targets) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertionsNotWeaker(previous, current []AssertionFact) bool {
+	for _, prior := range previous {
+		if prior.API != "assertThrows" {
+			continue
+		}
+		preserved := false
+		for _, candidate := range current {
+			if candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && sameSet(candidate.TargetCalls, prior.TargetCalls) {
+				preserved = true
+				break
+			}
+		}
+		if !preserved {
+			return false
+		}
+	}
+	return true
+}
+
 func executionStatus(input Input, base, candidate decodedSubject, decoded bool) CheckStatus {
 	if !decoded {
 		return CheckNotRun
 	}
 	for _, subject := range []decodedSubject{base, candidate} {
+		if subject.taskStatus == "cancelled" || subject.taskStatus == "cancel_requested" {
+			return CheckInconclusive
+		}
 		result := subject.result
 		if result.Status == execution.ResultCompleted {
 			if result.ObservedOutcome != execution.ResultCompleted || result.FailureCategory != "" || !allPhasesSucceeded(result) {
@@ -912,17 +1141,24 @@ func inputDigest(input Input) string {
 }
 
 func (r Result) Validate() error {
-	if r.Contract != "atg.quality" || r.Version != "1.0" || r.QualityID == "" || r.RunID == "" || r.PairID == "" || r.GenerationID == "" || r.PlanID == "" || r.PlanRevision < 1 || r.EvaluatedRevision < 1 ||
+	if r.Contract != "atg.quality" || r.Version != "1.0" || r.QualityID == "" || r.RunID == "" || r.PairID == "" || r.GenerationID == "" || r.EvaluatedRevision < 1 ||
 		r.DecisionRevision < 1 || r.BaseTaskRevision < 1 || r.CandidateTaskRevision < 1 ||
 		!slices.Contains([]string{"differential", "same_subject_control"}, r.ComparisonMode) ||
 		r.GateVersion == "" || r.PolicyID == "" || !validDigest(r.PolicyDigest) || !validDigest(r.InputDigest) || len(r.InputRefs) < 4 || len(r.ExecutionRefs) != 2 || len(r.Checks) == 0 || !validIdentity(r.GenerationWorker) || !validIdentity(r.Analyzer) {
 		return fmt.Errorf("quality result identity or provenance is incomplete")
 	}
-	if _, err := time.Parse(time.RFC3339Nano, r.EvaluatedAt); err != nil {
-		return fmt.Errorf("quality result evaluation time is invalid")
-	}
 	if !slices.Contains([]Outcome{OutcomeValidated, OutcomeFixedBehavior, OutcomeFailed, OutcomeBlocked, OutcomeInconclusive, OutcomeStatedGap}, r.Outcome) {
 		return fmt.Errorf("quality result outcome is invalid")
+	}
+	if r.PlanID == "" {
+		if r.PlanRevision != 0 || r.Outcome == OutcomeValidated || r.Outcome == OutcomeFixedBehavior || r.Outcome == OutcomeStatedGap {
+			return fmt.Errorf("quality result outcome requires approved plan provenance")
+		}
+	} else if r.PlanRevision < 1 {
+		return fmt.Errorf("quality result plan revision is invalid")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, r.EvaluatedAt); err != nil {
+		return fmt.Errorf("quality result evaluation time is invalid")
 	}
 	if r.QualityID != "quality-"+strings.TrimPrefix(r.InputDigest, "sha256:") || !uniqueStrings(r.ExecutionRefs) {
 		return fmt.Errorf("quality result identity does not bind its inputs")

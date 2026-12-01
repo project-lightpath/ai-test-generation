@@ -1,0 +1,37 @@
+{
+  "contract": "atg.quality",
+  "version": "1.0",
+  "quality_id": "quality-no-plan-1",
+  "run_id": "run-no-plan-1",
+  "pair_id": "pair-no-plan-1",
+  "generation_id": "generation-no-plan-1",
+  "evaluated_revision": 3,
+  "decision_revision": 1,
+  "base_task_revision": 2,
+  "candidate_task_revision": 2,
+  "comparison_mode": "differential",
+  "evaluated_at": "2026-12-01T16:00:00Z",
+  "gate_version": "1.0.0",
+  "policy_id": "quality-policy-1",
+  "policy_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "input_digest": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "input_refs": [
+    {"artifact_id": "manifest-1", "media_type": "application/vnd.atg.generation+json", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+    {"artifact_id": "tests-1", "media_type": "application/vnd.atg.materialized-tests+json", "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+    {"artifact_id": "baseline-1", "media_type": "application/vnd.atg.base-files+json", "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+    {"artifact_id": "result-base-1", "media_type": "application/vnd.atg.execution-result+json", "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"},
+    {"artifact_id": "result-candidate-1", "media_type": "application/vnd.atg.execution-result+json", "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"}
+  ],
+  "execution_refs": ["task-base-1", "task-candidate-1"],
+  "generation_worker": {"kind": "generation-worker", "id": "worker-1", "version": "1.0.0", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+  "analyzer": {"kind": "quality-analyzer", "id": "java-source", "version": "1.0.0", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  "checks": [
+    {"name": "evidence-completeness", "status": "pass"},
+    {"name": "pair-binding", "status": "inconclusive", "reason": "approved plan evidence is unavailable"},
+    {"name": "plan-coverage", "status": "not_run"},
+    {"name": "generated-test-quality", "status": "not_run"},
+    {"name": "execution-manifest", "status": "not_run"},
+    {"name": "differential-oracle", "status": "inconclusive"}
+  ],
+  "outcome": "inconclusive"
+}

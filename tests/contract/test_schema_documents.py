@@ -158,6 +158,7 @@ class ContractSchemaTests(unittest.TestCase):
             "execution-error.json": "execution-error",
             "provider-observation.json": "provider-observation",
             "quality.json": "quality",
+            "quality-inconclusive-no-plan.json": "quality",
             "quality-evaluation-request.json": "quality-evaluation-request",
             "provenance.json": "provenance",
             "preflight.json": "preflight",

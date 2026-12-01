@@ -450,11 +450,13 @@ func (a *ExecutionAPI) evaluateQuality(w http.ResponseWriter, r *http.Request) {
 		BaseTaskRevision:   base.Revision, CandidateTaskRevision: candidate.Revision,
 		ComparisonMode: baseSpec.ComparisonMode, Plan: evidence.Plan, Generation: evidence.Generation,
 		Base: quality.SubjectEvidence{
-			TaskID: base.TaskID, SpecificationBytes: base.Specification, ResultBytes: evidence.BaseResultBytes,
+			TaskID: base.TaskID, TaskStatus: base.Status, SpecificationBytes: base.Specification, ResultBytes: evidence.BaseResultBytes,
+			Reports:             evidence.BaseReports,
 			CurrentTaskRevision: base.Revision,
 		},
 		Candidate: quality.SubjectEvidence{
-			TaskID: candidate.TaskID, SpecificationBytes: candidate.Specification, ResultBytes: evidence.CandidateResultBytes,
+			TaskID: candidate.TaskID, TaskStatus: candidate.Status, SpecificationBytes: candidate.Specification, ResultBytes: evidence.CandidateResultBytes,
+			Reports:             evidence.CandidateReports,
 			CurrentTaskRevision: candidate.Revision,
 		},
 		Analysis: analysis, PolicyID: evidence.PolicyID, PolicyDigest: evidence.PolicyDigest, EvaluatedAt: now,

@@ -42,7 +42,7 @@ EXAMPLES = {
     "execution-pair-view": "execution-pair-view.json",
     "execution-error": "execution-error.json",
     "provider-observation": "provider-observation.json",
-    "quality": "quality.json",
+    "quality": ["quality.json", "quality-inconclusive-no-plan.json"],
     "quality-evaluation-request": "quality-evaluation-request.json",
     "provenance": "provenance.json",
     "preflight": "preflight.json",

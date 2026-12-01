@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -46,25 +47,11 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 
 	prior, err := loadQualityByIdempotency(ctx, tx, pairID, idempotencyKey)
 	if err == nil {
-		if prior.InputDigest != result.InputDigest {
+		if prior.InputDigest != result.InputDigest || !sameQualityDecision(prior, result) {
 			return quality.Result{}, false, execution.ErrIdempotencyConflict
 		}
 		if err := tx.Commit(); err != nil {
 			return quality.Result{}, false, fmt.Errorf("commit quality decision replay: %w", err)
-		}
-		return prior, false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return quality.Result{}, false, err
-	}
-
-	prior, err = loadQualityByInput(ctx, tx, pairID, result.InputDigest)
-	if err == nil {
-		if err := bindQualityIdempotency(ctx, tx, pairID, idempotencyKey, result.InputDigest, prior.QualityID, now); err != nil {
-			return quality.Result{}, false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return quality.Result{}, false, fmt.Errorf("commit quality decision replay mapping: %w", err)
 		}
 		return prior, false, nil
 	}
@@ -84,6 +71,9 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 		return quality.Result{}, false, execution.ErrStaleRevision
 	}
 	if !qualityTaskTerminal(base.Status) || !qualityTaskTerminal(candidate.Status) {
+		return quality.Result{}, false, execution.ErrResultNotReady
+	}
+	if positiveQualityOutcome(result.Outcome) && (base.Status == "cancelled" || candidate.Status == "cancelled") {
 		return quality.Result{}, false, execution.ErrResultNotReady
 	}
 	baseResultID, candidateResultID := base.TaskID, candidate.TaskID
@@ -113,6 +103,22 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 		baseSpec.ExpectedRunRevision != result.EvaluatedRevision || candidateSpec.ExpectedRunRevision != result.EvaluatedRevision ||
 		baseSpec.GenerationID != result.GenerationID || candidateSpec.GenerationID != result.GenerationID {
 		return quality.Result{}, false, execution.ErrResultConflict
+	}
+	prior, err = loadQualityByInput(ctx, tx, pairID, result.InputDigest)
+	if err == nil {
+		if !sameQualityDecision(prior, result) {
+			return quality.Result{}, false, execution.ErrIdempotencyConflict
+		}
+		if err := bindQualityIdempotency(ctx, tx, pairID, idempotencyKey, result.InputDigest, prior.QualityID, now); err != nil {
+			return quality.Result{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return quality.Result{}, false, fmt.Errorf("commit quality decision replay mapping: %w", err)
+		}
+		return prior, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return quality.Result{}, false, err
 	}
 	var latestDecisionRevision int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(decision_revision), 0) FROM execution_quality_decisions WHERE pair_id = $1`, pairID).Scan(&latestDecisionRevision); err != nil {
@@ -161,6 +167,16 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 		return quality.Result{}, false, fmt.Errorf("commit quality decision: %w", err)
 	}
 	return result, true, nil
+}
+
+func sameQualityDecision(prior, candidate quality.Result) bool {
+	prior.EvaluatedAt, candidate.EvaluatedAt = "", ""
+	prior.DecisionRevision, candidate.DecisionRevision = 0, 0
+	return reflect.DeepEqual(prior, candidate)
+}
+
+func positiveQualityOutcome(outcome quality.Outcome) bool {
+	return outcome == quality.OutcomeValidated || outcome == quality.OutcomeFixedBehavior || outcome == quality.OutcomeStatedGap
 }
 
 func (s *Store) GetQualityDecision(ctx context.Context, pairID, qualityID string) (quality.Result, error) {

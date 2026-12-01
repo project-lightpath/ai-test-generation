@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -29,6 +30,14 @@ func TestPostgresQualityDecisionIsRevisionBoundAndIdempotent(t *testing.T) {
 	if err != nil || !created || first.DecisionRevision != 1 || first.Outcome != quality.OutcomeBlocked {
 		t.Fatalf("persist quality = %#v, created %t, err %v", first, created, err)
 	}
+	changedDecision := result
+	changedDecision.Checks = append([]quality.Check(nil), result.Checks...)
+	changedDecision.Checks[0].Reason = "different result for unchanged input"
+	for _, key := range []string{"quality-key-1", "quality-key-new-decision"} {
+		if _, _, err := store.PersistQualityDecision(ctx, pair.PairID, key, 5, 5, changedDecision, now); !errors.Is(err, execution.ErrIdempotencyConflict) {
+			t.Fatalf("same-input changed-decision key %q error = %v, want conflict", key, err)
+		}
+	}
 	if _, err := store.db.ExecContext(ctx, `UPDATE execution_tasks SET revision = 6 WHERE pair_id = $1`, pair.PairID); err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +48,12 @@ func TestPostgresQualityDecisionIsRevisionBoundAndIdempotent(t *testing.T) {
 	replayed, created, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-key-1", 5, 5, result, now.Add(time.Second))
 	if err != nil || created || replayed.QualityID != first.QualityID || replayed.EvaluatedAt != first.EvaluatedAt {
 		t.Fatalf("quality replay = %#v, created %t, err %v", replayed, created, err)
+	}
+	if _, _, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-key-new-stale", 5, 5, result, now.Add(2*time.Second)); !errors.Is(err, execution.ErrStaleRevision) {
+		t.Fatalf("fresh key for stale decision error = %v, want stale revision", err)
+	}
+	if _, err := store.GetQualityDecisionByIdempotency(ctx, pair.PairID, "quality-key-new-stale", 1, 5, 5); !errors.Is(err, execution.ErrQualityNotFound) {
+		t.Fatalf("stale fresh key unexpectedly bound to a decision: %v", err)
 	}
 	loaded, err := store.GetQualityDecision(ctx, pair.PairID, first.QualityID)
 	if err != nil || loaded.InputDigest != first.InputDigest || loaded.Outcome != first.Outcome {
@@ -62,6 +77,82 @@ func TestPostgresQualityDecisionIsRevisionBoundAndIdempotent(t *testing.T) {
 	}
 	if decisions != 1 || events != 1 {
 		t.Fatalf("decision/event counts = %d/%d, want one each", decisions, events)
+	}
+}
+
+func TestPostgresCancelledTaskCannotSupportPositiveQualityDecision(t *testing.T) {
+	store := integrationStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pair, created, err := store.CreatePair(ctx, pairInput(t, now, "same_subject_control", nil))
+	if err != nil || !created {
+		t.Fatalf("create pair = %#v, created %t, err %v", pair, created, err)
+	}
+	cleanupPair(t, store, pair.PairID)
+	baseRef := execution.Artifact{ArtifactID: "cancelled-base-result", MediaType: execution.ExecutionResultMediaType, Digest: execution.DigestTaskSpec([]byte("base")), SizeBytes: 4}
+	candidateRef := execution.Artifact{ArtifactID: "cancelled-candidate-result", MediaType: execution.ExecutionResultMediaType, Digest: execution.DigestTaskSpec([]byte("candidate")), SizeBytes: 9}
+	for _, item := range []struct {
+		taskID string
+		ref    execution.Artifact
+	}{{pair.BaseTaskID, baseRef}, {pair.CandidateTaskID, candidateRef}} {
+		refBytes, err := json.Marshal(item.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE execution_tasks SET status = 'cancelled', revision = 5, execution_result_bytes = $2 WHERE task_id = $1`, item.taskID, refBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := persistedQualityResult(pair, now, 5, 5, strings.Repeat("a", 64))
+	result.Outcome = quality.OutcomeValidated
+	result.ExecutionRefs = []string{baseRef.ArtifactID, candidateRef.ArtifactID}
+	for i := range result.Checks {
+		result.Checks[i].Status = quality.CheckPass
+		result.Checks[i].Reason = ""
+	}
+	if err := result.Validate(); err != nil {
+		t.Fatalf("positive fixture invalid: %v", err)
+	}
+	if _, _, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-cancelled-positive", 5, 5, result, now); !errors.Is(err, execution.ErrResultNotReady) {
+		t.Fatalf("cancelled-task positive decision error = %v, want not ready", err)
+	}
+}
+
+func TestPostgresPersistsExplicitInconclusiveDecisionWithoutPlan(t *testing.T) {
+	store := integrationStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pair, created, err := store.CreatePair(ctx, pairInput(t, now, "same_subject_control", nil))
+	if err != nil || !created {
+		t.Fatalf("create pair = %#v, created %t, err %v", pair, created, err)
+	}
+	cleanupPair(t, store, pair.PairID)
+	baseBytes, candidateBytes := []byte("base result"), []byte("candidate result")
+	baseRef := execution.Artifact{ArtifactID: "result-base-no-plan", MediaType: execution.ExecutionResultMediaType, Digest: execution.DigestTaskSpec(baseBytes), SizeBytes: int64(len(baseBytes))}
+	candidateRef := execution.Artifact{ArtifactID: "result-candidate-no-plan", MediaType: execution.ExecutionResultMediaType, Digest: execution.DigestTaskSpec(candidateBytes), SizeBytes: int64(len(candidateBytes))}
+	for _, item := range []struct {
+		taskID string
+		ref    execution.Artifact
+	}{{pair.BaseTaskID, baseRef}, {pair.CandidateTaskID, candidateRef}} {
+		refBytes, err := json.Marshal(item.ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE execution_tasks SET status = 'completed', revision = 5, execution_result_bytes = $2 WHERE task_id = $1`, item.taskID, refBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result := persistedQualityResult(pair, now, 5, 5, strings.Repeat("a", 64))
+	result.PlanID, result.PlanRevision, result.Outcome = "", 0, quality.OutcomeInconclusive
+	result.InputRefs = append(result.InputRefs[1:], baseRef, candidateRef)
+	result.ExecutionRefs = []string{baseRef.ArtifactID, candidateRef.ArtifactID}
+	result.Checks[1].Status = quality.CheckInconclusive
+	result.Checks[1].Reason = "approved plan evidence is unavailable"
+	if err := result.Validate(); err != nil {
+		t.Fatalf("missing-plan decision did not validate as non-success: %v", err)
+	}
+	if _, created, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-no-plan", 5, 5, result, now); err != nil || !created {
+		t.Fatalf("persist missing-plan result created=%t err=%v", created, err)
 	}
 }
 

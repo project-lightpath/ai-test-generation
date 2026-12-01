@@ -66,7 +66,7 @@
       "if": { "required": ["gate_version"] },
       "then": {
         "required": [
-          "pair_id", "generation_id", "plan_id", "plan_revision", "evaluated_revision",
+          "pair_id", "generation_id", "evaluated_revision",
           "decision_revision", "base_task_revision", "candidate_task_revision", "gate_version",
           "comparison_mode", "policy_id", "policy_digest", "input_digest", "input_refs", "generation_worker", "analyzer"
         ],
@@ -113,6 +113,18 @@
           }
         }
       }
+    },
+    {
+      "if": { "required": ["gate_version"], "properties": { "outcome": { "enum": ["validated", "fixed_behavior", "stated_gap"] } } },
+      "then": { "required": ["plan_id", "plan_revision"] }
+    },
+    {
+      "if": { "required": ["plan_id"] },
+      "then": { "required": ["plan_revision"] }
+    },
+    {
+      "if": { "required": ["plan_revision"] },
+      "then": { "required": ["plan_id"] }
     },
     {
       "if": { "required": ["gate_version"], "properties": { "outcome": { "const": "validated" } } },

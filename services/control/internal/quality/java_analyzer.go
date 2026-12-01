@@ -18,7 +18,7 @@ import (
 
 var (
 	javaPackageRE    = regexp.MustCompile(`\bpackage\s+([A-Za-z_$][A-Za-z0-9_$.]*)\s*;`)
-	javaImportRE     = regexp.MustCompile(`\bimport\s+(?:static\s+)?([A-Za-z_$][A-Za-z0-9_$.]*\*?)\s*;`)
+	javaImportRE     = regexp.MustCompile(`\bimport\s+(static\s+)?([A-Za-z_$][A-Za-z0-9_$.]*\*?)\s*;`)
 	javaTypeRE       = regexp.MustCompile(`\b(?:class|interface|enum|record)\s+([A-Za-z_$][A-Za-z0-9_$]*)[^{};]*\{`)
 	javaTestRE       = regexp.MustCompile(`@(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)*(Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b`)
 	javaAnnotRE      = regexp.MustCompile(`@(?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)*[A-Za-z_$][A-Za-z0-9_$]*`)
@@ -30,7 +30,8 @@ var (
 	javaNumberRE     = regexp.MustCompile(`^(?:0[xX][0-9A-Fa-f]+|[0-9]+(?:\.[0-9]+)?[fFdDlL]?)$`)
 	javaReceiverRE   = regexp.MustCompile(`((?:[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*)*[A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
 	javaNewCallRE    = regexp.MustCompile(`new\s+([A-Za-z_$][A-Za-z0-9_$.]*)\s*\([^()]*\)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
-	javaVariableRE   = regexp.MustCompile(`\b(?:final\s+)?([A-Za-z_$][A-Za-z0-9_$.]*)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=`)
+	javaVariableRE   = regexp.MustCompile(`\b(?:final\s+)?([A-Za-z_$][A-Za-z0-9_$.]*(?:<[^<>;=]+>)?(?:\[\])?)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;)`)
+	javaFieldRE      = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$.]*(?:<[^<>;=]+>)?(?:\[\])?)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;)`)
 )
 
 type SourceFile struct {
@@ -47,6 +48,13 @@ type javaTypeScope struct {
 	start int
 	end   int
 	name  string
+}
+
+type javaLocalVariable struct {
+	name     string
+	typeName string
+	declared int
+	scopeEnd int
 }
 
 // AnalyzeJavaArtifacts decodes the materialized test and baseline file maps
@@ -201,6 +209,11 @@ func AnalyzeJava(files []SourceFile, identity execution.Identity, testsDigest, b
 			method.fact.PreviousAssertions = old.AssertionCount
 			method.fact.PreviousTrivial = old.TrivialAssertions
 			method.fact.PreviousStrong = old.StrongAssertions
+			method.fact.PreviousFingerprint = old.Fingerprint
+			method.fact.PreviousAssertionFacts = old.Assertions
+			method.fact.PreviousTargetCalls = old.TargetCalls
+			method.fact.PreviousAssertionAnalysisComplete = old.AssertionAnalysisComplete
+			method.fact.PreviousTargetAnalysisComplete = old.TargetAnalysisComplete
 		}
 		analysis.Tests = append(analysis.Tests, method.fact)
 	}
@@ -225,9 +238,14 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 	}
 	imports := map[string]string{}
 	for _, match := range javaImportRE.FindAllStringSubmatch(code, -1) {
-		importName := match[1]
+		staticImport := strings.TrimSpace(match[1]) == "static"
+		importName := match[2]
 		if strings.HasSuffix(importName, ".*") {
-			imports["*"] = ""
+			key := "*"
+			if staticImport {
+				key = "@static:*"
+			}
+			imports[key] = strings.TrimSuffix(importName, ".*")
 			continue
 		}
 		parts := strings.Split(importName, ".")
@@ -281,24 +299,35 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		}
 		bodyStart := opening + 1
 		body := code[bodyStart : end-1]
-		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports)
+		fields := javaFieldTypes(code[enclosing[len(enclosing)-1].start+1:enclosing[len(enclosing)-1].end-1], packageName, imports)
+		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, fields)
 		methods = append(methods, sourceMethod{fact: facts})
 	}
 	return methods, nil
 }
 
-func summarizeJavaTest(id, path, body, originalBody, packageName string, imports map[string]string) TestFact {
+func summarizeJavaTest(id, path, body, originalBody, packageName string, imports, fields map[string]string) TestFact {
 	assertions := 0
 	trivial := 0
 	strong := 0
+	assertionAnalysisComplete := true
+	var assertionFacts []AssertionFact
 	for _, match := range javaAssertRE.FindAllStringSubmatchIndex(body, -1) {
 		name := body[match[2]:match[3]]
 		opening := match[1] - 1
 		args, end := javaCallArguments(body, opening)
-		if end < 0 {
+		if end < 0 || !supportedJavaAssertion(name, body[:match[0]], imports) {
+			assertionAnalysisComplete = false
 			continue
 		}
 		if strings.EqualFold(name, "assertThat") && !hasAssertJTerminal(body, end) {
+			assertionAnalysisComplete = false
+			continue
+		}
+		arguments := splitJavaArgs(args)
+		argumentIndexes, supportedArity := assertionTargetArgumentIndexes(name, len(arguments))
+		if !supportedArity {
+			assertionAnalysisComplete = false
 			continue
 		}
 		assertions++
@@ -307,6 +336,23 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		} else if strongJavaCall(name, args, body[end:]) {
 			strong++
 		}
+		var targetCalls []string
+		for _, index := range argumentIndexes {
+			calls, complete := javaTargetCalls(arguments[index], packageName, imports, fields)
+			if !complete {
+				assertionAnalysisComplete = false
+			}
+			targetCalls = append(targetCalls, calls...)
+		}
+		targetCalls = compactIDs(targetCalls)
+		exceptionType := expectedExceptionType(name, args, packageName, imports)
+		if name == "assertThrows" && exceptionType == "" {
+			assertionAnalysisComplete = false
+		}
+		assertionFacts = append(assertionFacts, AssertionFact{
+			API: name, ExpectedExceptionType: exceptionType,
+			TargetCalls: targetCalls,
+		})
 	}
 	for _, match := range javaAssertStmtRE.FindAllStringSubmatch(body, -1) {
 		assertions++
@@ -315,6 +361,8 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		} else if strongJavaStatement(match[1]) {
 			strong++
 		}
+		targetCalls, _ := javaTargetCalls(match[1], packageName, imports, fields)
+		assertionFacts = append(assertionFacts, AssertionFact{API: "assert", TargetCalls: targetCalls})
 	}
 	fingerprint := javaFingerprint(originalBody)
 	symbols := map[string]struct{}{}
@@ -338,32 +386,119 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		orderedSymbols = append(orderedSymbols, symbol)
 	}
 	sort.Strings(orderedSymbols)
-	targetCalls, targetAnalysisComplete := javaTargetCalls(body, packageName, imports)
+	targetCalls, targetAnalysisComplete := javaTargetCalls(body, packageName, imports, fields)
 	return TestFact{
-		ID: id, Path: path, Fingerprint: fingerprint,
+		ID: id, Path: path, Fingerprint: fingerprint, AssertionAnalysisComplete: assertionAnalysisComplete,
 		AssertionCount: assertions, TrivialAssertions: trivial, StrongAssertions: strong, Symbols: orderedSymbols,
-		TargetCalls: targetCalls, TargetAnalysisComplete: targetAnalysisComplete,
+		Assertions: assertionFacts, TargetCalls: targetCalls, TargetAnalysisComplete: targetAnalysisComplete,
 	}
 }
 
-func javaTargetCalls(body, packageName string, imports map[string]string) ([]string, bool) {
-	variables := map[string]string{}
-	for _, match := range javaVariableRE.FindAllStringSubmatch(body, -1) {
-		variables[match[2]] = resolveJavaType(match[1], packageName, imports, variables)
+func supportedJavaAssertion(name, prefix string, imports map[string]string) bool {
+	const junit5 = "org.junit.jupiter.api.Assertions"
+	const junit4 = "org.junit.Assert"
+	const assertJ = "org.assertj.core.api.Assertions"
+	owner := ""
+	prefix = strings.TrimSpace(prefix)
+	if strings.HasSuffix(prefix, ".") {
+		receiver := strings.TrimSpace(strings.TrimSuffix(prefix, "."))
+		if imported, ok := imports[receiver]; ok {
+			owner = imported
+		} else {
+			owner = receiver
+		}
+	} else if imported, ok := imports[name]; ok && strings.HasSuffix(imported, "."+name) {
+		owner = strings.TrimSuffix(imported, "."+name)
+	} else {
+		owner = imports["@static:*"]
 	}
+	if name == "assertThat" {
+		return owner == assertJ
+	}
+	if !slices.Contains([]string{
+		"assertEquals", "assertNotEquals", "assertTrue", "assertFalse", "assertNull", "assertNotNull",
+		"assertSame", "assertNotSame", "assertArrayEquals", "assertIterableEquals", "assertLinesMatch",
+		"assertThrows", "assertDoesNotThrow", "assertTimeout", "assertTimeoutPreemptively",
+	}, name) {
+		return false
+	}
+	return owner == junit5 || owner == junit4
+}
+
+func assertionTargetArgumentIndexes(name string, count int) ([]int, bool) {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "assertthat", "asserttrue", "assertfalse", "assertnull", "assertnotnull", "assertdoesnotthrow":
+		return []int{0}, count == 1
+	case "assertthrows":
+		return []int{1}, count == 2
+	case "asserttimeout", "asserttimeoutpreemptively":
+		return []int{1}, count == 2
+	case "assertequals", "assertnotequals", "assertsame", "assertnotsame", "assertarrayequals", "assertiterableequals", "assertlinesmatch":
+		return []int{0, 1}, count == 2
+	default:
+		return nil, false
+	}
+}
+
+func expectedExceptionType(name, args, packageName string, imports map[string]string) string {
+	if name != "assertThrows" {
+		return ""
+	}
+	values := splitJavaArgs(args)
+	if len(values) != 2 {
+		return ""
+	}
+	className := strings.TrimSpace(strings.TrimSuffix(values[0], ".class"))
+	if className == values[0] {
+		return ""
+	}
+	if resolved := resolveJavaType(className, packageName, imports); resolved != "" {
+		return resolved
+	}
+	return className
+}
+
+func javaFieldTypes(body, packageName string, imports map[string]string) map[string]string {
+	fields := map[string]string{}
+	for _, match := range javaFieldRE.FindAllStringSubmatchIndex(body, -1) {
+		if javaBraceDepth(body, match[0]) != 0 {
+			continue
+		}
+		typeName := resolveJavaType(body[match[2]:match[3]], packageName, imports)
+		fields[body[match[4]:match[5]]] = typeName
+	}
+	return fields
+}
+
+func javaTargetCalls(body, packageName string, imports, fields map[string]string) ([]string, bool) {
+	locals := javaLocalVariables(body, packageName, imports)
 	calls := map[string]struct{}{}
 	complete := true
-	for _, match := range javaNewCallRE.FindAllStringSubmatch(body, -1) {
-		typeName := resolveJavaType(match[1], packageName, imports, variables)
+	for _, match := range javaNewCallRE.FindAllStringSubmatchIndex(body, -1) {
+		typeName := resolveJavaType(body[match[2]:match[3]], packageName, imports)
 		if typeName == "" {
 			complete = false
 		} else {
-			calls[typeName+"#"+match[2]] = struct{}{}
+			calls[typeName+"#"+body[match[4]:match[5]]] = struct{}{}
 		}
 	}
-	for _, match := range javaReceiverRE.FindAllStringSubmatch(body, -1) {
-		receiver, method := match[1], match[2]
-		if typeName, ok := variables[receiver]; ok {
+	for _, match := range javaReceiverRE.FindAllStringSubmatchIndex(body, -1) {
+		receiver, method := body[match[2]:match[3]], body[match[4]:match[5]]
+		if strings.HasPrefix(receiver, "this.") {
+			fieldName := strings.TrimPrefix(receiver, "this.")
+			if strings.Contains(fieldName, ".") {
+				complete = false
+				continue
+			}
+			if typeName, ok := fields[fieldName]; ok && typeName != "" {
+				calls[typeName+"#"+method] = struct{}{}
+			} else {
+				complete = false
+			}
+			continue
+		}
+		if typeName, ok := localJavaTypeAt(receiver, match[0], locals); ok {
 			if typeName == "" {
 				complete = false
 			} else {
@@ -371,25 +506,20 @@ func javaTargetCalls(body, packageName string, imports map[string]string) ([]str
 			}
 			continue
 		}
-		if strings.HasPrefix(receiver, "this.") {
-			if typeName, ok := variables[strings.TrimPrefix(receiver, "this.")]; ok {
+		if typeName, ok := fields[receiver]; ok {
+			if typeName == "" {
+				complete = false
+			} else {
 				calls[typeName+"#"+method] = struct{}{}
-				continue
 			}
+			continue
 		}
 		if strings.Contains(receiver, ".") && strings.ToLower(receiver[:1]) == receiver[:1] {
-			parts := strings.Split(receiver, ".")
-			if typeName, ok := variables[parts[len(parts)-1]]; ok {
-				calls[typeName+"#"+method] = struct{}{}
-				continue
-			}
-			if len(parts) >= 3 && isJavaTypeName(parts[len(parts)-1]) {
-				calls[resolveJavaType(receiver, packageName, imports, variables)+"#"+method] = struct{}{}
-				continue
-			}
+			complete = false
+			continue
 		}
 		if isJavaTypeName(receiver) {
-			typeName := resolveJavaType(receiver, packageName, imports, variables)
+			typeName := resolveJavaType(receiver, packageName, imports)
 			if typeName == "" {
 				complete = false
 			} else {
@@ -418,10 +548,7 @@ func javaTargetCalls(body, packageName string, imports map[string]string) ([]str
 	return result, complete
 }
 
-func resolveJavaType(name, packageName string, imports, variables map[string]string) string {
-	if resolved, ok := variables[name]; ok {
-		return resolved
-	}
+func resolveJavaType(name, packageName string, imports map[string]string) string {
 	if resolved, ok := imports[name]; ok {
 		return resolved
 	}
@@ -435,6 +562,74 @@ func resolveJavaType(name, packageName string, imports, variables map[string]str
 		return packageName + "." + name
 	}
 	return ""
+}
+
+func javaLocalVariables(body, packageName string, imports map[string]string) []javaLocalVariable {
+	scopes := javaBraceRanges(body)
+	var variables []javaLocalVariable
+	for _, match := range javaVariableRE.FindAllStringSubmatchIndex(body, -1) {
+		declaration := match[0]
+		scopeEnd := len(body)
+		smallestScope := len(body) + 1
+		for _, scope := range scopes {
+			if scope.start < declaration && declaration < scope.end && scope.end-scope.start < smallestScope {
+				scopeEnd = scope.end
+				smallestScope = scope.end - scope.start
+			}
+		}
+		variables = append(variables, javaLocalVariable{
+			name: body[match[4]:match[5]], typeName: resolveJavaType(body[match[2]:match[3]], packageName, imports),
+			declared: declaration, scopeEnd: scopeEnd,
+		})
+	}
+	return variables
+}
+
+func localJavaTypeAt(name string, position int, variables []javaLocalVariable) (string, bool) {
+	var latest *javaLocalVariable
+	for i := range variables {
+		variable := &variables[i]
+		if variable.name == name && variable.declared < position && position < variable.scopeEnd && (latest == nil || variable.declared > latest.declared) {
+			latest = variable
+		}
+	}
+	if latest == nil {
+		return "", false
+	}
+	return latest.typeName, true
+}
+
+type javaBlockRange struct{ start, end int }
+
+func javaBraceRanges(body string) []javaBlockRange {
+	var stack []int
+	var scopes []javaBlockRange
+	for position, value := range body {
+		switch value {
+		case '{':
+			stack = append(stack, position)
+		case '}':
+			if len(stack) > 0 {
+				opening := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				scopes = append(scopes, javaBlockRange{start: opening, end: position + 1})
+			}
+		}
+	}
+	return scopes
+}
+
+func javaBraceDepth(body string, position int) int {
+	depth := 0
+	for i := 0; i < position && i < len(body); i++ {
+		switch body[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+	}
+	return depth
 }
 
 func isJavaTypeName(value string) bool {

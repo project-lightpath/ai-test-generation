@@ -160,6 +160,15 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 	if staleResponse.Code != http.StatusConflict || qualityResolver.calls != 1 {
 		t.Fatalf("stale quality flow status=%d resolver calls=%d body=%s", staleResponse.Code, qualityResolver.calls, staleResponse.Body.String())
 	}
+	qualityResolver.missingPlan = true
+	missingPlanResponse := sendJSON(handler, http.MethodPost, qualityPath, marshalJSON(t, qualityRequest), "quality-flow-missing-plan-"+suffix)
+	if missingPlanResponse.Code != http.StatusCreated {
+		t.Fatalf("missing-plan quality status=%d body=%s", missingPlanResponse.Code, missingPlanResponse.Body.String())
+	}
+	var missingPlan quality.Result
+	if err := json.Unmarshal(missingPlanResponse.Body.Bytes(), &missingPlan); err != nil || missingPlan.Outcome != quality.OutcomeInconclusive || missingPlan.PlanID != "" || missingPlan.PlanRevision != 0 {
+		t.Fatalf("missing-plan decision=%#v err=%v", missingPlan, err)
+	}
 	if audit.calls < 4 {
 		t.Fatalf("authorization audit calls=%d, want create, evaluate, replay, and stale request", audit.calls)
 	}
@@ -168,12 +177,14 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 const qualityFlowTestID = "sample.GeneratedTest#detectsTarget"
 
 type postgresQualityFlowFixture struct {
-	now             time.Time
-	plan            quality.Plan
-	generation      quality.Generation
-	baseResult      []byte
-	candidateResult []byte
-	resultRefs      map[string]execution.Artifact
+	now              time.Time
+	plan             quality.Plan
+	generation       quality.Generation
+	baseResult       []byte
+	candidateResult  []byte
+	baseReports      []quality.ReportArtifactEvidence
+	candidateReports []quality.ReportArtifactEvidence
+	resultRefs       map[string]execution.Artifact
 }
 
 type postgresQualityFlowPairResolver struct {
@@ -225,11 +236,11 @@ func (r postgresQualityFlowPairResolver) ResolvePair(_ context.Context, _ Princi
 	if err != nil {
 		return execution.PairInput{}, err
 	}
-	baseResult, baseRef, err := qualityFlowExecutionResult(base, baseSpecBytes, "base", r.suffix, r.fixture.now)
+	baseResult, baseRef, baseReport, err := qualityFlowExecutionResult(base, baseSpecBytes, "base", r.suffix, r.fixture.now)
 	if err != nil {
 		return execution.PairInput{}, err
 	}
-	candidateResult, candidateRef, err := qualityFlowExecutionResult(candidate, candidateSpecBytes, "candidate", r.suffix, r.fixture.now)
+	candidateResult, candidateRef, candidateReport, err := qualityFlowExecutionResult(candidate, candidateSpecBytes, "candidate", r.suffix, r.fixture.now)
 	if err != nil {
 		return execution.PairInput{}, err
 	}
@@ -241,6 +252,7 @@ func (r postgresQualityFlowPairResolver) ResolvePair(_ context.Context, _ Princi
 		Worker: worker, ExpectedTestIDs: []string{qualityFlowTestID},
 	}
 	r.fixture.baseResult, r.fixture.candidateResult = baseResult, candidateResult
+	r.fixture.baseReports, r.fixture.candidateReports = []quality.ReportArtifactEvidence{baseReport}, []quality.ReportArtifactEvidence{candidateReport}
 	r.fixture.resultRefs = map[string]execution.Artifact{
 		base.TaskSpecID: baseRef, candidate.TaskSpecID: candidateRef,
 	}
@@ -250,15 +262,25 @@ func (r postgresQualityFlowPairResolver) ResolvePair(_ context.Context, _ Princi
 type postgresQualityFlowResolver struct {
 	runRevision int64
 	calls       int
+	missingPlan bool
 	fixture     *postgresQualityFlowFixture
 }
 
 func (r *postgresQualityFlowResolver) ResolveQualityEvidence(_ context.Context, _ Principal, pair execution.PairRecord, _, _ execution.TaskRecord) (quality.Evidence, error) {
 	r.calls++
+	plan := r.fixture.plan
+	generation := r.fixture.generation
+	if r.missingPlan {
+		plan = quality.Plan{}
+		generation.PlanID = ""
+		generation.PlanRevision = 0
+		generation.PlanDigest = ""
+	}
 	return quality.Evidence{
 		CurrentRunRevision: r.runRevision,
-		Plan:               r.fixture.plan, Generation: r.fixture.generation,
+		Plan:               plan, Generation: generation,
 		BaseResultBytes: r.fixture.baseResult, CandidateResultBytes: r.fixture.candidateResult,
+		BaseReports: r.fixture.baseReports, CandidateReports: r.fixture.candidateReports,
 		PolicyID: "quality-flow-policy", PolicyDigest: testDigest("e"),
 	}, nil
 }
@@ -293,13 +315,15 @@ func qualityFlowManifestBytes(t *testing.T, request CreatePairRequest, plan qual
 	})
 }
 
-func qualityFlowExecutionResult(spec execution.TaskSpec, specBytes []byte, role, suffix string, now time.Time) ([]byte, execution.Artifact, error) {
+func qualityFlowExecutionResult(spec execution.TaskSpec, specBytes []byte, role, suffix string, now time.Time) ([]byte, execution.Artifact, quality.ReportArtifactEvidence, error) {
 	status, failureCategory, phaseStatus := execution.ResultCompleted, "", "succeeded"
 	failedTestIDs := []string{}
 	if role == "base" {
 		status, failureCategory, phaseStatus = execution.ResultFailed, "test_assertion_failed", "failed"
 		failedTestIDs = []string{qualityFlowTestID}
 	}
+	reportBytes := qualityFlowReportBytes(role == "base")
+	reportRef := qualityFlowArtifact("quality-flow-report-"+role+"-"+suffix, "application/xml", reportBytes)
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	result := execution.ExecutionResult{
 		Contract: "atg.execution_result", Version: "1.0", ResultID: "quality-flow-result-" + role + "-" + suffix,
@@ -318,19 +342,26 @@ func qualityFlowExecutionResult(spec execution.TaskSpec, specBytes []byte, role,
 			ExpectedTestIDs: []string{qualityFlowTestID}, DiscoveredTestIDs: []string{qualityFlowTestID},
 			SelectedTestIDs: []string{qualityFlowTestID}, ExecutedTestIDs: []string{qualityFlowTestID},
 			SkippedTestIDs: []string{}, FailedTestIDs: failedTestIDs,
-			ReportArtifacts: []execution.Artifact{qualityFlowArtifact("quality-flow-report-"+role+"-"+suffix, "application/xml", []byte("<testsuite/>"))},
+			ReportArtifacts: []execution.Artifact{reportRef},
 		},
 		Artifacts: []execution.Artifact{}, Cleanup: execution.CleanupEvidence{Status: "succeeded", TerminationConfirmed: true, FinishedAt: stamp},
 		StartedAt: stamp, UpdatedAt: stamp, FinalizedAt: stamp,
 	}
 	if err := result.Validate(); err != nil {
-		return nil, execution.Artifact{}, fmt.Errorf("validate %s result fixture: %w", role, err)
+		return nil, execution.Artifact{}, quality.ReportArtifactEvidence{}, fmt.Errorf("validate %s result fixture: %w", role, err)
 	}
 	resultBytes, err := json.Marshal(result)
 	if err != nil {
-		return nil, execution.Artifact{}, err
+		return nil, execution.Artifact{}, quality.ReportArtifactEvidence{}, err
 	}
-	return resultBytes, qualityFlowArtifact(result.ResultID, execution.ExecutionResultMediaType, resultBytes), nil
+	return resultBytes, qualityFlowArtifact(result.ResultID, execution.ExecutionResultMediaType, resultBytes), quality.ReportArtifactEvidence{Reference: reportRef, Bytes: reportBytes}, nil
+}
+
+func qualityFlowReportBytes(failed bool) []byte {
+	if failed {
+		return []byte(`<testsuite tests="1" failures="1"><testcase classname="sample.GeneratedTest" name="detectsTarget"><failure message="assertion failed"/></testcase></testsuite>`)
+	}
+	return []byte(`<testsuite tests="1" failures="0"><testcase classname="sample.GeneratedTest" name="detectsTarget"/></testsuite>`)
 }
 
 func qualityFlowArtifact(id, mediaType string, content []byte) execution.Artifact {
