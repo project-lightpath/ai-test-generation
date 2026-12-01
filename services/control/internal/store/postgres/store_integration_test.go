@@ -647,6 +647,15 @@ func cleanupPair(t *testing.T, store *Store, pairID string) {
 	t.Helper()
 	t.Cleanup(func() {
 		ctx := context.Background()
+		if _, err := store.db.ExecContext(ctx, `DELETE FROM execution_quality_idempotency WHERE pair_id = $1`, pairID); err != nil {
+			t.Errorf("delete quality idempotency: %v", err)
+		}
+		if _, err := store.db.ExecContext(ctx, `DELETE FROM execution_quality_events WHERE pair_id = $1`, pairID); err != nil {
+			t.Errorf("delete quality events: %v", err)
+		}
+		if _, err := store.db.ExecContext(ctx, `DELETE FROM execution_quality_decisions WHERE pair_id = $1`, pairID); err != nil {
+			t.Errorf("delete quality decisions: %v", err)
+		}
 		_, err := store.db.ExecContext(ctx, `
 			DELETE FROM execution_provider_observations
 			WHERE attempt_id IN (SELECT attempt_id FROM execution_attempts WHERE task_id IN (SELECT task_id FROM execution_tasks WHERE pair_id = $1))`, pairID)
