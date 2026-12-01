@@ -385,6 +385,43 @@ Field evidence gathered so far: §9 (Tekton operational characteristics under
 sustained use — etcd load, retention, trigger-layer reliability, task-content
 failure modes — from the SSC deployment environment).
 
+### 8.1 Compatibility with FLPATH-5051 (self-assessment)
+
+| Ticket requirement | Status |
+|---|---|
+| AC1 — *reviewed* matrix comparing service-owned / provider-owned / hybrid | matrix complete (§6, 11 rows + cross-cutting); **"reviewed" is the open item** — §7 records PROPOSED; the ticket cannot close until the §7 review happens |
+| AC2 — each option covers the 11 named concerns | met — §3/§4/§5 address every row, §6 matrix carries the comparison |
+| AC3 — recommendation names supporting components and follow-up without changing contract semantics | met — §6 names the controller/launcher, intake receiver, and optional Argo engine; states explicitly that no contract changes are required |
+| AC4 — Tekton explicitly selected / optional / rejected for the MVP | met — §6 records OPTIONAL (not selected for the ATG service MVP; retained for the SSC demo) with reasoning |
+| Coordinate with FLPATH-5018 / FLPATH-5017 | referenced and coordinated in content (§1, §4's FLPATH-5030 trigger analysis); cross-team sign-off is process, not document |
+| Record source/artifact/contract/decision/environment identities | met for source/artifact/decision/environment (§8 table); **contract identity added below** |
+| Test independently with mocks/fakes where the boundary is meaningful; validate real platform behavior separately | see the test-independence note below |
+| Do not treat passing commands / model responses as evidence beyond the acceptance relationship | see the evidence-scope note below |
+
+**Contract identity:** this spike evaluates the responsibility split
+against `contracts/v1/` as of repository commit `b6ee72d` (branch
+`tg-s2-execution-ownership`, parent of the evidence commits) — run-state,
+run-event, and execution schemas unchanged by any commit in this spike.
+
+**Test-independence note (ticket Development and Test Notes):** the
+ticket asks for contract-driven mocks/simulators/fakes at meaningful
+boundaries *and* separate real-platform validation. This spike's evidence
+is real-platform validation (five load waves, two functional ports, live
+webhooks) — the stronger half. Boundary-level mock/fake tests were not
+built because the boundary under evaluation is the *responsibility split
+itself*, which a mock of an engine cannot evidence; the split is instead
+evidenced by porting the same contract-shaped flow across engines. The
+mock/fake boundary tests belong to TG-6 (FLPATH-5048), where the ATG
+controller's Job-launching boundary can be tested with deterministic Job
+fakes; this is recorded as deferred, not omitted.
+
+**Evidence-scope note:** the functional ports' outputs (MRs !1–!6 with
+AI-generated tests) are evidence of *mechanism* — portability,
+triggering, credential and CA plumbing, wall time — not of
+generated-test quality or model correctness. No claim in §6 rests on the
+content of the generated tests. Model-selection findings are recorded
+separately as execution-design inputs (§9.14).
+
 ## 9. Appendix — field evidence: Tekton operational characteristics under sustained use (SSC deployment)
 
 > **Status: field observations, not a decision.** Evidence gathered while
