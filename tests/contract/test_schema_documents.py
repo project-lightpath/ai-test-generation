@@ -1,6 +1,7 @@
 import json
 import pathlib
 import copy
+import hashlib
 import sys
 import unittest
 
@@ -9,6 +10,11 @@ from referencing import Registry, Resource
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
 from atg.domain.run_state import RunEvent, RunState  # noqa: E402
+from atg.domain.schema_validation import (  # noqa: E402
+    ContractValidationError,
+    validate_contract_document,
+    validate_contract_fragment,
+)
 
 
 CONTRACTS = pathlib.Path(__file__).parents[2] / "contracts" / "v1"
@@ -22,6 +28,17 @@ EXPECTED = {
     "feedback",
     "generation",
     "execution",
+    "execution-profile",
+    "execution-task-spec",
+    "execution-task",
+    "execution-attempt",
+    "execution-result",
+    "execution-pair-request",
+    "execution-cancel-request",
+    "execution-task-view",
+    "execution-pair-view",
+    "execution-error",
+    "provider-observation",
     "quality",
     "provenance",
     "preflight",
@@ -33,12 +50,62 @@ EXPECTED = {
     "run-state",
     "run-event",
 }
+STAGE_PROTOCOLS = {"generation-stage-task", "generation-stage-result"}
 
 
 class ContractSchemaTests(unittest.TestCase):
     def test_version_one_contains_all_ticket_contracts(self):
         actual = {path.stem.removesuffix(".schema") for path in CONTRACTS.glob("*.schema.json")}
-        self.assertEqual(actual, EXPECTED | {"common"})
+        self.assertEqual(actual, EXPECTED | STAGE_PROTOCOLS | {"common"})
+
+    def test_generation_stage_protocol_has_its_explicit_wire_version(self):
+        for name in STAGE_PROTOCOLS:
+            with self.subTest(name=name):
+                schema = json.loads((CONTRACTS / f"{name}.schema.json").read_text())
+                self.assertEqual(schema["properties"]["schema_version"], {"const": "1"})
+                self.assertIn("schema_version", schema["required"])
+                self.assertFalse(schema["additionalProperties"])
+                Draft202012Validator.check_schema(schema)
+
+    def test_generation_stage_fixture_binds_exact_task_serialization(self):
+        raw = (CONTRACTS.parent / "examples/generation-stage-task.json").read_bytes()
+        result = self._load("examples", "generation-stage-result.json")
+        self.assertEqual(result["request_digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
+
+    def test_generation_stage_task_schema_rejects_unbounded_or_credential_fields(self):
+        original = self._load("examples", "generation-stage-task.json")
+        validator = self._validator("generation-stage-task")
+        for name, value in (("schema_version", "2"), ("attempt", 0), ("api_key", "synthetic-only"),
+                            ("profile_digest", "wrong")):
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                validator.validate({**original, name: value})
+        for source in ({**original["source"], "files": []},
+                       {**original["source"], "files": original["source"]["files"] * 65},
+                       {**original["source"], "repository_url": "https://user:secret@git.example.invalid/repo"}):
+            with self.subTest(source_keys=list(source)), self.assertRaises(ValidationError):
+                validator.validate({**original, "source": source})
+        for name in original["limits"]:
+            with self.subTest(limit=name), self.assertRaises(ValidationError):
+                validator.validate({**original, "limits": {**original["limits"], name: 0}})
+
+    def test_generation_stage_result_schema_enforces_phase_shapes_and_nonpass_outcomes(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        for status in ("blocked", "inconclusive", "failed"):
+            document = {**original, "status": status, "output": {}}
+            validator.validate(document)
+            validate_contract_document(document, "generation-stage-result")
+            with self.subTest(status=status), self.assertRaises(ValidationError):
+                validator.validate({**document, "output": original["output"]})
+        for phase, output in (
+            ("analyze", {**original["output"], "approved": True}),
+            ("plan", {"summary": "Empty", "scenarios": [], "limitations": []}),
+            ("code", {"summary": "Empty", "files": [], "suggested_test_ids": [], "limitations": []}),
+            ("code", {"summary": "Wrong path", "files": [{"path": "pom.xml", "content": "data"}],
+                      "suggested_test_ids": [], "limitations": []}),
+        ):
+            with self.subTest(phase=phase, output=output), self.assertRaises(ValidationError):
+                validator.validate({**original, "phase": phase, "output": output})
 
     def test_every_contract_has_discriminator_and_version(self):
         for name in EXPECTED:
@@ -66,11 +133,24 @@ class ContractSchemaTests(unittest.TestCase):
             "plan.json": "plan",
             "feedback.json": "feedback",
             "generation.json": "generation",
+            "generation-stage-task.json": "generation-stage-task",
+            "generation-stage-result.json": "generation-stage-result",
             "run-state.json": "run-state",
             "run-event-checkpoint.json": "run-event",
             "checkpoint.json": "checkpoint",
             "execution.json": "execution",
             "execution-base.json": "execution",
+            "execution-profile-test.json": "execution-profile",
+            "execution-task-spec.json": "execution-task-spec",
+            "execution-task.json": "execution-task",
+            "execution-attempt.json": "execution-attempt",
+            "execution-result.json": "execution-result",
+            "execution-pair-request.json": "execution-pair-request",
+            "execution-cancel-request.json": "execution-cancel-request",
+            "execution-task-view.json": "execution-task-view",
+            "execution-pair-view.json": "execution-pair-view",
+            "execution-error.json": "execution-error",
+            "provider-observation.json": "provider-observation",
             "quality.json": "quality",
             "provenance.json": "provenance",
             "preflight.json": "preflight",
@@ -82,11 +162,99 @@ class ContractSchemaTests(unittest.TestCase):
         for filename, schema_name in examples.items():
             with self.subTest(filename=filename):
                 self._validator(schema_name).validate(self._load("examples", filename))
+                validate_contract_document(self._load("examples", filename), schema_name)
         self._validator("compatibility").validate(self._load("compatibility", "v1-run-state.json"))
 
     def test_invalid_event_fixture_is_rejected_by_event_schema(self):
         with self.assertRaises(ValidationError):
             self._validator("run-event").validate(self._load("invalid", "run-event-missing-decision.json"))
+
+    def test_execution_attempt_retry_requires_controller_authorization(self):
+        with self.assertRaises(ValidationError):
+            self._validator("execution-attempt").validate(
+                self._load("invalid", "execution-attempt-retry-without-authorization.json")
+            )
+
+    def test_provider_cancelled_observation_requires_confirmed_termination(self):
+        with self.assertRaises(ValidationError):
+            self._validator("provider-observation").validate(
+                self._load("invalid", "provider-observation-cancel-unconfirmed.json")
+            )
+        observation = self._load("examples", "provider-observation.json")
+        observation["status"] = "cancelled"
+        observation.pop("termination_confirmed", None)
+        with self.assertRaises(ContractValidationError):
+            validate_contract_document(observation, "provider-observation")
+        observation["termination_confirmed"] = True
+        validate_contract_document(observation, "provider-observation")
+
+    def test_runtime_validator_resolves_and_enforces_sibling_schema_references(self):
+        pair = self._load("examples", "execution-pair-view.json")
+        validate_contract_document(pair, "execution-pair-view")
+        validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
+        pair["base_task"]["attempt_count"] = -1
+        with self.assertRaises(ContractValidationError):
+            validate_contract_document(pair, "execution-pair-view")
+        with self.assertRaises(ContractValidationError):
+            validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
+
+    def test_execution_profile_requires_pinned_image_and_bounded_commands(self):
+        validator = self._validator("execution-profile")
+        profile = self._load("examples", "execution-profile-test.json")
+        profile["worker_image"].pop("digest")
+        with self.assertRaises(ValidationError):
+            validator.validate(profile)
+
+        profile = self._load("examples", "execution-profile-test.json")
+        profile["commands"][0]["working_directory"] = "../outside"
+        with self.assertRaises(ValidationError):
+            validator.validate(profile)
+
+    def test_task_spec_retry_policy_cannot_retry_assertion_failures(self):
+        task_spec = self._load("examples", "execution-task-spec.json")
+        task_spec["retry_policy"]["retryable_failures"].append("test_assertion_failed")
+        with self.assertRaises(ValidationError):
+            self._validator("execution-task-spec").validate(task_spec)
+
+    def test_task_spec_requires_materialized_tests_artifact(self):
+        task_spec = self._load("examples", "execution-task-spec.json")
+        task_spec["generation"]["tests"]["media_type"] = "application/java-archive"
+        with self.assertRaises(ValidationError):
+            self._validator("execution-task-spec").validate(task_spec)
+
+    def test_execution_task_completion_is_not_a_test_pass_status(self):
+        task = self._load("examples", "execution-task.json")
+        task["status"] = "passed"
+        with self.assertRaises(ValidationError):
+            self._validator("execution-task").validate(task)
+
+        task = self._load("examples", "execution-task.json")
+        task["status"] = "completed"
+        task.pop("execution_result", None)
+        with self.assertRaises(ValidationError):
+            self._validator("execution-task").validate(task)
+
+    def test_execution_result_completion_requires_confirmed_cleanup(self):
+        result = self._load("examples", "execution-result.json")
+        result["cleanup"]["termination_confirmed"] = False
+        with self.assertRaises(ValidationError):
+            self._validator("execution-result").validate(result)
+
+    def test_execution_result_does_not_claim_test_pass(self):
+        result = self._load("examples", "execution-result.json")
+        result["status"] = "passed"
+        with self.assertRaises(ValidationError):
+            self._validator("execution-result").validate(result)
+
+    def test_execution_result_provisional_state_waits_for_cleanup(self):
+        result = self._load("examples", "execution-result.json")
+        result["status"] = "provisional"
+        result.pop("finalized_at")
+        result["cleanup"] = {"status": "pending", "termination_confirmed": False}
+        self._validator("execution-result").validate(result)
+        result["cleanup"]["status"] = "succeeded"
+        with self.assertRaises(ValidationError):
+            self._validator("execution-result").validate(result)
 
     def test_generation_schema_rejects_path_traversal(self):
         validator = self._validator("generation")
@@ -280,11 +448,10 @@ class ContractSchemaTests(unittest.TestCase):
                 Draft202012Validator.check_schema(schema)
 
     def test_every_schema_reference_resolves(self):
-        common = json.loads((CONTRACTS / "common.schema.json").read_text())
-        store = {common["$id"]: common}
-        for path in CONTRACTS.glob("*.schema.json"):
+        schemas = [(path, json.loads(path.read_text())) for path in sorted(CONTRACTS.glob("*.schema.json"))]
+        store = {schema["$id"]: schema for _, schema in schemas}
+        for path, schema in schemas:
             with self.subTest(schema=path.name):
-                schema = json.loads(path.read_text())
                 resolver = RefResolver.from_schema(schema, store=store)
                 for reference in _references(schema):
                     resolver.resolve(reference)
@@ -296,10 +463,14 @@ class ContractSchemaTests(unittest.TestCase):
 
     @staticmethod
     def _validator(name):
-        root = pathlib.Path(__file__).parents[2] / "contracts" / "v1"
-        common = json.loads((root / "common.schema.json").read_text())
-        schema = json.loads((root / f"{name}.schema.json").read_text())
-        registry = Registry().with_resource(common["$id"], Resource.from_contents(common))
+        schemas = {
+            path.stem.removesuffix(".schema"): json.loads(path.read_text())
+            for path in CONTRACTS.glob("*.schema.json")
+        }
+        schema = schemas[name]
+        registry = Registry()
+        for document in schemas.values():
+            registry = registry.with_resource(document["$id"], Resource.from_contents(document))
         return Draft202012Validator(schema, registry=registry, format_checker=FormatChecker())
 
 

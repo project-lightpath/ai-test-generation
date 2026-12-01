@@ -19,10 +19,22 @@ EXAMPLES = {
     "plan": "plan.json",
     "feedback": "feedback.json",
     "generation": "generation.json",
+    "generation-stage-task": "generation-stage-task.json",
+    "generation-stage-result": "generation-stage-result.json",
     "run-state": "run-state.json",
     "run-event": "run-event-checkpoint.json",
     "checkpoint": "checkpoint.json",
     "execution": ["execution.json", "execution-base.json"],
+    "execution-profile": "execution-profile-test.json",
+    "execution-task-spec": "execution-task-spec.json",
+    "execution-task": "execution-task.json",
+    "execution-attempt": "execution-attempt.json",
+    "execution-pair-request": "execution-pair-request.json",
+    "execution-cancel-request": "execution-cancel-request.json",
+    "execution-task-view": "execution-task-view.json",
+    "execution-pair-view": "execution-pair-view.json",
+    "execution-error": "execution-error.json",
+    "provider-observation": "provider-observation.json",
     "quality": "quality.json",
     "provenance": "provenance.json",
     "preflight": "preflight.json",
@@ -45,8 +57,9 @@ def load_schema_documents(schema_root: Path, override_root: Path | None = None) 
 
 
 def validator_for(name: str, schemas: Mapping[str, dict]) -> Draft202012Validator:
-    common = schemas["common"]
-    registry = Registry().with_resource(common["$id"], Resource.from_contents(common))
+    registry = Registry()
+    for schema in schemas.values():
+        registry = registry.with_resource(schema["$id"], Resource.from_contents(schema))
     return Draft202012Validator(
         schemas[name], registry=registry, format_checker=FormatChecker()
     )
@@ -79,6 +92,8 @@ def validate_contracts(
         ("preflight", "preflight-ready-required-check-failed.json"),
         ("preflight", "preflight-not-evaluable-rejected-required-check-failed.json"),
         ("generation", "generation-path-traversal.json"),
+        ("execution-attempt", "execution-attempt-retry-without-authorization.json"),
+        ("provider-observation", "provider-observation-cancel-unconfirmed.json"),
     ]
     for name, filename in invalid_fixtures:
         invalid_document = json.loads((invalid_root / filename).read_text())

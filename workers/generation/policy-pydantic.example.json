@@ -1,0 +1,17 @@
+{
+  "schema_version": "2",
+  "harness": "pydantic_ai",
+  "model": {
+    "provider": "openai_compatible",
+    "endpoint": "https://model.example.invalid/v1",
+    "name": "explicit-model-name"
+  },
+  "limits": {
+    "timeout_seconds": 120,
+    "max_output_bytes": 262144,
+    "max_context_bytes": 262144,
+    "max_requests": 2,
+    "max_output_tokens": 8192
+  },
+  "network_policy": "public-egress-development"
+}

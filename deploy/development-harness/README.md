@@ -1,25 +1,464 @@
-# SSC Development Harness
+# Test-Generation Development Harness
 
-The SSC demo is the first execution host for ATG, not the source of ATG test
-contracts or architecture. The ATG implementation replaces the SSC demo's
-`agentic-test-generation` pipeline and `ai-generate-tests` task.
+The legacy demo supplies temporary development/execution-host material, not the
+source of ATG test contracts or architecture. The ATG implementation replaces
+the demo's existing test-generation pipeline and generation task. The available
+playground does not select Tekton as the production provider or make that
+environment an integration prerequisite.
 
-## Reuse From SSC
+The immediate goal is a development-only modularity proof against the existing
+demo flow, not the VPE-driven ATG MVP. VPE/VEX context is still in active
+development and is not a prerequisite for this demo. The current development
+integration target is Go control plus replaceable workers. The implemented first
+real slice is standalone local execution, described below; it does not require
+Tekton or the cluster. Eventual Tekton execution stays behind the provider
+boundary and subject to FLPATH-5051 findings. Do not deploy the replacement to
+the live cluster until the new demo is aligned and its environment is confirmed.
+
+## Standalone Local Execution
+
+`deploy/development-harness/setup-local.sh` prepares the complete local
+environment in one command: postgres and GitLab via `compose.yaml`
+(loopback-only ports, named volumes), the Maven and generation worker images,
+and GitLab seeding with the differential pair subjects. The fix candidate
+commit is reproduced deterministically, so the pinned
+`profile-unit-pair-cve-online.json` candidate digest stays valid across fresh
+environments. The script is idempotent; it requires a podman machine with at
+least 8 GiB RAM and `podman-compose`. Set `ATG_SKIP_SEED=1` to skip seeding.
+The manual steps below remain the reference for each piece.
+
+The `local-development` service mode implements the first execution-only slice:
+real PostgreSQL admission/claims, pinned source checkout, a supplied test-only
+artifact, isolated Maven package/focused/verify operations, retained reports and
+patch-only completion. It does **not** implement live Analyze/Plan/Code or need
+the cluster. Supplying a test artifact is explicit, not a fake model result.
+Opt-in staged generation is separately offline-validated; see
+[generation verification gates](#generation-verification-gates).
+
+Pull requests run this slice in CI (`.github/workflows/atg-control.yml`): the
+`service-e2e` job starts the control service in artifact-input mode against the
+unit-online profile and drives `scripts/validate_local_execution.py` as a
+black-box client, so the composition level (drive loop, durable operations,
+real worker containers, patch publication) is exercised on every change.
+The `localworker-oci` job runs the real-container readiness, online baseline,
+protocol, admission, and cancellation tests under rootless Podman; the
+`generation-worker-image` job builds the digest-pinned-base generation image
+and runs the full worker suite including the pinned-SDK mock-transport tests;
+and `harness-lint` checks this harness's script and compose syntax. Live model
+calls remain excluded from CI.
+
+Run commands from the repository root. Build the shared Java 17 worker locally:
+
+```bash
+podman build --pull=missing -t localhost/atg-java17-maven-v3:local \
+  -f workers/java17-maven/Containerfile workers/java17-maven
+make -C services/control build
+```
+
+One recipe, dependency base and entrypoint serve local and eventual Tekton
+execution. There is no local-specific image variant. No login/push is necessary;
+`quay.io/rh-ee-tstetson` is only an available development destination if remote
+distribution is later needed. Public base-image pulls are not publishing.
+Only the rootless Linux Podman engine adapter is implemented at present; on
+macOS this uses its Linux VM. Readiness probes actual cgroup/UID/image behavior
+and the offline profile's nested network namespace capability.
+
+Use an existing dedicated PostgreSQL 17 instance, or run the following in a
+separate foreground process with a persistent volume and matching locally chosen
+credentials. Do not reset a database used by a running service:
+
+```bash
+: "${ATG_LOCAL_DB_PASSWORD:?Set a local-only database password; a hex string avoids URL escaping}"
+podman run --name atg-local-development-postgres \
+  --memory=256m --cpus=0.5 --pids-limit=128 \
+  -p 127.0.0.1:55432:5432 \
+  -v atg-local-development-postgres-data:/var/lib/postgresql/data \
+  -e POSTGRES_USER=atg -e POSTGRES_DB=atg \
+  -e POSTGRES_PASSWORD="$ATG_LOCAL_DB_PASSWORD" postgres:17.6
+```
+
+Configure and launch the service, reusing the same database password:
+
+```bash
+export ATG_MODE=local-development
+export ATG_LISTEN_ADDR=127.0.0.1:18080
+export ATG_DATABASE_URL="postgres://atg:${ATG_LOCAL_DB_PASSWORD:?}@127.0.0.1:55432/atg?sslmode=disable"
+export ATG_ARTIFACT_ROOT="$PWD/.kilo/local-execution-artifacts"
+export ATG_LOCAL_PROFILE="$PWD/workers/java17-maven/profile-unit.json"
+export ATG_LOCAL_ENGINE=podman
+export ATG_LOCAL_IMAGE=localhost/atg-java17-maven-v3:local
+export ATG_DEVELOPMENT_BEARER_TOKEN="$(openssl rand -hex 24)"
+services/control/bin/atg-control
+```
+
+Reviews are manual by default. Set
+`ATG_GENERATION_REVIEW_GATE_MODE=automatic` to let the service decide
+checkpoints itself: automatic decisions carry full attribution and a
+`decision_mode: automatic` audit marker, and approve only structurally
+validated stage output. Automatic mode requires model generation mode.
+
+The default `profile-unit.json` runs target tests offline after dependency
+preparation. For approved local development runs that need test egress, select
+`workers/java17-maven/profile-unit-online.json`; its distinct profile digest
+records that tests can reach public endpoints. This mode does not restrict
+egress to an allowlist and should only be used with reviewed, bounded tests.
+
+For differential execution, select
+`workers/java17-maven/profile-unit-pair-online.json` (v1.0.7). It pins an
+immutable base/candidate commit pair; focused and verify phases execute one
+isolated container per subject and retain both outcomes plus a
+`differential_observed` flag in a pair document. Phase success binds to the
+candidate subject, so a base-failure/candidate-pass is recorded as a successful
+differential observation rather than a repair trigger. The shipped candidate is
+an older upstream revision used to validate the machinery, not a fix; point it
+at the fixed revision for CVE validation runs.
+
+For full differential CVE validation (CVE-2022-40152, Woodstox DTD parsing), a
+local GitLab mirrors the validated-pattern demo setup so no real remote is
+touched:
+
+1. The local GitLab runs as the `atg-gitlab` podman container (GitLab CE,
+   published on `127.0.0.1:8090`, volumes `atg-gitlab-*`, root password from
+   `GITLAB_ROOT_PASSWORD`). The application was imported into
+   `development/spring-boot-example-application`: branch `main` holds the
+   fixless base (Woodstox 6.0.3, in the advisory's affected range; it resolves
+   at compile scope so it is the runtime StAX provider for the statement import
+   path), and branch `fix-candidate` holds commit
+   `518440bd30e5a2b5760861e7709e83963461fe8f`, a one-line `pom.xml` bump of
+   `woodstox-core` to 6.4.0. Worker containers reach the instance as
+   `http://host.containers.internal:8090` (verified).
+2. Select `workers/java17-maven/profile-unit-pair-cve-online.json` (v1.0.8). It
+   pins the local GitLab remote and both immutable subjects; the profile digest
+   binds the remote, commits, and execution rules. v1.0.8 accepts
+   credential-free HTTPS remotes (a real fork) or host-local HTTP remotes
+   (`host.containers.internal`, `localhost`, `127.0.0.1`) only.
+   `profile-unit-pair-cve-online.json.example` is the template for the GitHub
+   fork variant; recreate the fix commit there and record your own SHA.
+3. Submit the CVE fix-pinning test objective through the same development API.
+   The objective should ask for the CVE-relevant test with declared
+   `expected_outcomes` (base fail, candidate pass) so the pair comparison checks
+   the declared oracle.
+4. Review the Plan and Code as usual. Focused and verify phases then execute
+   the same accepted test on both subjects; a failing base and passing
+   candidate yields `differential_observed: true`, which is the fix-validation
+   evidence. Both subjects' outcomes are retained with their commits.
+
+The podman machine was resized to 8 GiB to host GitLab alongside the Maven
+workloads. GitLab's local-only exposure is bound to loopback; its credentials
+are development conveniences, not production controls.
+
+Use the same development bearer token in a separate validation process; do not
+put it in committed configuration. Readiness at `/health/ready` identifies
+`artifact_input`, `patch_only`, `live_generation:false`, and
+`production_ready:false`. Missing prerequisites fail closed. Default and
+`offline-simulation` modes retain their separate behavior; the production
+execution-pair routes remain unconfigured.
+
+The opt-in client uploads
+`local-spring-test-artifact.json`, a new test of the actual application's
+lowercase XML deposit behavior, and independently verifies retained patches,
+XML inventories and hashes over authenticated HTTP:
+
+```bash
+python3 scripts/validate_local_execution.py --output .kilo/local-validation.json
+python3 scripts/validate_local_execution.py --cancel-after-baseline-start \
+  --timeout-seconds 120 --output .kilo/local-cancellation.json
+```
+
+Each output path must be new. `--run-id <id>` verifies/observes an existing run
+without submitting another one; keep its original artifact/profile inputs.
+Missing, skipped, failed, unexpected or duplicate tests cannot count as success.
+The cancellation scenario requires partial evidence from a real active worker,
+not merely cancellation of an empty queue entry.
+
+The MVP unit profiles (`ssc-java17-maven` version `1.0.6`) fix current upstream
+source `83b6f931c08071133678284548ff19b13f6f8db0` and select only the seven
+`StatementImportServiceTest` unit-test IDs for baseline. Maven receives the exact
+`class#method` selectors. Focused and final phases select only declared generated
+method IDs plus that baseline inventory. `profile-unit.json` uses `offline` mode:
+source and Maven
+dependency/plugin resolution, including the pinned Surefire provider, use the
+bounded worker's development egress, then tests run with Maven offline in a
+loopback-only nested network namespace; readiness fails closed if the namespace
+is unavailable. `profile-unit-online.json` is the explicit development-only
+variant with a different digest and allows test egress; it does not meet the
+no-egress MVP boundary. The current offline profile does not
+enable loopback sockets. The rootless OCI readiness probe and pinned seven-method
+target baseline pass in offline mode. Each operation uses a fresh checkout and
+Maven cache, no credentials, a nonroot UID, read-only root, 3Gi memory/2 CPU/256 PID limits, a
+1536MiB workspace tmpfs, 64MiB temporary tmpfs, 512MiB file-size limit, and
+bounded command/retention deadlines. Neither mode claims an enforced allowlist or
+Artifactory integration for preparation egress. Image identity and the exact
+loaded profile are bound in a retained dispatch artifact.
+Collected evidence is only accepted after the worker container terminates and
+the collected exit marker is validated against the worker runtime's actual
+exit code (enforced at seal time and re-checked on reconciliation), so a
+workload writing a forged success marker cannot produce an accepted result.
+Residual limitation: the workload shares the worker's single UID in this
+development sandbox, so a genuinely-passing workload could still tamper with
+report file contents in its own checkout; full content isolation is a
+production execution-provider requirement, not a property of this harness.
+The version `1.0.2` profile retains the historical broad 125-test package suite
+and is not an MVP unit-only profile.
+Generation context is discovered from the pinned repository, not listed as
+source-file paths in the model policy or run request. The v1.0.6 execution
+profile selects Java production sources, conventionally named unit-test sources,
+and build metadata under explicit file-count and byte budgets. Analyze/Plan then
+choose relevant files from that immutable, digest-bound context. Requests may
+also carry an optional bounded opaque `context_input` (for example, user-supplied
+context); it is preserved and presented as untrusted supplemental data, without
+interpreting path references or claiming VPE schema validation. Repository
+discovery still runs when this field is absent or present. VPE contract mapping
+and reference validation remain pending FLPATH-5017 and its integration work.
+Local image IDs are not represented as published registry digests or production
+profile approvals. Further application profiles require explicit adapter/policy
+work, not caller-supplied commands or an automatic fallback to host Maven.
+
+The controller writes operation intent before dispatch, reconciles deterministic
+worker identities after restart, and refuses replacement when an acknowledged
+worker disappears. Cancellation retains partial evidence before recording
+confirmed termination. Patch publication durably records its provisional
+manifest before cleanup, so a restart after cleanup can finalize from retained
+data. A new image creates a different profile binding; existing in-flight runs
+require their original image/profile, not a silent toolchain change.
+
+Actual ARM64 validation on 2026-11-23 passed **121 baseline / 1 focused / 122 final**
+tests. The API/controller was killed during the baseline and restarted; the
+same OCI baseline worker completed, without a replacement. A second run was
+cancelled during Maven and retained partial evidence plus confirmed termination.
+The client verified 65 artifacts for the successful run. Local validation
+summaries remain under ignored `.kilo/`; these are not production-durable or
+published evidence. The earlier cluster probe below remains separate evidence.
+
+## Generation Verification Gates
+
+Go-owned Analyze/Plan/Code operations, Plan/Code checkpoints, and a replaceable
+bounded worker protocol are implemented. A local Pydantic image is built and
+passes its isolated worker probe; a fresh disposable PostgreSQL database has
+migrations through `0005_generation_reviews.sql`. The running API remains in
+artifact-input mode, so this is **not a completed live generation validation**.
+
+Model mode requires both `ATG_LOCAL_INPUT_MODE=model_generation` and
+`ATG_ALLOW_MODEL_CALLS=true`, plus a policy, prebuilt local image, private key
+file and reviewer attribution. Defaults remain artifact-input with no model
+calls. `workers/generation/` examples contain invalid placeholder endpoints and
+must not be mistaken for working configuration. Full settings are documented in
+the [control module](../../services/control/README.md#staged-generation-gate).
+
+With permitted dependencies configured, create accepts an objective:
+
+```json
+{"objective":"Add a focused regression test for the specified repository behavior."}
+```
+
+The server owns source/profile, model/harness selection, context and budgets.
+GET status exposes `waiting_review` checkpoints after Plan and Code. An
+authenticated review at `/development/test-generation-runs/{runID}/reviews`
+supplies the exact observed revision and artifact, for example:
+
+```json
+{
+  "expected_revision": 5,
+  "decision_id": "unique-human-decision-id",
+  "checkpoint_id": "<checkpoint id from status>",
+  "stage": "plan",
+  "artifact_ref": "<exact checkpoint artifact digest>",
+  "action": "approve",
+  "rationale": "Reviewed the source evidence and proposed test behavior."
+}
+```
+
+The revision is illustrative, not a fixed sequence. Reviewer identity, role and
+authorization reference are configured server-side. Code approval additionally
+supplies independently confirmed `expected_test_ids`; neither suggested IDs nor
+a model's approval claim authorizes execution. No SCM publication is enabled.
+
+One generation recipe serves both local and eventual Tekton use. It has no
+default Python base; the local Pydantic build used the digest-pinned official
+Python 3.12 slim Bookworm index below. The Pydantic dependency lock is hashed and
+the strict root build context includes only declared module/entrypoint inputs.
+No image was published.
+
+```bash
+podman build --pull=never \
+  --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
+  --build-arg HARNESS=pydantic_ai \
+  -t localhost/atg-generation-pydantic-v8:local \
+  -f workers/generation/Containerfile .
+```
+
+The image's SDK imports, a network-disabled OpenAI-compatible mock request,
+dependency consistency, and isolated rootless OCI probe pass. A bounded live
+Pydantic AI run has also completed Analyze, Plan, Code, attributable review,
+materialization, focused Maven execution, and final verification using the
+repository-discovery context mode. It added one ordinary unit test; it did not
+exercise the CVE or any resource-exhaustion input. The online execution profile
+allows test egress, so generated code must still be reviewed before execution.
+Aider stays blocked until its request/token and shell/tool controls can be
+verified. One successful workflow validates integration plumbing, not model
+quality across repositories or security scenarios.
+
+## Current Playground
+
+As of 2026-11-17, a temporary demo fork was available locally for experiments. It is
+temporary; its location and availability are expected to change. Keep machine
+paths and access details in ignored local context, never in build dependencies,
+canonical contracts, fixtures, or committed credentials.
+
+The inspected temporary fork was clean at
+`79cd122f776b6f85e14f5dd52ffc2318cd44e348`. The earlier demo baseline was
+`80615e380cac6fcfba8c4b92b882686d855e4fef`. These are source-inspection snapshots,
+not evidence of live deployment health or proof that either snapshot is an
+approved execution profile. Reinspect and record the new source/configuration
+identity when using a replacement playground; do not depend on these snapshots
+at service startup.
+
+The fork adds `cluster/` operation helpers and a unit-generation CPU-request
+adjustment; the inspected core task/pipeline/image flow retains the demo design.
+Its action helper launches the existing demo-compatible generator, not a
+conformant ATG controller/worker flow. Historical cluster notes are observations,
+not current readiness evidence.
+
+## First Supported Application Profile
+
+FLPATH-5048 will first exercise profile-driven execution against the sample
+application, `lzspangler/spring-boot-example-application` (Java 17/Spring Boot),
+independently of where the temporary demo fork is checked out or deployed. This
+is a first-class development/integration target, not a demo-specific controller
+path.
+The upstream Java 21/Quarkus target becomes a separate portability/coverage
+milestone; retain both profiles once implemented.
+
+The demo imports the application into GitLab and commonly selects moving `main`.
+Resolve and pin the actual application commit and dependency states; the
+playground infrastructure SHA is not the application SHA. VPE's checked-in
+analysis profile names upstream commit
+`01a18a1b40e151ffcc1d7bef86bf335f87999750`; equality with the imported application
+was confirmed on 2026-11-18. By 2026-11-20 the re-seeded GitLab main had advanced
+to `83b6f931...`, so the initial profile remains pinned independently of that
+branch. The [runtime evidence](../../docs/architecture/flpath-5048-runtime.md#bounded-baseline-validation-2026-11-20)
+now includes actual execution of the initial pin. Preparation metadata and this
+baseline probe are not an approved ATG execution profile.
+
+Implement and authorize a versioned execution profile with pinned tool/image and
+dependency identities, commands, focused test selection, application setup/reset,
+reports, execution limits, credential/network policy and artifact requirements.
+Keep Spring health endpoints and Maven report paths behind profile/framework
+adapters, not controller lifecycle or provider logic. Each run binds the
+profile ID, version, and SHA-256 digest from server configuration; callers cannot
+select or alter the profile. The development API remains disabled until that
+immutable identity is configured. No concrete profile is created or approved
+merely by this document.
+
+Start with focused baseline tests and independent same-subject controls, then an
+explicit immutable candidate and characterized comparison. Same-subject controls
+prove execution relationships, not remediation. The demo's optional synthetic artifact
+seed may publish identical bytes under a "fixed" version label; coordinates alone
+cannot establish a behavioral fix. Quarkus coverage must later reuse the same
+controller lifecycle/retry/recovery logic, though its profile/adapters may differ.
+
+## Reuse From Demo Environment
 
 The replacement may reuse the harness infrastructure:
 
 - OpenShift Pipelines/Tekton and its workspace/PVC provisioning.
 - Git repository access and Maven settings/artifact repository configuration.
 - Approved AI endpoint configuration and credential references.
-- Isolated worker images and SCM publication credentials where still approved.
+- Worker image recipes and separate SCM publication credentials where approved;
+  current recipes are not proof of adequate untrusted-code isolation.
 
 These are deployment concerns. They do not define ATG request, run-state,
 review, evidence, or outcome contracts.
 
-## Replacement Flow
+## Inspected Reuse Boundaries
 
-The replacement entrypoint must implement the ATG lifecycle rather than wrap
-the old task result fields:
+Paths in this table are relative to the inspected demo checkout.
+Use them as implementation references; do not import the checkout at runtime.
+
+| Element | Useful implementation material | Required ATG change or limitation |
+|---|---|---|
+| `pipelines/tasks/git-clone.yaml` | Checkout/ref handling, resolved commit result, workspace and credential bindings | Require and verify immutable subject identities; support for a SHA is not enforcement of one |
+| `pipelines/tasks/maven.yaml` and `pipelines/pipelines/agentic-test-generation*.yaml` | Explicit Maven execution, direct Failsafe goals, pipeline task ordering | Record actual focused test IDs/counts/reports, not exit status alone; require approved toolchain/command profiles |
+| `pipelines/tasks/ai-generate-tests*.yaml` | Agent invocation, scratch-copy workflow, bounded generation attempts, test copy-back | Separate agent task execution from repository workloads and their credentials; do not copy a combined credential-bearing shell task into production |
+| `pipelines/tasks/deploy-app-under-test.yaml`, `reset-app-under-test.yaml`, and `cleanup-app-under-test.yaml` | Run-derived application resources, service/readiness outputs, reset and teardown primitives | Keep Spring/actuator/in-memory-state behavior in profile/adapters; verify reset and cleanup; best-effort teardown is not a success guarantee |
+| `pipelines/images/` | Build/agent image recipes and writable-home patterns | Pin and approve images/toolchains for the first Spring profile; Java 17 execution is not evidence of Java 21/Quarkus coverage |
+| Temporary fork's `cluster/` helpers | Local inspection and manual PipelineRun submission helpers | Playground operations only; not a durable task/attempt ledger, retry scheduler, or provider reconciliation contract |
+
+The observed flow uses one checkout, copies it into agent scratch, copies accepted
+changes back, and reruns Maven in the shared checkout. It does not materialize the
+same approved tests independently against immutable base and candidate subjects.
+Model credentials/Maven settings remain accessible in the generation step that
+runs repository code. Test verification primarily trusts command exit status,
+and there is no ATG report/log durability acknowledgement before cleanup. These
+are known limits of the compatibility baseline. Development-only credentials are
+permitted for the initial proof; credential isolation and production hardening
+are not prerequisites for it.
+
+## Current Modularity-Proof Flow
+
+The first replacement path should preserve the demo's purpose while separating
+the modules being demonstrated:
+
+```text
+Demo trigger/request
+  -> Go control component
+  -> generation worker adapter (existing demo agent behavior, replaceable)
+  -> generated patch/test artifacts
+  -> Go-controlled execution dispatch
+  -> Tekton test worker using the Java 17/Spring profile
+  -> demo evidence and pipeline compatibility result projection
+```
+
+The existing demo agent may be reused behind a generation-worker boundary; merely
+wrapping the old combined Task is not the proof. Maven test execution must be a
+separate profile-driven worker, and controller lifecycle/results must not depend
+on host-specific Task or PipelineRun objects. Preserve legacy result fields
+where needed (`TESTS_ADDED`, `PR_URL`, `RUN_REF`, `EVIDENCE_REF`) without making
+them the canonical ATG result model. Keep the Python reference out of the runtime
+composition.
+
+This development run demonstrates generation/test integration and modular
+handoffs only. It does not require VPE/VEX, Analyze/Plan durable approval,
+base/candidate differential execution, production credential isolation, or MVP
+sign-off evidence, and it must not claim those outcomes. Record the exact source,
+commands, selected tests, worker/profile identities, and available test reports
+so the proof can be reproduced and compared with the original demo behavior.
+
+The compatibility target is the original standalone unit-generation path, not
+the separate functional or integration pipelines:
+
+```text
+clone pinned source
+  -> optional signature verification
+  -> baseline Maven package
+  -> generation worker (scratch copy; bounded generate/verify attempts)
+  -> copy only changed src/test files to the shared workspace
+  -> Maven verify when TESTS_ADDED is nonzero
+  -> tests-only PR/MR when TESTS_ADDED is nonzero
+```
+
+The generation worker's per-candidate check is Maven `test` with a Surefire
+selector for changed test classes; the later pipeline check is a separate Maven
+`verify`. Preserve that distinction rather than replacing both with an
+unqualified command.
+
+The 2026-11-20 cluster's `agentic-test-generation-unit` pipeline instead uses
+`test` for its later rerun. The flow above describes the intended compatibility
+target, not a claim that the current deployed pipeline already matches it.
+
+The original Pipeline results are `CHAINS-GIT_URL`, `CHAINS-GIT_COMMIT`,
+`TESTS_ADDED`, and `PR_URL`. `TESTS_ADDED` is the count of changed test files,
+not their path list; `PR_URL` is empty when no PR/MR is created. The generation
+Task separately returns `ATTEMPTS` and `LAST_ERROR`; clone metadata also includes
+the resolved commit identity. A replacement may add `RUN_REF`, `EVIDENCE_REF`,
+and `terminal_status`, but those are ATG compatibility extensions, not original
+pipeline results. Canonical ATG manifests remain authoritative for paths,
+digests, test evidence, and lifecycle status.
+
+## Later MVP Flow
+
+The later conformant MVP entrypoint implements the full ATG lifecycle rather
+than treating the compatibility projection as its public result model:
 
 ```text
 request/admission
@@ -30,23 +469,132 @@ request/admission
   -> provenance/evidence publication
 ```
 
-The existing SSC slash-command trigger and pipeline name can be retained only
+The existing demo slash-command trigger and pipeline name can be retained only
 as a deployment migration mechanism. The resulting run must emit the ATG v1
 contracts, not `TESTS_ADDED`, `ATTEMPTS`, or `PR_URL` as its public result
 model.
 
 ## Migration Boundary
 
-The first replacement implementation should provide a Tekton-facing adapter
-that accepts an ATG request and writes durable contract artifacts to the
-approved evidence workspace. It can initially invoke the SSC Maven/artifact
-and SCM infrastructure, but it must own admission, checkpoints, run-state,
-base/candidate isolation, normalized outcomes, and provenance.
+For the current development proof, the Tekton adapter accepts the Go control
+component's task/attempt intent and runs separate generation or test workers
+behind stable provider interfaces. It returns attributable observations and
+artifact references; it must not absorb controller lifecycle/retry authority.
+Existing Maven/artifact and SCM infrastructure may be reused through the demo adapter.
+The old generator task is a generation-worker implementation candidate, not the
+entire replacement path. Production/MVP migration still requires the later full
+ATG contracts and evidence gates.
+
+The FLPATH-5051 spike contributes responsibility/provider decision evidence, not
+production code. Its incomplete status need not block implementation: record a
+superseding decision and limitations if necessary, without skipping the required
+isolation, recovery, and evidence behavior.
+
+## Provisional Tekton Boundary
+
+Tekton remains a candidate, but enough of the boundary is known to develop it
+without treating a complete cluster as a prerequisite for controller work:
+
+- The controller supplies an authorized task/attempt intent, immutable
+  specification digest, stable submission token, and approved profile reference.
+  The adapter maps these to pinned TaskRun/PipelineRun resources, workspace and
+  service-account bindings, timeouts, and results; Tekton API objects stay outside
+  the canonical lifecycle model.
+- Test duplicate submission and create-response loss using deterministic resource
+  identity and persisted attempt mapping. Reconcile existing resources only after
+  checking task/attempt/specification identity and recording the resource UID;
+  a matching label or name alone is not sufficient authority to adopt a job.
+- Normalize provider observations without converting a successful PipelineRun
+  into proof that the expected tests executed. Missing/pruned resources do not
+  prove a job never ran. Cancellation requested is distinct from confirmed
+  workload termination, and cleanup may include resources beyond the run object.
+- Model required artifact durability separately from Tekton results and logs.
+  Provider pruning/TTL/finally behavior must not discard required evidence before
+  acknowledgement. Record platform-native retries within controller policy.
+- Begin with a stateful provider simulator for controller tests, then pinned
+  resource-rendering/API fixtures for the adapter. Exercise create conflicts,
+  authorization rejection, pending/unschedulable work, interrupted status/watch,
+  stale/duplicate observations, timeout, cancellation, and cleanup failure.
+
+The Go control module now contains a provisional `tekton.dev/v1` TaskRun/PipelineRun
+renderer, identity-bound observation normalizer, and a provider adapter tested
+against deterministic API fakes and status fixtures. This is not a cluster API
+client or production provider selection. These tests do not establish live RBAC,
+admission behavior, workspace/credential isolation, egress/resource enforcement,
+actual cancellation/teardown, or artifact survival after pruning. Those require
+integration on a recorded platform/profile. The same provider conformance contract
+must remain usable by a non-Tekton adapter.
+
+## Bounded Spring Baseline Probe
+
+`spring-profile-validation.yaml` is an explicitly launched development Pod, not
+an execution profile, production worker, or Go-provider integration. It checks
+out the pinned application with a digest-pinned Git image, then uses the
+digest-pinned Java 17/Maven image for clean package, focused test, verify, and a
+resolved dependency inventory. It makes no model calls, pushes, or PRs and mounts
+no Secrets or API token. This probe resolves from public Maven Central; it does
+not validate the demo's credential-bearing Artifactory settings.
+
+The 2026-11-20 run passed 121 tests in package, 7 focused tests, and the same 121
+tests in verify, with no failures, errors, or skips. The full inventories, timing,
+worker identity, failed probe attempts, and retained archive digest are recorded
+in the [runtime evidence](../../docs/architecture/flpath-5048-runtime.md#bounded-baseline-validation-2026-11-20).
+
+The Pod requests only 25m CPU because the development workers were almost fully
+reserved despite low measured utilization. This is a scheduling workaround, not
+production sizing. The Maven container still has a 2-core/4Gi limit, a 2Gi memory
+request, a 4-GiB ephemeral-storage limit, and a 900-second overall deadline. No
+existing workloads are resized by the manifest. Review the manifest and cluster
+capacity before launching it elsewhere; it does not enforce egress/PID policy.
+The observed run was admitted with the existing `artifactory-scc` and `default`
+service account. Its fixed UID/fsGroup must be reviewed for another namespace's
+SCC policy; this manifest does not grant permissions or prove restricted-SCC
+compatibility.
+
+After authenticating and checking development-cluster health, use an explicit
+context/namespace and a new archive destination:
+
+```sh
+set -euo pipefail
+umask 077
+: "${ATG_KUBE_CONTEXT:?Set the development cluster context}"
+: "${ATG_NAMESPACE:?Set the development namespace}"
+: "${ATG_EVIDENCE_ARCHIVE:?Set a new local evidence archive path}"
+test ! -e "$ATG_EVIDENCE_ARCHIVE"
+POD="$(oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" create -f deploy/development-harness/spring-profile-validation.yaml -o name)"
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" wait --for=condition=Initialized "$POD" --timeout=90s
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" wait --for=condition=Ready "$POD" --timeout=780s
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" exec "$POD" -c maven -- tar -C /workspace -cf - evidence > "$ATG_EVIDENCE_ARCHIVE"
+```
+
+Readiness means evidence is collectible, **not that validation passed**. Retain
+the Pod UID, resolved image IDs, and effective resource/security settings too.
+Check the archive's digest, every phase exit code, nonempty XML report inventories,
+test IDs/counts and outcomes before acknowledging collection. Missing reports or
+timed-out commands are not passing tests. Keep phase directories separate: the
+focused reports must not include stale full-suite XML. These tests include eight
+integration classes under Surefire and must not be described as unit-only.
+
+Only after verified retention, release the collector barrier. For a successful
+run, confirm termination and delete only the recorded Pod:
+
+```sh
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" exec "$POD" -c maven -- /bin/sh -c 'printf "collected\n" > /workspace/release'
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" wait --for=jsonpath='{.status.phase}'=Succeeded "$POD" --timeout=60s
+oc --context="$ATG_KUBE_CONTEXT" -n "$ATG_NAMESPACE" delete "$POD" --wait=true --timeout=30s
+```
+
+For failures, preserve the failed or `not_reached` outcomes and confirm failed
+termination instead; do not reinterpret them as success to perform cleanup.
+The overall deadline includes collection. A hung collector is bounded, but the
+ephemeral workspace can disappear without a retained archive. Local retention
+does not satisfy production-durable artifact publication or profile approval.
 
 ## Local Component
 
-Until the authoritative service runtime is selected, the repository provides a
-dependency-free SQLite-backed development component:
+Until the production components are implemented, the repository provides a
+Python/SQLite reference component. After installing the root package and its
+dependencies, it can be run locally:
 
 ```bash
 PYTHONPATH=src python3 -m atg.component.run_state_server --database /tmp/atg.sqlite3
@@ -55,3 +603,68 @@ PYTHONPATH=src python3 -m atg.component.run_state_server --database /tmp/atg.sql
 It exposes `POST /runs`, `POST /runs/{run_id}/events`, `GET /runs/{run_id}`,
 and `GET /runs/{run_id}/events`. Component tests use this process boundary to
 verify persistence and replay behavior; it is not the production deployment.
+New generic execution/quality advancement is intentionally rejected until a
+trusted execution-ledger bridge is available. Existing historical journals can
+still be replayed, but replay does not make their old checkpoint transitions
+available to new event submissions.
+
+## Offline Test-Generation Simulator
+
+With Go 1.26.2 and module dependencies available locally, run the simulator from
+the Go module directory without a database, repository checkout, Maven, Tekton,
+or a cluster:
+
+```bash
+cd services/control
+go run ./cmd/atg-testgen-sim -scenario success
+go run ./cmd/atg-testgen-sim -scenario retry
+go run ./cmd/atg-testgen-sim -scenario no-changes
+go run ./cmd/atg-testgen-sim -scenario unknown-outcome
+```
+
+The embedded `internal/testgensim/offline-profile.json` is synthetic metadata,
+not an executable Maven profile. The simulator hashes those exact embedded bytes
+and binds that digest to the simulated run. Deterministic in-memory workers return
+scripted outcomes to the real Go coordinator; Maven phase names are labels only,
+and the repository and change-request URLs use the reserved `example.invalid`
+domain. The simulator process makes no network or subprocess calls. Go's initial
+toolchain/module bootstrap is separate and must already be satisfied for a fully
+air-gapped build. All report evidence and results are synthetic and must not be
+treated as test, build, source, or provider evidence. This exercises
+orchestration and retry semantics only; it does not validate a real application
+profile or worker.
+
+The same simulator can be exposed through the Go control HTTP server in an
+explicit loopback-only mode:
+
+```bash
+cd services/control
+ATG_MODE=offline-simulation go run ./cmd/atg-control
+```
+
+Submit one of `success`, `retry`, `no-changes`, or `unknown-outcome` to
+`POST http://127.0.0.1:8080/development/simulations/test-generation` with a JSON
+body such as `{"scenario":"retry"}`. The endpoint returns the same synthetic
+report as the CLI. This mode binds only to an IPv4 or IPv6 loopback IP address;
+it does not configure run persistence, authentication, execution-provider
+dispatch, or production readiness. `/health/ready` and execution routes remain
+unavailable. The default control-service mode does not expose the simulator.
+
+## Analyze-Plan-Code Profile Candidate Simulation
+
+Run the Python reference phases against a temporary Java/Maven fixture and emit
+a partial execution-profile candidate with field-level artifact references and
+separate profile-approval and external-integration gaps:
+
+```bash
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m atg.component.profile_candidate_simulator
+```
+
+This invokes the actual local Analyze, Plan, and Code services, but uses a
+temporary repository, a fixture Maven metadata analyzer, a replayed generated
+test, and synthetic checkpoint decisions. The server is bound to loopback; it
+does not call a model, execute Maven, clone a repository, or contact an external
+provider. The phase decisions only exercise the phase gates and are explicitly
+not profile authorization. The output candidate is intentionally incomplete,
+fails the approved execution-profile schema, and is never dispatchable. Its
+facts describe the synthetic fixture, not the pinned sample application.
