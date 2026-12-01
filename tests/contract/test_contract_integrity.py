@@ -108,7 +108,9 @@ class ContractIntegrityTests(unittest.TestCase):
             "run-state.json", "request.json", "evidence.json", "objective.json", "plan.json",
             "checkpoint.json", "feedback.json", "preflight.json", "generation.json",
             "execution-base.json", "execution.json", "quality.json", "provenance.json",
-            "signed-differential.json", "analysis.json",
+            "signed-differential.json", "analysis.json", "evidence-quality-plan.json",
+            "evidence-quality-tests.json", "evidence-quality-base.json",
+            "evidence-quality-candidate.json", "evidence-quality-pair.json",
         ]
         documents = [json.loads((root / filename).read_text()) for filename in filenames]
         validate_documents(documents)

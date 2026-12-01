@@ -40,6 +40,7 @@ EXPECTED = {
     "execution-error",
     "provider-observation",
     "quality",
+    "quality-evaluation-request",
     "provenance",
     "preflight",
     "platform-readiness",
@@ -129,6 +130,11 @@ class ContractSchemaTests(unittest.TestCase):
             "request.json": "request",
             "analysis.json": "analysis",
             "evidence.json": "evidence",
+            "evidence-quality-plan.json": "evidence",
+            "evidence-quality-tests.json": "evidence",
+            "evidence-quality-base.json": "evidence",
+            "evidence-quality-candidate.json": "evidence",
+            "evidence-quality-pair.json": "evidence",
             "objective.json": "objective",
             "plan.json": "plan",
             "feedback.json": "feedback",
@@ -152,6 +158,7 @@ class ContractSchemaTests(unittest.TestCase):
             "execution-error.json": "execution-error",
             "provider-observation.json": "provider-observation",
             "quality.json": "quality",
+            "quality-evaluation-request.json": "quality-evaluation-request",
             "provenance.json": "provenance",
             "preflight.json": "preflight",
             "platform-readiness.json": "platform-readiness",
@@ -387,6 +394,22 @@ class ContractSchemaTests(unittest.TestCase):
     def test_positive_quality_outcome_requires_a_passing_check(self):
         quality = self._load("examples", "quality.json")
         quality["checks"][0]["status"] = "inconclusive"
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+    def test_quality_gate_result_requires_the_complete_mode_specific_check_set(self):
+        quality = self._load("examples", "quality.json")
+        quality["checks"] = [check for check in quality["checks"] if check["name"] != "execution-manifest"]
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+        quality = self._load("examples", "quality.json")
+        quality["checks"] = [check for check in quality["checks"] if check["name"] != "differential-oracle"]
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+        quality = self._load("examples", "quality.json")
+        quality["outcome"] = "reproduced"
         with self.assertRaises(ValidationError):
             self._validator("quality").validate(quality)
 

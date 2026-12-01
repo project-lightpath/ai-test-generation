@@ -14,7 +14,14 @@ from referencing import Registry, Resource
 EXAMPLES = {
     "request": "request.json",
     "analysis": "analysis.json",
-    "evidence": "evidence.json",
+    "evidence": [
+        "evidence.json",
+        "evidence-quality-plan.json",
+        "evidence-quality-tests.json",
+        "evidence-quality-base.json",
+        "evidence-quality-candidate.json",
+        "evidence-quality-pair.json",
+    ],
     "objective": "objective.json",
     "plan": "plan.json",
     "feedback": "feedback.json",
@@ -36,6 +43,7 @@ EXAMPLES = {
     "execution-error": "execution-error.json",
     "provider-observation": "provider-observation.json",
     "quality": "quality.json",
+    "quality-evaluation-request": "quality-evaluation-request.json",
     "provenance": "provenance.json",
     "preflight": "preflight.json",
     "platform-readiness": "platform-readiness.json",

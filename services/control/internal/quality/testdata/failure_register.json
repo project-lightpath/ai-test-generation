@@ -1,0 +1,22 @@
+[
+  {"id":"valid-fixed-behavior","expected":"fixed_behavior"},
+  {"id":"base-does-not-fail-as-approved","expected":"failed"},
+  {"id":"candidate-does-not-pass-as-approved","expected":"failed"},
+  {"id":"base-build-failure-is-not-a-test-failure","expected":"inconclusive"},
+  {"id":"candidate-blocked-is-not-a-pass","expected":"inconclusive"},
+  {"id":"candidate-cancelled-is-not-a-pass","expected":"inconclusive"},
+  {"id":"candidate-failed-phase-is-not-a-pass","expected":"inconclusive"},
+  {"id":"candidate-result-missing","expected":"blocked"},
+  {"id":"stale-task-revision","expected":"inconclusive"},
+  {"id":"unsupported-source-language","expected":"inconclusive"},
+  {"id":"duplicate-test-identity","expected":"failed"},
+  {"id":"duplicate-test-body","expected":"failed"},
+  {"id":"assertion-free-test","expected":"failed"},
+  {"id":"weakened-existing-test","expected":"failed"},
+  {"id":"wrong-target-receiver","expected":"failed"},
+  {"id":"test-not-collected","expected":"failed"},
+  {"id":"objective-test-association-missing","expected":"inconclusive"},
+  {"id":"approved-coverage-gap","expected":"stated_gap"},
+  {"id":"pair-subjects-conflict","expected":"inconclusive"},
+  {"id":"artifact-digest-conflict","expected":"inconclusive"}
+]

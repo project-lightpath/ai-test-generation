@@ -1,0 +1,7 @@
+{
+  "contract": "atg.quality_evaluation_request",
+  "version": "1.0",
+  "expected_run_revision": 8,
+  "expected_base_task_revision": 5,
+  "expected_candidate_task_revision": 6
+}
