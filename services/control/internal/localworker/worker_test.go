@@ -517,8 +517,15 @@ func TestPairFocusedExecutionRecordsBothSubjects(t *testing.T) {
 			Succeeded   bool   `json:"succeeded"`
 			EvidenceRef string `json:"evidence_ref"`
 		} `json:"subjects"`
-		Succeeded            bool `json:"succeeded"`
-		DifferentialObserved bool `json:"differential_observed"`
+		Succeeded            bool   `json:"succeeded"`
+		DifferentialObserved bool   `json:"differential_observed"`
+		PatchDigest          string `json:"patch_digest"`
+	}
+	if err = json.Unmarshal(document, &pair); err != nil || pair.Phase != "focused_tests" || len(pair.Subjects) != 2 {
+		t.Fatalf("pair document: %s %v", document, err)
+	}
+	if pair.PatchDigest != artifact.Digest(a.PatchContent()) {
+		t.Fatalf("pair patch digest %q is not the canonical raw patch digest %q", pair.PatchDigest, artifact.Digest(a.PatchContent()))
 	}
 	if err = json.Unmarshal(document, &pair); err != nil || pair.Phase != "focused_tests" || len(pair.Subjects) != 2 {
 		t.Fatalf("pair document: %s %v", document, err)
@@ -796,6 +803,7 @@ type fakeEngine struct {
 	files                                              map[string][]byte
 	createLost, startLost, sealLost, inspectionFailure bool
 	status                                             string
+	runtimeExit                                        *int
 	calls                                              [][]string
 }
 
@@ -855,6 +863,9 @@ func (f *fakeEngine) run(ctx context.Context, stdin []byte, _ int64, args ...str
 		f.state.State.Running = false
 		f.state.State.Status = "exited"
 		_ = json.Unmarshal(f.files["exit"], &f.state.State.ExitCode)
+		if f.runtimeExit != nil {
+			f.state.State.ExitCode = *f.runtimeExit
+		}
 		if args[len(args)-1] == "cancel" {
 			f.state.State.ExitCode = 130
 		}
@@ -1239,6 +1250,61 @@ func TestReadyDoesNotWaitForActiveOperation(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestForgedExitMarkerFailsClosedAgainstRuntimeExit(t *testing.T) {
+	w, r, store := fixture(t)
+	raw := []byte(unitTestArtifact)
+	ref, err := store.Put(context.Background(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Request.InputArtifactDigest = ref.Digest
+	generated, err := w.PrepareTestArtifact(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.TestArtifactDigest = generated.TestArtifactDigest
+	r.PatchDigest = generated.PatchDigest
+	r.ChangedTestPaths = generated.ChangedTestPaths
+	a, err := DecodeTestArtifact(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var xml strings.Builder
+	xml.WriteString("<testsuite>")
+	for _, id := range a.ExpectedTestIDs {
+		parts := strings.Split(id, "#")
+		fmt.Fprintf(&xml, `<testcase classname="%s" name="%s"/>`, parts[0], parts[1])
+	}
+	xml.WriteString("</testsuite>")
+	files := sourceFiles()
+	files["exit"] = []byte("0\n")
+	files["reports/TEST-all.xml"] = []byte(xml.String())
+	for _, runtime := range []int{1, 130, 137} {
+		// The workload shares the worker UID and can forge a success exit
+		// marker mid-run. Sealing only completes after the container
+		// terminates and validates the collected marker against the
+		// worker runtime's actual exit code; a conflict must never become
+		// an accepted result, live or on reconciliation.
+		f := &fakeEngine{t: t, files: files}
+		f.runtimeExit = &runtime
+		w.exec = f.run
+		result, err := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+		if err == nil || result.Succeeded {
+			t.Fatalf("forged completion marker accepted at runtime exit %d: %+v err=%v", runtime, result, err)
+		}
+		var failure *testgenflow.WorkerFailure
+		if !errors.As(err, &failure) || !failure.OutcomeUnknown {
+			t.Fatalf("forged marker must fail closed as an unknown outcome, got: %v", err)
+		}
+		r.ReconcileOnly = true
+		replayed, replayErr := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+		if replayErr == nil || replayed.Succeeded {
+			t.Fatalf("reconciliation accepted forged marker at runtime exit %d: %+v err=%v", runtime, replayed, replayErr)
+		}
+		r.ReconcileOnly = false
 	}
 }
 

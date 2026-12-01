@@ -89,6 +89,8 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 		"corrupt pair document":  []byte(`{"subjects":[{"subject":"base"`),
 		"pair binds other run":   mustPairJSON(t, PairEvidence{Phase: "focused_tests", RunID: "other-run", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}),
 		"pair wrong subject set": mustPairJSON(t, PairEvidence{Phase: "focused_tests", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}}}),
+		"pair duplicate subject": mustPairJSON(t, PairEvidence{Phase: "focused_tests", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "candidate", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}),
+		"pair wrong phase":       mustPairJSON(t, PairEvidence{Phase: "verify", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			result := MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, evidence)}
@@ -107,7 +109,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 			brokenRef := putPairArtifact(t, store, []byte(stage))
 			broken := run
 			broken.Reviews = []GenerationReview{{Stage: "plan", Action: "approve", Attempt: 1, ArtifactRef: brokenRef}}
-			result := passingPairResult(t, store, profileDigest, artifactDigest)
+			result := passingPairResult(t, store, run.RunID, profileDigest, artifactDigest)
 			diagnostic, mismatch, err := DifferentialOracleMismatch(context.Background(), store, broken, work, result)
 			if err != nil || !mismatch || diagnostic == "" {
 				t.Fatalf("unusable plan evidence did not fail closed: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
@@ -120,7 +122,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 		brokenStage := putPairArtifact(t, store, []byte(`{"result_ref":"`+brokenPlan+`"}`))
 		broken := run
 		broken.Reviews = []GenerationReview{{Stage: "plan", Action: "approve", Attempt: 1, ArtifactRef: brokenStage}}
-		result := passingPairResult(t, store, profileDigest, artifactDigest)
+		result := passingPairResult(t, store, run.RunID, profileDigest, artifactDigest)
 		diagnostic, mismatch, err := DifferentialOracleMismatch(context.Background(), store, broken, work, result)
 		if err != nil || !mismatch || !strings.Contains(diagnostic, "malformed") {
 			t.Fatalf("malformed plan result did not fail closed: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
@@ -132,7 +134,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 		unStage := putPairArtifact(t, store, []byte(`{"result_ref":"`+unsupported+`"}`))
 		broken := run
 		broken.Reviews = []GenerationReview{{Stage: "plan", Action: "approve", Attempt: 1, ArtifactRef: unStage}}
-		result := passingPairResult(t, store, profileDigest, artifactDigest)
+		result := passingPairResult(t, store, run.RunID, profileDigest, artifactDigest)
 		diagnostic, mismatch, err := DifferentialOracleMismatch(context.Background(), store, broken, work, result)
 		if err != nil || !mismatch || !strings.Contains(diagnostic, "unsupported expected outcome") {
 			t.Fatalf("unsupported expectation did not fail closed: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
@@ -199,9 +201,9 @@ func TestCoordinatorFailsNonDiscriminatingFocusedPairAgainstDeclaredOracle(t *te
 	}
 }
 
-func passingPairResult(t *testing.T, store *artifact.FileStore, profileDigest, artifactDigest string) MavenResult {
+func passingPairResult(t *testing.T, store *artifact.FileStore, runID, profileDigest, artifactDigest string) MavenResult {
 	t.Helper()
-	pair := PairEvidence{Phase: "focused_tests", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}
+	pair := PairEvidence{Phase: "focused_tests", RunID: runID, ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}
 	return MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
 }
 

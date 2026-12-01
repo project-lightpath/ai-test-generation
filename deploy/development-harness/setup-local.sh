@@ -19,9 +19,9 @@ TOKEN_TTL_DAYS=90
 
 log() { printf '[setup-local] %s\n' "$*"; }
 
-memory_mib="$(podman info --format '{{.Host.Memory}}' 2>/dev/null || echo 0)"
-if [ "${memory_mib:-0}" -lt 7000000 ]; then
-  log "ERROR: podman machine memory is ${memory_mib} bytes; GitLab needs ~8 GiB."
+memory_bytes="$(podman info --format json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("host",{}).get("memTotal",0))' 2>/dev/null || echo 0)"
+if [ "${memory_bytes:-0}" -lt 8053063680 ]; then
+  log "ERROR: podman reports ${memory_bytes} bytes of total memory; GitLab needs ~8 GiB."
   log "Run: podman machine stop && podman machine set --memory 8192 && podman machine start"
   exit 1
 fi
@@ -44,9 +44,9 @@ done
 curl -sf "$GITLAB_URL/users/sign_in" >/dev/null
 
 log "building worker images"
-podman build --pull=never -t localhost/atg-java17-maven-v3:local \
+podman build --pull=missing -t localhost/atg-java17-maven-v3:local \
   -f "$REPO_ROOT/workers/java17-maven/Containerfile" "$REPO_ROOT/workers/java17-maven"
-podman build --pull=never \
+podman build --pull=missing \
   --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
   --build-arg HARNESS=pydantic_ai \
   -t localhost/atg-generation-pydantic-v8:local \

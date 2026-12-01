@@ -190,6 +190,14 @@ Maven cache, no credentials, a nonroot UID, read-only root, 3Gi memory/2 CPU/256
 bounded command/retention deadlines. Neither mode claims an enforced allowlist or
 Artifactory integration for preparation egress. Image identity and the exact
 loaded profile are bound in a retained dispatch artifact.
+Collected evidence is only accepted after the worker container terminates and
+the collected exit marker is validated against the worker runtime's actual
+exit code (enforced at seal time and re-checked on reconciliation), so a
+workload writing a forged success marker cannot produce an accepted result.
+Residual limitation: the workload shares the worker's single UID in this
+development sandbox, so a genuinely-passing workload could still tamper with
+report file contents in its own checkout; full content isolation is a
+production execution-provider requirement, not a property of this harness.
 The version `1.0.2` profile retains the historical broad 125-test package suite
 and is not an MVP unit-only profile.
 Generation context is discovered from the pinned repository, not listed as

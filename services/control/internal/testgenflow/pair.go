@@ -85,6 +85,16 @@ func DifferentialOracleMismatch(ctx context.Context, artifacts ArtifactReader, r
 	if len(pair.Subjects) != 2 || pair.ProfileDigest != run.Request.ProfileDigest || pair.TestArtifactDigest != artifactDigest {
 		return "retained focused pair evidence conflicts with this run's profile or admitted candidate and cannot support the declared oracle", true, nil
 	}
+	if pair.RunID != run.RunID || pair.Phase != "focused_tests" {
+		return "retained focused pair evidence is bound to a different run or phase and cannot support the declared oracle", true, nil
+	}
+	subjectCounts := map[string]int{}
+	for _, subject := range pair.Subjects {
+		subjectCounts[subject.Subject]++
+	}
+	if len(subjectCounts) != 2 || subjectCounts["base"] != 1 || subjectCounts["candidate"] != 1 {
+		return "retained focused pair evidence does not record exactly one base and one candidate subject and cannot support the declared oracle", true, nil
+	}
 	declared, conflict, err := declaredOutcomes(ctx, artifacts, run, work.Attempt, paths)
 	if err != nil {
 		return "", false, err

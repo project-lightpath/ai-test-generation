@@ -118,7 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Build the digest-pinned-base generation image
-        run: podman build --file workers/generation/Containerfile
+        run: podman build --pull=missing --file workers/generation/Containerfile
           --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
           --build-arg HARNESS=pydantic_ai
           --tag localhost/atg-generation-pydantic-v8:local .

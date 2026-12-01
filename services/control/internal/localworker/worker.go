@@ -158,7 +158,7 @@ func (w *Worker) operationPair(ctx context.Context, r testgenflow.MavenWorkReque
 	base, candidate := outcomes[0], outcomes[1]
 	document := PairEvidence{SchemaVersion: "1", Phase: phase, RunID: r.RunID, ProfileDigest: w.ProfileDigest(), TestArtifactDigest: r.TestArtifactDigest, Subjects: outcomes, Succeeded: candidate.Succeeded, DifferentialObserved: !base.Succeeded && candidate.Succeeded}
 	if len(a.Files) > 0 {
-		document.PatchDigest = digestJSON(a.PatchContent())
+		document.PatchDigest = artifact.Digest(a.PatchContent())
 	}
 	if !candidate.Succeeded {
 		document.Diagnostic = "candidate subject failed; inspect per-subject evidence"
