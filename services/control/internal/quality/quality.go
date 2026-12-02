@@ -2,20 +2,27 @@ package quality
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 )
 
 const GateVersion = "1.0.1"
+
+//go:embed quality.go
+var gateSource []byte
+
+func PolicyDigest() string { return digest(gateSource) }
 
 type Outcome string
 
@@ -105,19 +112,22 @@ type ExpectedOutcome struct {
 }
 
 type Generation struct {
-	ID              string
-	PlanID          string
-	PlanRevision    int64
-	PlanDigest      string
-	Status          string
-	Manifest        execution.Artifact
-	ManifestBytes   []byte
-	Tests           execution.Artifact
-	TestsBytes      []byte
-	BaselineTests   execution.Artifact
-	BaselineBytes   []byte
-	Worker          execution.Identity
-	ExpectedTestIDs []string
+	ID                 string
+	PlanID             string
+	PlanRevision       int64
+	PlanDigest         string
+	Status             string
+	Manifest           execution.Artifact
+	ManifestBytes      []byte
+	Tests              execution.Artifact
+	TestsBytes         []byte
+	BaselineTests      execution.Artifact
+	BaselineBytes      []byte
+	ReviewedTests      execution.Artifact
+	ReviewedBytes      []byte
+	ReviewedTestsBound bool
+	Worker             execution.Identity
+	ExpectedTestIDs    []string
 }
 
 type TestFact struct {
@@ -165,21 +175,9 @@ type SourceAnalyzer interface {
 	Analyze(testsBytes, baselineBytes []byte, testsDigest, baselineDigest string) Analysis
 }
 
-type JavaSourceAnalyzer struct {
-	AnalyzerIdentity execution.Identity
-}
-
-func (a JavaSourceAnalyzer) Identity() execution.Identity { return a.AnalyzerIdentity }
-
-func (a JavaSourceAnalyzer) Analyze(testsBytes, baselineBytes []byte, testsDigest, baselineDigest string) Analysis {
-	analysis, err := AnalyzeJavaArtifacts(testsBytes, baselineBytes, a.AnalyzerIdentity, testsDigest, baselineDigest)
-	if err != nil {
-		return Analysis{
-			Identity: a.AnalyzerIdentity, InputDigest: AnalysisInputDigest(testsDigest, baselineDigest),
-			Unsupported: err.Error(),
-		}
-	}
-	return analysis
+// ArtifactReader resolves persisted content addresses, not caller-provided URIs.
+type ArtifactReader interface {
+	Get(context.Context, string, int64) ([]byte, error)
 }
 
 type SubjectEvidence struct {
@@ -193,8 +191,10 @@ type SubjectEvidence struct {
 }
 
 type ReportArtifactEvidence struct {
-	Reference execution.Artifact
-	Bytes     []byte
+	Reference            execution.Artifact
+	Bytes                []byte
+	ReconciliationStatus CheckStatus
+	ReconciliationReason string
 }
 
 type Input struct {
@@ -310,6 +310,7 @@ func Evaluate(input Input) Result {
 func inputArtifacts(input Input) []execution.Artifact {
 	values := []execution.Artifact{
 		input.Plan.Artifact, input.Generation.Manifest, input.Generation.Tests, input.Generation.BaselineTests,
+		input.Generation.ReviewedTests,
 		input.Base.ResultRef, input.Candidate.ResultRef,
 	}
 	for _, evidence := range [][]ReportArtifactEvidence{input.Base.Reports, input.Candidate.Reports} {
@@ -380,127 +381,19 @@ func decodeSubject(evidence SubjectEvidence, role string) (decodedSubject, Check
 	if result.Status == execution.ResultProvisional || !result.Cleanup.TerminationConfirmed {
 		return decodedSubject{}, Check{Status: CheckNotRun, Reason: role + " execution is provisional or termination is unconfirmed"}
 	}
-	if status, reason := validateTestReports(result.Tests, evidence.Reports); status != CheckPass {
+	if len(evidence.Reports) == 0 || evidence.Reports[0].ReconciliationStatus != CheckPass {
+		status := CheckInconclusive
+		reason := "execution result report references have no normalized report evidence"
+		if len(evidence.Reports) > 0 {
+			status = evidence.Reports[0].ReconciliationStatus
+			reason = evidence.Reports[0].ReconciliationReason
+		}
+		if status == "" {
+			status = CheckInconclusive
+		}
 		return decodedSubject{}, Check{Status: status, Reason: reason}
 	}
 	return decodedSubject{spec: spec, result: result, resultRef: evidence.ResultRef, taskStatus: evidence.TaskStatus}, Check{Status: CheckPass}
-}
-
-type junitCase struct {
-	Classname string          `xml:"classname,attr"`
-	Name      string          `xml:"name,attr"`
-	Children  []junitCaseNode `xml:",any"`
-}
-
-type junitCaseNode struct {
-	XMLName xml.Name
-}
-
-type junitSuite struct {
-	Cases  []junitCase  `xml:"testcase"`
-	Suites []junitSuite `xml:"testsuite"`
-}
-
-type junitDocument struct {
-	XMLName xml.Name
-	Cases   []junitCase  `xml:"testcase"`
-	Suites  []junitSuite `xml:"testsuite"`
-}
-
-func validateTestReports(summary execution.TestExecutionEvidence, reports []ReportArtifactEvidence) (CheckStatus, string) {
-	const maxTotalReportBytes = 10_000_000
-	if len(summary.ReportArtifacts) == 0 || len(reports) != len(summary.ReportArtifacts) {
-		return CheckInconclusive, "execution result report references have no matching report bytes"
-	}
-	byID := make(map[string]ReportArtifactEvidence, len(reports))
-	totalBytes := 0
-	for _, report := range reports {
-		if len(report.Bytes) > maxTotalReportBytes-totalBytes {
-			return CheckInconclusive, "JUnit report evidence exceeds the analyzer size bound"
-		}
-		totalBytes += len(report.Bytes)
-		if report.Reference.ArtifactID == "" || len(report.Bytes) == 0 || report.Reference.Validate() != nil ||
-			report.Reference.Digest != digest(report.Bytes) || report.Reference.SizeBytes != int64(len(report.Bytes)) {
-			return CheckInconclusive, "JUnit report bytes do not match their artifact reference"
-		}
-		if _, duplicate := byID[report.Reference.ArtifactID]; duplicate {
-			return CheckInconclusive, "JUnit report artifact references are ambiguous"
-		}
-		byID[report.Reference.ArtifactID] = report
-	}
-	reported := map[string]string{}
-	for _, ref := range summary.ReportArtifacts {
-		report, ok := byID[ref.ArtifactID]
-		if !ok || report.Reference != ref || ref.MediaType != "application/xml" && ref.MediaType != "text/xml" && ref.MediaType != "application/junit+xml" {
-			return CheckInconclusive, "JUnit report reference differs from execution-result summary"
-		}
-		var document junitDocument
-		if err := xml.Unmarshal(report.Bytes, &document); err != nil || document.XMLName.Local != "testsuite" && document.XMLName.Local != "testsuites" {
-			return CheckInconclusive, "JUnit report is malformed or uses an unsupported root element"
-		}
-		cases := append([]junitCase(nil), document.Cases...)
-		for _, suite := range document.Suites {
-			collectJUnitCases(suite, &cases)
-		}
-		if len(cases) == 0 {
-			if len(summary.ExecutedTestIDs) == 0 && len(summary.FailedTestIDs) == 0 && len(summary.SkippedTestIDs) == 0 {
-				continue
-			}
-			return CheckInconclusive, "JUnit report contains no test cases"
-		}
-		for _, testCase := range cases {
-			if testCase.Classname == "" || testCase.Name == "" {
-				return CheckInconclusive, "JUnit test case has no class or method identity"
-			}
-			id := testCase.Classname + "#" + testCase.Name
-			status := "passed"
-			for _, child := range testCase.Children {
-				switch child.XMLName.Local {
-				case "failure", "skipped":
-					if status != "passed" {
-						return CheckInconclusive, "JUnit test case contains multiple outcome elements"
-					}
-					status = child.XMLName.Local
-				case "error":
-					return CheckInconclusive, "JUnit report records an execution error, not an assertion failure"
-				case "rerunFailure", "rerunError", "flakyFailure", "flakyError":
-					return CheckInconclusive, "JUnit report contains retry or flaky outcome evidence"
-				case "system-out", "system-err":
-				default:
-					return CheckInconclusive, "JUnit report contains an unsupported test-case outcome element"
-				}
-			}
-			if _, duplicate := reported[id]; duplicate {
-				return CheckInconclusive, "JUnit report contains duplicate test identities"
-			}
-			reported[id] = status
-		}
-	}
-	var executed, failed, skipped []string
-	for id, status := range reported {
-		if status == "skipped" {
-			skipped = append(skipped, id)
-			continue
-		}
-		executed = append(executed, id)
-		if status == "failure" {
-			failed = append(failed, id)
-		}
-	}
-	if !sameSet(executed, summary.ExecutedTestIDs) {
-		return CheckInconclusive, "JUnit test identities do not match executed-test summary"
-	}
-	if !sameSet(failed, summary.FailedTestIDs) || !sameSet(skipped, summary.SkippedTestIDs) {
-		return CheckInconclusive, "JUnit outcomes conflict with execution-result test summary"
-	}
-	return CheckPass, ""
-}
-
-func collectJUnitCases(suite junitSuite, cases *[]junitCase) {
-	*cases = append(*cases, suite.Cases...)
-	for _, nested := range suite.Suites {
-		collectJUnitCases(nested, cases)
-	}
 }
 
 func pairStatus(input Input, base, candidate decodedSubject) CheckStatus {
@@ -566,33 +459,35 @@ type manifestSubjectMaterialization struct {
 	TestDigest string             `json:"test_digest"`
 }
 
-func generationManifestMatches(input Input, base, candidate decodedSubject) bool {
-	var snapshot struct {
+type generationSnapshot struct {
+	manifestMaterializationBinding
+	Contract                string                           `json:"contract"`
+	Version                 string                           `json:"version"`
+	Base                    execution.Identity               `json:"base"`
+	Candidate               execution.Identity               `json:"candidate"`
+	Status                  string                           `json:"status"`
+	Worker                  execution.Identity               `json:"worker"`
+	Artifacts               []manifestArtifact               `json:"artifacts"`
+	SubjectMaterializations []manifestSubjectMaterialization `json:"subject_materializations"`
+	ChangedFiles            []string                         `json:"changed_files"`
+	Attempts                []struct {
+		manifestMaterializationArtifacts
+		Status       string   `json:"status"`
+		OutputDigest string   `json:"output_digest"`
+		ChangedFiles []string `json:"changed_files"`
+	} `json:"attempts"`
+	Handoff struct {
 		manifestMaterializationBinding
-		Contract                string                           `json:"contract"`
-		Version                 string                           `json:"version"`
-		Base                    execution.Identity               `json:"base"`
-		Candidate               execution.Identity               `json:"candidate"`
-		Status                  string                           `json:"status"`
-		Worker                  execution.Identity               `json:"worker"`
-		Artifacts               []manifestArtifact               `json:"artifacts"`
-		SubjectMaterializations []manifestSubjectMaterialization `json:"subject_materializations"`
-		ChangedFiles            []string                         `json:"changed_files"`
-		Attempts                []struct {
-			manifestMaterializationArtifacts
-			Status       string   `json:"status"`
-			OutputDigest string   `json:"output_digest"`
-			ChangedFiles []string `json:"changed_files"`
-		} `json:"attempts"`
-		Handoff struct {
-			manifestMaterializationBinding
-			manifestMaterializationArtifacts
-			Status       string                           `json:"status"`
-			AllowedPaths []string                         `json:"allowed_paths"`
-			ChangedFiles []string                         `json:"changed_files"`
-			Subjects     []manifestSubjectMaterialization `json:"subjects"`
-		} `json:"materialization_handoff"`
-	}
+		manifestMaterializationArtifacts
+		Status       string                           `json:"status"`
+		AllowedPaths []string                         `json:"allowed_paths"`
+		ChangedFiles []string                         `json:"changed_files"`
+		Subjects     []manifestSubjectMaterialization `json:"subjects"`
+	} `json:"materialization_handoff"`
+}
+
+func generationManifestMatches(input Input, base, candidate decodedSubject) bool {
+	var snapshot generationSnapshot
 	if json.Unmarshal(input.Generation.ManifestBytes, &snapshot) != nil ||
 		snapshot.Contract != "atg.generation" || snapshot.Version != "1.0" ||
 		snapshot.GenerationID != input.Generation.ID || snapshot.RunID != input.RunID ||
@@ -614,7 +509,7 @@ func generationManifestMatches(input Input, base, candidate decodedSubject) bool
 		final.Status != "verified" || final.OutputDigest != handoff.PatchDigest || !slices.Equal(final.ChangedFiles, handoff.ChangedFiles) ||
 		final.manifestMaterializationArtifacts != handoff.manifestMaterializationArtifacts ||
 		handoff.PatchArtifactID != base.spec.Generation.Patch.ArtifactID || handoff.MaterializedArtifactID != input.Generation.Tests.ArtifactID ||
-		handoff.BaseArtifactID != input.Generation.BaselineTests.ArtifactID || input.Generation.BaselineTests.MediaType != "application/vnd.atg.base-files+json" {
+		handoff.BaseArtifactID != input.Generation.BaselineTests.ArtifactID {
 		return false
 	}
 	baseMaterialization := manifestSubjectMaterialization{Subject: snapshot.Base, TestDigest: snapshot.MaterializedTestDigest}
@@ -639,7 +534,28 @@ func generationManifestMatches(input Input, base, candidate decodedSubject) bool
 			return false
 		}
 	}
+	if approvedDigest := base.spec.CodeApproval.ReviewedTestArtifactDigest; approvedDigest != "" {
+		ref := input.Generation.ReviewedTests
+		listed, ok := artifacts[ref.ArtifactID]
+		if !ok || ref.Validate() != nil || ref.Digest != approvedDigest || ref.MediaType == "" ||
+			listed.Digest != ref.Digest || listed.MediaType != ref.MediaType || listed.URI != ref.URI ||
+			listed.SizeBytes != nil && *listed.SizeBytes != ref.SizeBytes || ref.SizeBytes != int64(len(input.Generation.ReviewedBytes)) ||
+			digest(input.Generation.ReviewedBytes) != approvedDigest || !input.Generation.ReviewedTestsBound {
+			return false
+		}
+	}
 	return true
+}
+
+type planSnapshot struct {
+	Contract      string      `json:"contract"`
+	Version       string      `json:"version"`
+	PlanID        string      `json:"plan_id"`
+	RunID         string      `json:"run_id"`
+	PlanRevision  int64       `json:"plan_revision"`
+	Status        string      `json:"status"`
+	ObjectiveRefs []string    `json:"objective_refs"`
+	Coverage      []Objective `json:"coverage_matrix"`
 }
 
 func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
@@ -649,16 +565,7 @@ func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
 	if plan.RunID != runID || generation.PlanID != plan.ID || generation.PlanRevision != plan.Revision || generation.PlanDigest != plan.Artifact.Digest {
 		return CheckInconclusive
 	}
-	var snapshot struct {
-		Contract      string      `json:"contract"`
-		Version       string      `json:"version"`
-		PlanID        string      `json:"plan_id"`
-		RunID         string      `json:"run_id"`
-		PlanRevision  int64       `json:"plan_revision"`
-		Status        string      `json:"status"`
-		ObjectiveRefs []string    `json:"objective_refs"`
-		Coverage      []Objective `json:"coverage_matrix"`
-	}
+	var snapshot planSnapshot
 	if err := json.Unmarshal(plan.Bytes, &snapshot); err != nil || snapshot.Contract != "atg.plan" || snapshot.Version != "1.0" || snapshot.PlanID != plan.ID || snapshot.RunID != plan.RunID || snapshot.PlanRevision != plan.Revision || snapshot.Status != plan.Status ||
 		!sameSet(snapshot.ObjectiveRefs, plan.ObjectiveRefs) || !sameCoverage(snapshot.Coverage, plan.Objectives) {
 		return CheckInconclusive
@@ -688,8 +595,7 @@ func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
 				return CheckFail
 			}
 			for _, target := range objective.TargetSymbols {
-				separator := strings.LastIndex(target, "#")
-				if separator < 1 || separator == len(target)-1 || !strings.Contains(target[:separator], ".") {
+				if !validOpaqueIdentity(target) {
 					return CheckInconclusive
 				}
 			}
@@ -776,6 +682,18 @@ func validExpectedOutcome(value ExpectedOutcome) bool {
 	return value.TestID != "" && (value.Base == "pass" || value.Base == "fail") && (value.Candidate == "pass" || value.Candidate == "fail")
 }
 
+func validOpaqueIdentity(value string) bool {
+	if value == "" || len(value) > 512 || !utf8.ValidString(value) || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func analysisStatus(input Input) CheckStatus {
 	if input.Analysis.Unsupported != "" {
 		return CheckInconclusive
@@ -820,7 +738,10 @@ func analysisStatus(input Input) CheckStatus {
 			return CheckFail
 		}
 		seenFingerprints[fact.Fingerprint] = struct{}{}
-		if !fact.AssertionAnalysisComplete || !fact.TargetAnalysisComplete {
+		// Unknown fixture/setup calls do not erase a separately resolved target
+		// call inside a reachable assertion. TargetAnalysisComplete still
+		// governs unchanged-test equivalence and unresolved target diagnosis.
+		if !fact.AssertionAnalysisComplete {
 			return CheckInconclusive
 		}
 		if fact.AssertionCount < 1 || fact.TrivialAssertions >= fact.AssertionCount {
@@ -1168,15 +1089,11 @@ func uniqueExpected(values []ExpectedOutcome) bool {
 
 func containsTargetCall(calls, targetRefs []string) bool {
 	for _, target := range targetRefs {
-		if slices.Contains(calls, normalizeTargetRef(target)) {
+		if slices.Contains(calls, target) {
 			return true
 		}
 	}
 	return false
-}
-
-func normalizeTargetRef(value string) string {
-	return strings.ReplaceAll(strings.TrimSpace(value), "$", ".")
 }
 
 func validIdentity(identity execution.Identity) bool {

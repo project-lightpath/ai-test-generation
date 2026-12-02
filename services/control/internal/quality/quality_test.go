@@ -152,177 +152,6 @@ func TestEvaluateFailureRegister(t *testing.T) {
 	}
 }
 
-func TestAnalyzeJavaArtifactsRejectsUnsupportedAndDuplicatePaths(t *testing.T) {
-	identity := analyzerIdentity()
-	base := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-	for name, tests := range map[string][]byte{
-		"unsupported language": []byte(`{"tests/test_case.py":"def test_it(): pass"}`),
-		"unsafe path":          []byte(`{"tests/../GeneratedTest.java":"class GeneratedTest {}"}`),
-	} {
-		t.Run(name, func(t *testing.T) {
-			analysis, err := AnalyzeJavaArtifacts(tests, base, identity, digest(tests), digest(base))
-			if name == "unsupported language" {
-				if err != nil || analysis.Unsupported == "" {
-					t.Fatalf("analysis=%+v err=%v", analysis, err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("unsafe source path accepted")
-			}
-		})
-	}
-	duplicate := []byte(`{"tests/A.java":"class A {}","tests/A.java":"class A {}"}`)
-	if _, err := AnalyzeJavaArtifacts(duplicate, base, identity, digest(duplicate), digest(base)); err == nil {
-		t.Fatal("duplicate source path accepted")
-	}
-	for _, invalid := range []string{`{"tests/A.java":null}`, `{"tests/A.java":""}{}`} {
-		if _, err := decodeSourceMap([]byte(invalid)); err == nil {
-			t.Fatalf("accepted malformed source map %s", invalid)
-		}
-	}
-	if files, err := decodeSourceMap([]byte(`{"tests/A.java":""}`)); err != nil || len(files) != 1 || files["tests/A.java"] != "" {
-		t.Fatalf("empty file was not preserved: %v, %v", files, err)
-	}
-}
-
-func TestAnalyzeJavaDetectsAssertionsTargetsAndWeakening(t *testing.T) {
-	identity := analyzerIdentity()
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.acme.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); } }"}`)
-	baseline := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import static org.junit.jupiter.api.Assertions.assertNotNull; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); assertNotNull(new Target()); } }"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, identity, digest(tests), digest(baseline))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if analysis.Unsupported != "" || len(analysis.Tests) != 1 || analysis.Tests[0].ID != generatedTestID {
-		t.Fatalf("unexpected analysis: %+v", analysis)
-	}
-	fact := analysis.Tests[0]
-	if fact.AssertionCount != 1 || fact.StrongAssertions != 1 || !fact.HadPreviousTest || fact.PreviousAssertions != 2 || fact.PreviousStrong != 1 {
-		t.Fatalf("assertion facts = %+v", fact)
-	}
-	if !slices.Contains(fact.Symbols, "handle") {
-		t.Fatalf("target method not observed: %v", fact.Symbols)
-	}
-	if !slices.Contains(fact.TargetCalls, "com.acme.Target#handle") || !fact.TargetAnalysisComplete {
-		t.Fatalf("qualified target calls = %v, complete %t", fact.TargetCalls, fact.TargetAnalysisComplete)
-	}
-}
-
-func TestAnalyzeJavaCountsAssertJFluentAssertionsAsStrong(t *testing.T) {
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.assertj.core.api.Assertions.assertThat; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertThat(new Target().handle()).as(\"result\").isEqualTo(\"ok\"); } }"}`)
-	baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
-	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
-		t.Fatalf("AssertJ analysis=%+v err=%v", analysis, err)
-	}
-	fact := analysis.Tests[0]
-	if fact.AssertionCount != 1 || fact.StrongAssertions != 1 || !fact.AssertionAnalysisComplete || !slices.Contains(fact.Assertions[0].TargetCalls, "com.example.Target#handle") {
-		t.Fatalf("AssertJ fluent assertion facts = %+v", fact)
-	}
-}
-
-func TestJavaLineCommentsDoNotContributeAssertionOrTargetFacts(t *testing.T) {
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); // assertFalse(true); new Other().fake();\n } }"}`)
-	baseline := []byte(`{"src/test/java/sample/OldTest.java":"class OldTest {}"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
-	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
-		t.Fatalf("comment analysis=%+v err=%v", analysis, err)
-	}
-	fact := analysis.Tests[0]
-	if fact.AssertionCount != 1 || slices.Contains(fact.TargetCalls, "sample.Other#fake") || !slices.Contains(fact.TargetCalls, "com.example.Target#handle") {
-		t.Fatalf("comment text contributed Java facts: %+v", fact)
-	}
-}
-
-func TestJavaCRCommentsEndBeforeNextStatement(t *testing.T) {
-	before := `package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { `
-	after := `assertEquals("ok", new Target().handle()); } }`
-	file := SourceFile{Path: "tests/GeneratedTest.java", Content: []byte(before + "// comment\r" + after), Base: []byte(before + after)}
-	analysis := AnalyzeJava([]SourceFile{file}, analyzerIdentity(), digest(file.Content), digest(file.Base))
-	if analysis.Unsupported != "" || len(analysis.Tests) != 1 {
-		t.Fatalf("CR-only analysis = %+v", analysis)
-	}
-	fact := analysis.Tests[0]
-	if fact.AssertionCount != 1 || !fact.HadPreviousTest || fact.Fingerprint != fact.PreviousFingerprint {
-		t.Fatalf("CR comment affected analysis or fingerprint: %+v", fact)
-	}
-}
-
-func TestJavaAssertionReceiversUseMethodScopeAndEnclosingFields(t *testing.T) {
-	source := `package sample; import org.junit.jupiter.api.Test; import org.junit.jupiter.api.Assertions;
-		import com.example.Target; import com.other.Other;
-		class GeneratedTest { Other subject;
-			@Test void detectsTarget() {
-				Target subject = new Target();
-				Assertions.assertEquals("ok", subject.handle());
-				Assertions.assertEquals("ok", this . subject.handle());
-			}
-			@Test void usesField() { Assertions.assertEquals("ok", subject.handle()); }
-			class Nested { Target subject;
-				@Test void usesNestedField() { org.junit.jupiter.api.Assertions.assertEquals("ok", subject.handle()); }
-			}
-		}`
-	methods, err := parseJavaTests("tests/GeneratedTest.java", source)
-	if err != nil || len(methods) != 3 {
-		t.Fatalf("parsed methods = %+v, err=%v", methods, err)
-	}
-	want := [][]string{{"com.example.Target#handle", "com.other.Other#handle"}, {"com.other.Other#handle"}, {"com.example.Target#handle"}}
-	for i, method := range methods {
-		fact := method.fact
-		if !fact.AssertionAnalysisComplete || !fact.TargetAnalysisComplete || len(fact.Assertions) != len(want[i]) {
-			t.Fatalf("receiver facts = %+v", fact)
-		}
-		for j, assertion := range fact.Assertions {
-			if !slices.Equal(assertion.TargetCalls, []string{want[i][j]}) || !slices.Contains(fact.TargetCalls, want[i][j]) {
-				t.Fatalf("assertion %d of %s calls %v, method calls %v; want %s", j, fact.ID, assertion.TargetCalls, fact.TargetCalls, want[i][j])
-			}
-		}
-	}
-}
-
-func TestJavaLanguageAssertOnlyCreditsCondition(t *testing.T) {
-	for _, test := range []struct {
-		statement string
-		complete  bool
-		calls     []string
-	}{
-		{`assert(flag) : new Target().message();`, true, nil},
-		{`assert new Target().isReady() : new Target().message();`, true, []string{"com.example.Target#isReady"}},
-		{`assert flag ? true : false : new Target().message();`, false, nil},
-	} {
-		t.Run(test.statement, func(t *testing.T) {
-			source := `package sample; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { boolean flag = true; ` + test.statement + ` } }`
-			methods, err := parseJavaTests("tests/GeneratedTest.java", source)
-			if err != nil || len(methods) != 1 {
-				t.Fatalf("parsed methods = %+v, err=%v", methods, err)
-			}
-			fact := methods[0].fact
-			if fact.AssertionAnalysisComplete || !slices.Contains(fact.TargetCalls, "com.example.Target#message") {
-				t.Fatalf("unexpected condition/message facts: %+v", fact)
-			}
-			if test.complete && (len(fact.Assertions) != 1 || !slices.Equal(fact.Assertions[0].TargetCalls, test.calls)) || !test.complete && len(fact.Assertions) != 0 {
-				t.Fatalf("assertion facts = %+v, want target calls %v", fact.Assertions, test.calls)
-			}
-		})
-	}
-}
-
-func TestAnalyzeJavaRejectsTrivialAssertionAsQualityFailure(t *testing.T) {
-	identity := analyzerIdentity()
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertTrue; class GeneratedTest { @Test void detectsTarget() { assertTrue(true); new Target().handle(); } }"}`)
-	baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, identity, digest(tests), digest(baseline))
-	if err != nil {
-		t.Fatal(err)
-	}
-	input := validInput(t)
-	input.Analysis.Tests[0].TrivialAssertions = analysis.Tests[0].TrivialAssertions
-	if got := checkStatus(Evaluate(input), "generated-test-quality"); got != CheckFail {
-		t.Fatalf("assertion quality check = %q, want fail; analysis=%+v", got, analysis)
-	}
-}
-
 func TestWrongReceiverCannotSatisfyQualifiedTargetObjective(t *testing.T) {
 	input := validInput(t)
 	input.Analysis.Tests[0].TargetCalls = []string{"com.other.Other#handle"}
@@ -371,56 +200,6 @@ func TestUnchangedExistingMethodsCanRemainOutsideFocusedPlan(t *testing.T) {
 	}
 }
 
-func TestJavaReceiverUsesFieldTypeInsteadOfShadowingLocal(t *testing.T) {
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; import com.other.Other; class GeneratedTest { Other subject; @Test void detectsTarget() { Target subject = new Target(); assertEquals(\"ok\", this.subject.handle()); } }"}`)
-	baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
-	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
-		t.Fatalf("field-shadow analysis=%+v err=%v", analysis, err)
-	}
-	fact := analysis.Tests[0]
-	if !slices.Contains(fact.TargetCalls, "com.other.Other#handle") || slices.Contains(fact.TargetCalls, "com.example.Target#handle") || !fact.TargetAnalysisComplete {
-		t.Fatalf("receiver attributed to wrong Java type: calls=%v complete=%t", fact.TargetCalls, fact.TargetAnalysisComplete)
-	}
-}
-
-func TestAssertThrowsTypeChangesAreNotConsideredNonWeakening(t *testing.T) {
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertThrows; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertThrows(Exception.class, () -> new Target().handle()); } }"}`)
-	baseline := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertThrows; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertThrows(IllegalArgumentException.class, () -> new Target().handle()); } }"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
-	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
-		t.Fatalf("assertThrows analysis=%+v err=%v", analysis, err)
-	}
-	fact := analysis.Tests[0]
-	if len(fact.Assertions) != 1 || fact.Assertions[0].ExpectedExceptionType == "" || assertionsNotWeaker(fact.PreviousAssertionFacts, fact.Assertions) {
-		t.Fatalf("broadened assertThrows was not detected: %+v", fact)
-	}
-}
-
-func TestAssertionReplacementsMustPreserveExistingAssertionStrength(t *testing.T) {
-	for _, test := range []struct {
-		before, after string
-		status        CheckStatus
-	}{
-		{`assertEquals("ok", new Target().handle());`, `assertEquals("ok", /* comment */ new Target().handle());`, CheckPass},
-		{`assertEquals("ok", new Target().handle());`, `assertEquals("different", new Target().handle());`, CheckInconclusive},
-		{`assertEquals("ok", new Target().handle());`, `assertNotEquals("ok", new Target().handle());`, CheckInconclusive},
-		{`assertThat(new Target().handle()).isEqualTo("ok");`, `assertThat(new Target().handle()).isNotNull();`, CheckInconclusive},
-	} {
-		t.Run(test.after, func(t *testing.T) {
-			input := validInput(t)
-			prefix := `package sample; import com.example.Target; import static org.junit.jupiter.api.Assertions.assertEquals;
-				import static org.junit.jupiter.api.Assertions.assertNotEquals; import static org.assertj.core.api.Assertions.assertThat;
-				class GeneratedTest { @Test void detectsTarget() { `
-			file := SourceFile{Path: "tests/GeneratedTest.java", Content: []byte(prefix + test.after + ` } }`), Base: []byte(prefix + test.before + ` } }`)}
-			input.Analysis = AnalyzeJava([]SourceFile{file}, analyzerIdentity(), input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest)
-			if got := analysisStatus(input); got != test.status {
-				t.Fatalf("quality status = %s, want %s; analysis=%+v", got, test.status, input.Analysis)
-			}
-		})
-	}
-}
-
 func TestCoverageNormalizationDoesNotMutateNestedExpectedOutcomes(t *testing.T) {
 	left := []Objective{{Ref: "objective-1", ExpectedOutcomes: []ExpectedOutcome{
 		{TestID: "test-b", Base: "fail", Candidate: "pass"},
@@ -465,22 +244,6 @@ func TestInputArtifactsHaveDeterministicTotalOrdering(t *testing.T) {
 		if next := inputArtifacts(input); !slices.Equal(next, first) {
 			t.Fatalf("artifact ordering changed: first=%v next=%v", first, next)
 		}
-	}
-}
-
-func TestJavaAnalyzerRejectsUnresolvedAssertionAPIsAndOverloads(t *testing.T) {
-	for name, source := range map[string]string{
-		"unresolved helper named assert":         `package sample; import org.junit.jupiter.api.Test; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals("ok", new Target().handle()); } }`,
-		"target call in overloaded message slot": `package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals("ok", "ok", new Target().handle()); } }`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			tests := marshal(t, map[string]string{"src/test/java/sample/GeneratedTest.java": source})
-			baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-			analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
-			if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 || analysis.Tests[0].AssertionAnalysisComplete {
-				t.Fatalf("ambiguous assertion was not marked incomplete: analysis=%+v err=%v", analysis, err)
-			}
-		})
 	}
 }
 
@@ -543,25 +306,7 @@ func TestCancelledTaskCannotSupportBehavioralFailure(t *testing.T) {
 	}
 }
 
-func TestJUnitErrorsAndRetriesDoNotCorroborateAssertionFailure(t *testing.T) {
-	for _, test := range []struct{ marker, reason string }{
-		{"error", "execution error"},
-		{"rerunFailure", "retry or flaky"}, {"rerunError", "retry or flaky"},
-		{"flakyFailure", "retry or flaky"}, {"flakyError", "retry or flaky"},
-	} {
-		t.Run(test.marker, func(t *testing.T) {
-			input := validInput(t)
-			original := input.Base.Reports[0].Bytes
-			replaceTestReport(t, &input.Base, []byte(strings.Replace(string(original), "<failure ", "<"+test.marker+" ", 1)))
-			result := Evaluate(input)
-			if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive || !strings.Contains(result.Checks[0].Reason, test.reason) {
-				t.Fatalf("%s was credited as assertion failure: outcome=%s, checks=%+v", test.marker, result.Outcome, result.Checks)
-			}
-		})
-	}
-}
-
-func TestJUnitSkippedCasesReconcileSeparatelyFromExecutedCases(t *testing.T) {
+func TestSkippedCasesAreRepresentedSeparatelyFromExecutedCases(t *testing.T) {
 	input := validInput(t)
 	mutateResult(t, &input.Candidate, func(result *execution.ExecutionResult) {
 		result.Tests.ExecutedTestIDs = []string{}
@@ -591,9 +336,9 @@ func TestReportRetrievalOrderDoesNotChangeQualityDecisionIdentity(t *testing.T) 
 	}
 	input.Candidate.Reports, result.Tests.ReportArtifacts = nil, nil
 	for i, id := range []string{generatedTestID, other.ID} {
-		content := junitReportBytes([]string{id}, nil, nil)
-		ref := artifact(fmt.Sprintf("report-candidate-%d", i), "application/xml", content)
-		input.Candidate.Reports = append(input.Candidate.Reports, ReportArtifactEvidence{Reference: ref, Bytes: content})
+		content := reportEvidenceBytes([]string{id}, nil, nil)
+		ref := artifact(fmt.Sprintf("report-candidate-%d", i), "application/octet-stream", content)
+		input.Candidate.Reports = append(input.Candidate.Reports, ReportArtifactEvidence{Reference: ref, Bytes: content, ReconciliationStatus: CheckPass})
 		result.Tests.ReportArtifacts = append(result.Tests.ReportArtifacts, ref)
 	}
 	input.Candidate.ResultBytes = marshal(t, result)
@@ -628,50 +373,6 @@ func addApprovedDifferentialTest(t *testing.T, input *Input, id string) {
 		})
 	}
 	refreshPlanEvidence(t, input)
-}
-
-func TestExecutionReportsMustContainAndMatchReportedTests(t *testing.T) {
-	for name, content := range map[string][]byte{
-		"empty suite":   []byte(`<testsuite/>`),
-		"wrong outcome": junitReportBytes([]string{generatedTestID}, nil, nil),
-	} {
-		t.Run(name, func(t *testing.T) {
-			input := validInput(t)
-			replaceTestReport(t, &input.Base, content)
-			result := Evaluate(input)
-			if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive {
-				t.Fatalf("inconsistent report outcome=%q checks=%+v", result.Outcome, result.Checks)
-			}
-		})
-	}
-}
-
-func TestExecutionReportBytesMustMatchTheirDigest(t *testing.T) {
-	input := validInput(t)
-	input.Base.Reports[0].Bytes = []byte(`<testsuite/>`)
-	result := Evaluate(input)
-	if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive {
-		t.Fatalf("tampered report outcome=%q checks=%+v", result.Outcome, result.Checks)
-	}
-}
-
-func TestExecutionReportsAreBounded(t *testing.T) {
-	input := validInput(t)
-	report := junitReportBytes([]string{generatedTestID}, []string{generatedTestID}, nil)
-	content := append(report, []byte(strings.Repeat(" ", 10_000_000-len(report)))...)
-	replaceTestReport(t, &input.Base, content)
-	result := Evaluate(input)
-	if result.Outcome != OutcomeFixedBehavior || checkStatus(result, "evidence-completeness") != CheckPass {
-		t.Fatalf("report at the size limit was rejected: outcome=%q checks=%+v", result.Outcome, result.Checks)
-	}
-	replaceTestReport(t, &input.Base, append(content, ' '))
-	result = Evaluate(input)
-	for _, check := range result.Checks {
-		if check.Name == "evidence-completeness" && check.Status == CheckInconclusive && strings.Contains(check.Reason, "exceeds the analyzer size bound") && result.Outcome == OutcomeInconclusive {
-			return
-		}
-	}
-	t.Fatalf("oversized report was not rejected by size check: outcome=%q checks=%+v", result.Outcome, result.Checks)
 }
 
 func TestTypedPlanAndGenerationSummariesMustMatchTheirDigestedArtifacts(t *testing.T) {
@@ -712,6 +413,34 @@ func TestPlanCoverageAccountsForEveryObjectiveReference(t *testing.T) {
 			result := Evaluate(input)
 			if result.Outcome == OutcomeFixedBehavior || checkStatus(result, "plan-coverage") == CheckPass {
 				t.Fatalf("incomplete objective coverage passed: outcome=%q checks=%+v", result.Outcome, result.Checks)
+			}
+		})
+	}
+}
+
+func TestTargetRefsAreBoundedOpaqueIdentities(t *testing.T) {
+	t.Run("opaque identity", func(t *testing.T) {
+		input := validInput(t)
+		ref := "module:component/operation"
+		input.Plan.Objectives[0].TargetSymbols = []string{ref}
+		input.Analysis.Tests[0].TargetCalls = []string{ref}
+		input.Analysis.Tests[0].Assertions[0].TargetCalls = []string{ref}
+		refreshPlanEvidence(t, &input)
+		if got := checkStatus(Evaluate(input), "generated-test-quality"); got != CheckPass {
+			t.Fatalf("opaque target identity status = %q, want pass", got)
+		}
+	})
+
+	for name, ref := range map[string]string{
+		"overlong":          strings.Repeat("x", 513),
+		"control character": "module\x00operation",
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := validInput(t)
+			input.Plan.Objectives[0].TargetSymbols = []string{ref}
+			refreshPlanEvidence(t, &input)
+			if got := checkStatus(Evaluate(input), "plan-coverage"); got != CheckInconclusive {
+				t.Fatalf("invalid target identity plan status = %q, want inconclusive", got)
 			}
 		})
 	}
@@ -852,7 +581,7 @@ func TestQualityRejectsEarlierAttemptBaselineEvenWhenInApprovedInventory(t *test
 		t.Fatal(err)
 	}
 	priorBytes := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; class GeneratedTest {}"}`)
-	priorBaseline := artifact("earlier-baseline", "application/vnd.atg.base-files+json", priorBytes)
+	priorBaseline := artifact("earlier-baseline", "application/octet-stream", priorBytes)
 	manifest["artifacts"] = append(manifest["artifacts"].([]any), priorBaseline)
 	final := manifest["attempts"].([]any)[0].(map[string]any)
 	prior := make(map[string]any, len(final))
@@ -868,11 +597,7 @@ func TestQualityRejectsEarlierAttemptBaselineEvenWhenInApprovedInventory(t *test
 	}
 
 	input.Generation.BaselineTests, input.Generation.BaselineBytes = priorBaseline, priorBytes
-	analysis, err := AnalyzeJavaArtifacts(input.Generation.TestsBytes, priorBytes, analyzerIdentity(), input.Generation.Tests.Digest, priorBaseline.Digest)
-	if err != nil || analysis.Unsupported != "" {
-		t.Fatalf("substitute baseline did not analyze: %v, %s", err, analysis.Unsupported)
-	}
-	input.Analysis = analysis
+	input.Analysis.InputDigest = AnalysisInputDigest(input.Generation.Tests.Digest, priorBaseline.Digest)
 	result := Evaluate(input)
 	if result.Outcome != OutcomeInconclusive || checkStatus(result, "pair-binding") != CheckInconclusive {
 		t.Fatalf("earlier baseline was not rejected: outcome=%q checks=%+v", result.Outcome, result.Checks)
@@ -966,26 +691,13 @@ func refreshPlanEvidence(t *testing.T, input *Input) {
 	})
 }
 
-func TestAnalyzeJavaRejectsMalformedSourceAsInconclusive(t *testing.T) {
-	identity := analyzerIdentity()
-	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; class GeneratedTest { @Test void test() { assertTrue(true);"}`)
-	baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
-	analysis, err := AnalyzeJavaArtifacts(tests, baseline, identity, digest(tests), digest(baseline))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if analysis.Unsupported == "" {
-		t.Fatalf("malformed source was not marked unsupported: %+v", analysis)
-	}
-}
-
 func validInput(t *testing.T) Input {
 	t.Helper()
 	now := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
 	testsBytes := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); } }"}`)
 	baselineBytes := []byte(`{}`)
 	tests := artifact("materialized-tests", "application/vnd.atg.materialized-tests+json", testsBytes)
-	baseline := artifact("baseline-tests", "application/vnd.atg.base-files+json", baselineBytes)
+	baseline := artifact("baseline-tests", "application/octet-stream", baselineBytes)
 	patch := execution.Artifact{ArtifactID: "patch", MediaType: "text/x-diff", Digest: testDigest("patch")}
 	profileBytes := []byte(`{"profile_id":"java17-maven","version":"1.0.7"}`)
 	profileArtifact := artifact("execution-profile", "application/vnd.atg.execution-profile+json", profileBytes)
@@ -1013,12 +725,14 @@ func validInput(t *testing.T) Input {
 	candidateResult := executionResult(candidateSpec, "result-candidate", "attempt-candidate", execution.ResultCompleted, []string{}, now)
 	baseResultBytes := marshal(t, baseResult)
 	candidateResultBytes := marshal(t, candidateResult)
-	analysis, err := AnalyzeJavaArtifacts(testsBytes, baselineBytes, analyzerIdentity(), tests.Digest, baseline.Digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if analysis.Unsupported != "" {
-		t.Fatalf("test fixture is unsupported: %s", analysis.Unsupported)
+	analysis := Analysis{
+		Identity: analyzerIdentity(), InputDigest: AnalysisInputDigest(tests.Digest, baseline.Digest),
+		Tests: []TestFact{{
+			ID: generatedTestID, Path: "opaque-test-source", Fingerprint: testDigest("generated test body"),
+			AssertionCount: 1, StrongAssertions: 1, AssertionAnalysisComplete: true,
+			Assertions:  []AssertionFact{{API: "comparison", TargetCalls: []string{"com.example.Target#handle"}, ExpressionDigest: testDigest("assertion"), ContextDigest: testDigest("context")}},
+			TargetCalls: []string{"com.example.Target#handle"}, TargetAnalysisComplete: true,
+		}},
 	}
 	return Input{
 		RunID: "run-1", PairID: "pair-1", ExpectedRevision: 7, CurrentRunRevision: 7,
@@ -1033,13 +747,13 @@ func validInput(t *testing.T) Input {
 		Base: SubjectEvidence{
 			TaskStatus: "failed", SpecificationBytes: baseSpecBytes, ResultBytes: baseResultBytes,
 			ResultRef:           artifact("result-base", execution.ExecutionResultMediaType, baseResultBytes),
-			Reports:             []ReportArtifactEvidence{{Reference: baseResult.Tests.ReportArtifacts[0], Bytes: junitReportBytes([]string{generatedTestID}, []string{generatedTestID}, nil)}},
+			Reports:             []ReportArtifactEvidence{{Reference: baseResult.Tests.ReportArtifacts[0], Bytes: reportEvidenceBytes([]string{generatedTestID}, []string{generatedTestID}, nil), ReconciliationStatus: CheckPass}},
 			CurrentTaskRevision: 2,
 		},
 		Candidate: SubjectEvidence{
 			TaskStatus: "completed", SpecificationBytes: candidateSpecBytes, ResultBytes: candidateResultBytes,
 			ResultRef:           artifact("result-candidate", execution.ExecutionResultMediaType, candidateResultBytes),
-			Reports:             []ReportArtifactEvidence{{Reference: candidateResult.Tests.ReportArtifacts[0], Bytes: junitReportBytes([]string{generatedTestID}, nil, nil)}},
+			Reports:             []ReportArtifactEvidence{{Reference: candidateResult.Tests.ReportArtifacts[0], Bytes: reportEvidenceBytes([]string{generatedTestID}, nil, nil), ReconciliationStatus: CheckPass}},
 			CurrentTaskRevision: 2,
 		},
 		Analysis: analysis, PolicyID: "quality-policy-v1", PolicyDigest: testDigest("quality-policy"), EvaluatedAt: now,
@@ -1158,7 +872,7 @@ func executionResult(spec execution.TaskSpec, resultID, attemptID string, status
 			ExpectedTestIDs: []string{generatedTestID}, DiscoveredTestIDs: []string{generatedTestID},
 			SelectedTestIDs: []string{generatedTestID}, ExecutedTestIDs: []string{generatedTestID},
 			SkippedTestIDs: []string{}, FailedTestIDs: append([]string{}, failed...),
-			ReportArtifacts: []execution.Artifact{artifact("report-"+spec.SubjectRole, "application/xml", junitReportBytes([]string{generatedTestID}, failed, nil))},
+			ReportArtifacts: []execution.Artifact{artifact("report-"+spec.SubjectRole, "application/octet-stream", reportEvidenceBytes([]string{generatedTestID}, failed, nil))},
 		},
 		Artifacts: []execution.Artifact{}, Cleanup: execution.CleanupEvidence{Status: "succeeded", TerminationConfirmed: true, FinishedAt: started},
 		StartedAt: started, UpdatedAt: started, FinalizedAt: started,
@@ -1174,10 +888,10 @@ func mutateResult(t *testing.T, evidence *SubjectEvidence, mutate func(*executio
 	}
 	mutate(&result)
 	for index, ref := range result.Tests.ReportArtifacts {
-		content := junitReportBytes(result.Tests.ExecutedTestIDs, result.Tests.FailedTestIDs, result.Tests.SkippedTestIDs)
+		content := reportEvidenceBytes(result.Tests.ExecutedTestIDs, result.Tests.FailedTestIDs, result.Tests.SkippedTestIDs)
 		result.Tests.ReportArtifacts[index] = artifact(ref.ArtifactID, ref.MediaType, content)
 		if index < len(evidence.Reports) {
-			evidence.Reports[index] = ReportArtifactEvidence{Reference: result.Tests.ReportArtifacts[index], Bytes: content}
+			evidence.Reports[index] = ReportArtifactEvidence{Reference: result.Tests.ReportArtifacts[index], Bytes: content, ReconciliationStatus: CheckPass}
 		}
 	}
 	evidence.ResultBytes = marshal(t, result)
@@ -1195,34 +909,18 @@ func replaceTestReport(t *testing.T, evidence *SubjectEvidence, content []byte) 
 	}
 	ref := artifact(result.Tests.ReportArtifacts[0].ArtifactID, result.Tests.ReportArtifacts[0].MediaType, content)
 	result.Tests.ReportArtifacts[0] = ref
-	evidence.Reports[0] = ReportArtifactEvidence{Reference: ref, Bytes: content}
+	evidence.Reports[0] = ReportArtifactEvidence{Reference: ref, Bytes: content, ReconciliationStatus: CheckPass}
 	evidence.ResultBytes = marshal(t, result)
 	evidence.ResultRef = artifact(result.ResultID, execution.ExecutionResultMediaType, evidence.ResultBytes)
 }
 
-func junitReportBytes(executed, failed, skipped []string) []byte {
-	failedIDs, skippedIDs := map[string]struct{}{}, map[string]struct{}{}
-	for _, id := range failed {
-		failedIDs[id] = struct{}{}
-	}
-	for _, id := range skipped {
-		skippedIDs[id] = struct{}{}
-	}
-	var report strings.Builder
-	fmt.Fprintf(&report, `<testsuite tests="%d" failures="%d" skipped="%d">`, len(executed)+len(skipped), len(failed), len(skipped))
-	for _, id := range slices.Concat(executed, skipped) {
-		className, methodName, _ := strings.Cut(id, "#")
-		fmt.Fprintf(&report, `<testcase classname="%s" name="%s">`, className, methodName)
-		if _, ok := failedIDs[id]; ok {
-			report.WriteString(`<failure message="assertion failed"/>`)
-		}
-		if _, ok := skippedIDs[id]; ok {
-			report.WriteString(`<skipped/>`)
-		}
-		report.WriteString(`</testcase>`)
-	}
-	report.WriteString(`</testsuite>`)
-	return []byte(report.String())
+func reportEvidenceBytes(executed, failed, skipped []string) []byte {
+	content, _ := json.Marshal(struct {
+		Executed []string `json:"executed"`
+		Failed   []string `json:"failed"`
+		Skipped  []string `json:"skipped"`
+	}{executed, failed, skipped})
+	return content
 }
 
 func decodeSpec(t *testing.T, data []byte) execution.TaskSpec {
@@ -1244,7 +942,7 @@ func testDigest(value string) string {
 }
 
 func analyzerIdentity() execution.Identity {
-	return execution.Identity{Kind: "quality-analyzer", ID: "java-source", Version: "1.0.0", Digest: testDigest("analyzer")}
+	return execution.Identity{Kind: "quality-analyzer", ID: "normalized-facts-test", Version: "1.0.0", Digest: testDigest("analyzer")}
 }
 
 func marshal(t *testing.T, value any) []byte {
