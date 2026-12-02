@@ -88,7 +88,35 @@ func TestEvaluateFailureRegister(t *testing.T) {
 			case "duplicate-test-body":
 				duplicate := input.Analysis.Tests[0]
 				duplicate.ID = "sample.OtherTest#sameBody"
+				objective := &input.Plan.Objectives[0]
+				objective.TestIDs = append(objective.TestIDs, duplicate.ID)
+				objective.ExpectedOutcomes = append(objective.ExpectedOutcomes, ExpectedOutcome{TestID: duplicate.ID, Base: "fail", Candidate: "pass"})
+				input.Generation.ExpectedTestIDs = append(input.Generation.ExpectedTestIDs, duplicate.ID)
+				for _, subject := range []*SubjectEvidence{&input.Base, &input.Candidate} {
+					spec := decodeSpec(t, subject.SpecificationBytes)
+					spec.ExpectedTestIDs = append(spec.ExpectedTestIDs, duplicate.ID)
+					subject.SpecificationBytes = marshal(t, spec)
+					mutateResult(t, subject, func(result *execution.ExecutionResult) {
+						result.Tests.ExpectedTestIDs = append(result.Tests.ExpectedTestIDs, duplicate.ID)
+						result.Tests.DiscoveredTestIDs = append(result.Tests.DiscoveredTestIDs, duplicate.ID)
+						result.Tests.SelectedTestIDs = append(result.Tests.SelectedTestIDs, duplicate.ID)
+						result.Tests.ExecutedTestIDs = append(result.Tests.ExecutedTestIDs, duplicate.ID)
+						if spec.SubjectRole == "base" {
+							result.Tests.FailedTestIDs = append(result.Tests.FailedTestIDs, duplicate.ID)
+						}
+					})
+				}
+				refreshPlanEvidence(t, &input)
+				originalFingerprint := duplicate.Fingerprint
+				duplicate.Fingerprint = testDigest("distinct body")
 				input.Analysis.Tests = append(input.Analysis.Tests, duplicate)
+				if result := Evaluate(input); result.Outcome != OutcomeFixedBehavior {
+					t.Fatalf("planned test with distinct body did not pass: %+v", result.Checks)
+				}
+				input.Analysis.Tests[1].Fingerprint = originalFingerprint
+				if got := checkStatus(Evaluate(input), "generated-test-quality"); got != CheckFail {
+					t.Fatalf("duplicate fingerprint quality status = %q, want fail", got)
+				}
 			case "assertion-free-test":
 				input.Analysis.Tests[0].AssertionCount = 0
 			case "weakened-existing-test":
@@ -164,6 +192,14 @@ func TestAnalyzeJavaArtifactsRejectsUnsupportedAndDuplicatePaths(t *testing.T) {
 	if _, err := AnalyzeJavaArtifacts(duplicate, base, identity, digest(duplicate), digest(base)); err == nil {
 		t.Fatal("duplicate source path accepted")
 	}
+	for _, invalid := range []string{`{"tests/A.java":null}`, `{"tests/A.java":""}{}`} {
+		if _, err := decodeSourceMap([]byte(invalid)); err == nil {
+			t.Fatalf("accepted malformed source map %s", invalid)
+		}
+	}
+	if files, err := decodeSourceMap([]byte(`{"tests/A.java":""}`)); err != nil || len(files) != 1 || files["tests/A.java"] != "" {
+		t.Fatalf("empty file was not preserved: %v, %v", files, err)
+	}
 }
 
 func TestAnalyzeJavaDetectsAssertionsTargetsAndWeakening(t *testing.T) {
@@ -212,6 +248,79 @@ func TestJavaLineCommentsDoNotContributeAssertionOrTargetFacts(t *testing.T) {
 	fact := analysis.Tests[0]
 	if fact.AssertionCount != 1 || slices.Contains(fact.TargetCalls, "sample.Other#fake") || !slices.Contains(fact.TargetCalls, "com.example.Target#handle") {
 		t.Fatalf("comment text contributed Java facts: %+v", fact)
+	}
+}
+
+func TestJavaCRCommentsEndBeforeNextStatement(t *testing.T) {
+	before := `package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { `
+	after := `assertEquals("ok", new Target().handle()); } }`
+	file := SourceFile{Path: "tests/GeneratedTest.java", Content: []byte(before + "// comment\r" + after), Base: []byte(before + after)}
+	analysis := AnalyzeJava([]SourceFile{file}, analyzerIdentity(), digest(file.Content), digest(file.Base))
+	if analysis.Unsupported != "" || len(analysis.Tests) != 1 {
+		t.Fatalf("CR-only analysis = %+v", analysis)
+	}
+	fact := analysis.Tests[0]
+	if fact.AssertionCount != 1 || !fact.HadPreviousTest || fact.Fingerprint != fact.PreviousFingerprint {
+		t.Fatalf("CR comment affected analysis or fingerprint: %+v", fact)
+	}
+}
+
+func TestJavaAssertionReceiversUseMethodScopeAndEnclosingFields(t *testing.T) {
+	source := `package sample; import org.junit.jupiter.api.Test; import org.junit.jupiter.api.Assertions;
+		import com.example.Target; import com.other.Other;
+		class GeneratedTest { Other subject;
+			@Test void detectsTarget() {
+				Target subject = new Target();
+				Assertions.assertEquals("ok", subject.handle());
+				Assertions.assertEquals("ok", this . subject.handle());
+			}
+			@Test void usesField() { Assertions.assertEquals("ok", subject.handle()); }
+			class Nested { Target subject;
+				@Test void usesNestedField() { org.junit.jupiter.api.Assertions.assertEquals("ok", subject.handle()); }
+			}
+		}`
+	methods, err := parseJavaTests("tests/GeneratedTest.java", source)
+	if err != nil || len(methods) != 3 {
+		t.Fatalf("parsed methods = %+v, err=%v", methods, err)
+	}
+	want := [][]string{{"com.example.Target#handle", "com.other.Other#handle"}, {"com.other.Other#handle"}, {"com.example.Target#handle"}}
+	for i, method := range methods {
+		fact := method.fact
+		if !fact.AssertionAnalysisComplete || !fact.TargetAnalysisComplete || len(fact.Assertions) != len(want[i]) {
+			t.Fatalf("receiver facts = %+v", fact)
+		}
+		for j, assertion := range fact.Assertions {
+			if !slices.Equal(assertion.TargetCalls, []string{want[i][j]}) || !slices.Contains(fact.TargetCalls, want[i][j]) {
+				t.Fatalf("assertion %d of %s calls %v, method calls %v; want %s", j, fact.ID, assertion.TargetCalls, fact.TargetCalls, want[i][j])
+			}
+		}
+	}
+}
+
+func TestJavaLanguageAssertOnlyCreditsCondition(t *testing.T) {
+	for _, test := range []struct {
+		statement string
+		complete  bool
+		calls     []string
+	}{
+		{`assert(flag) : new Target().message();`, true, nil},
+		{`assert new Target().isReady() : new Target().message();`, true, []string{"com.example.Target#isReady"}},
+		{`assert flag ? true : false : new Target().message();`, false, nil},
+	} {
+		t.Run(test.statement, func(t *testing.T) {
+			source := `package sample; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { boolean flag = true; ` + test.statement + ` } }`
+			methods, err := parseJavaTests("tests/GeneratedTest.java", source)
+			if err != nil || len(methods) != 1 {
+				t.Fatalf("parsed methods = %+v, err=%v", methods, err)
+			}
+			fact := methods[0].fact
+			if fact.AssertionAnalysisComplete != test.complete || !slices.Contains(fact.TargetCalls, "com.example.Target#message") {
+				t.Fatalf("unexpected condition/message facts: %+v", fact)
+			}
+			if test.complete && (len(fact.Assertions) != 1 || !slices.Equal(fact.Assertions[0].TargetCalls, test.calls)) || !test.complete && len(fact.Assertions) != 0 {
+				t.Fatalf("assertion facts = %+v, want target calls %v", fact.Assertions, test.calls)
+			}
+		})
 	}
 }
 
@@ -305,13 +414,26 @@ func TestAssertThrowsTypeChangesAreNotConsideredNonWeakening(t *testing.T) {
 }
 
 func TestAssertionReplacementsMustPreserveExistingAssertionStrength(t *testing.T) {
-	previous := []AssertionFact{{API: "assertEquals", TargetCalls: []string{"com.example.Target#handle"}}}
-	weaker := []AssertionFact{{API: "assertTrue", TargetCalls: []string{"com.example.Target#handle"}}}
-	if assertionsNotWeaker(previous, weaker) {
-		t.Fatal("replacing an equality assertion with a boolean assertion was accepted")
-	}
-	if !assertionsNotWeaker(previous, append([]AssertionFact{}, previous...)) {
-		t.Fatal("unchanged assertion was rejected")
+	for _, test := range []struct {
+		before, after string
+		status        CheckStatus
+	}{
+		{`assertEquals("ok", new Target().handle());`, `assertEquals("ok", /* comment */ new Target().handle());`, CheckPass},
+		{`assertEquals("ok", new Target().handle());`, `assertEquals("different", new Target().handle());`, CheckInconclusive},
+		{`assertEquals("ok", new Target().handle());`, `assertNotEquals("ok", new Target().handle());`, CheckInconclusive},
+		{`assertThat(new Target().handle()).isEqualTo("ok");`, `assertThat(new Target().handle()).isNotNull();`, CheckInconclusive},
+	} {
+		t.Run(test.after, func(t *testing.T) {
+			input := validInput(t)
+			prefix := `package sample; import com.example.Target; import static org.junit.jupiter.api.Assertions.assertEquals;
+				import static org.junit.jupiter.api.Assertions.assertNotEquals; import static org.assertj.core.api.Assertions.assertThat;
+				class GeneratedTest { @Test void detectsTarget() { `
+			file := SourceFile{Path: "tests/GeneratedTest.java", Content: []byte(prefix + test.after + ` } }`), Base: []byte(prefix + test.before + ` } }`)}
+			input.Analysis = AnalyzeJava([]SourceFile{file}, analyzerIdentity(), input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest)
+			if got := analysisStatus(input); got != test.status {
+				t.Fatalf("quality status = %s, want %s; analysis=%+v", got, test.status, input.Analysis)
+			}
+		})
 	}
 }
 
@@ -359,18 +481,6 @@ func TestInputArtifactsHaveDeterministicTotalOrdering(t *testing.T) {
 		if next := inputArtifacts(input); !slices.Equal(next, first) {
 			t.Fatalf("artifact ordering changed: first=%v next=%v", first, next)
 		}
-	}
-}
-
-func TestManifestArtifactMustMatchItsFullReference(t *testing.T) {
-	expected := execution.Artifact{ArtifactID: "artifact-1", MediaType: "application/json", Digest: testDigest("artifact"), SizeBytes: 10}
-	if !manifestContainsArtifact([]execution.Artifact{expected}, expected) {
-		t.Fatal("exact manifest artifact reference was rejected")
-	}
-	wrongSize := expected
-	wrongSize.SizeBytes++
-	if manifestContainsArtifact([]execution.Artifact{wrongSize}, expected) {
-		t.Fatal("manifest artifact with a conflicting size was accepted")
 	}
 }
 
@@ -452,15 +562,6 @@ func TestExecutionReportBytesMustMatchTheirDigest(t *testing.T) {
 
 func TestExecutionReportsAreBounded(t *testing.T) {
 	input := validInput(t)
-	input.Base.Reports[0].Bytes = make([]byte, 10_000_001)
-	result := Evaluate(input)
-	if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive {
-		t.Fatalf("oversized report outcome=%q checks=%+v", result.Outcome, result.Checks)
-	}
-}
-
-func TestExecutionReportsAtSizeLimitAreAccepted(t *testing.T) {
-	input := validInput(t)
 	report := junitReportBytes([]string{generatedTestID}, []string{generatedTestID}, nil)
 	content := append(report, []byte(strings.Repeat(" ", 10_000_000-len(report)))...)
 	replaceTestReport(t, &input.Base, content)
@@ -468,6 +569,14 @@ func TestExecutionReportsAtSizeLimitAreAccepted(t *testing.T) {
 	if result.Outcome != OutcomeFixedBehavior || checkStatus(result, "evidence-completeness") != CheckPass {
 		t.Fatalf("report at the size limit was rejected: outcome=%q checks=%+v", result.Outcome, result.Checks)
 	}
+	replaceTestReport(t, &input.Base, append(content, ' '))
+	result = Evaluate(input)
+	for _, check := range result.Checks {
+		if check.Name == "evidence-completeness" && check.Status == CheckInconclusive && strings.Contains(check.Reason, "exceeds the analyzer size bound") && result.Outcome == OutcomeInconclusive {
+			return
+		}
+	}
+	t.Fatalf("oversized report was not rejected by size check: outcome=%q checks=%+v", result.Outcome, result.Checks)
 }
 
 func TestTypedPlanAndGenerationSummariesMustMatchTheirDigestedArtifacts(t *testing.T) {
@@ -565,6 +674,39 @@ func TestGenerationManifestMustBindPatchAndArtifactReferences(t *testing.T) {
 			result := Evaluate(input)
 			if result.Outcome != OutcomeInconclusive || checkStatus(result, "pair-binding") != CheckInconclusive {
 				t.Fatalf("unbound generation manifest outcome=%q checks=%+v", result.Outcome, result.Checks)
+			}
+		})
+	}
+}
+
+func TestGenerationManifestChecksArtifactSizeOnlyWhenPresent(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		omitSize bool
+		want     CheckStatus
+	}{
+		{"omitted", true, CheckPass},
+		{"explicit zero", false, CheckInconclusive},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := validInput(t)
+			var manifest map[string]any
+			if err := json.Unmarshal(input.Generation.ManifestBytes, &manifest); err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range manifest["artifacts"].([]any) {
+				ref := item.(map[string]any)
+				if ref["artifact_id"] == input.Generation.Tests.ArtifactID {
+					if test.omitSize {
+						delete(ref, "size_bytes")
+					} else {
+						ref["size_bytes"] = 0
+					}
+				}
+			}
+			bindGenerationManifest(t, &input, manifest)
+			if got := checkStatus(Evaluate(input), "pair-binding"); got != test.want {
+				t.Fatalf("pair-binding status = %s, want %s", got, test.want)
 			}
 		})
 	}

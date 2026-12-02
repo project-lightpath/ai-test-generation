@@ -1,12 +1,12 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -172,7 +172,9 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 func sameQualityDecision(prior, candidate quality.Result) bool {
 	prior.EvaluatedAt, candidate.EvaluatedAt = "", ""
 	prior.DecisionRevision, candidate.DecisionRevision = 0, 0
-	return reflect.DeepEqual(prior, candidate)
+	priorBytes, priorErr := json.Marshal(prior)
+	candidateBytes, candidateErr := json.Marshal(candidate)
+	return priorErr == nil && candidateErr == nil && bytes.Equal(priorBytes, candidateBytes)
 }
 
 func positiveQualityOutcome(outcome quality.Outcome) bool {

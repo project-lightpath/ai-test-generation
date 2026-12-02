@@ -146,6 +146,7 @@ type AssertionFact struct {
 	API                   string   `json:"api"`
 	ExpectedExceptionType string   `json:"expected_exception_type,omitempty"`
 	TargetCalls           []string `json:"target_calls,omitempty"`
+	ExpressionDigest      string   `json:"expression_digest,omitempty"`
 }
 
 type Analysis struct {
@@ -529,22 +530,27 @@ func pairStatus(input Input, base, candidate decodedSubject) CheckStatus {
 	return CheckPass
 }
 
+type manifestArtifact struct {
+	execution.Artifact
+	SizeBytes *int64 `json:"size_bytes"`
+}
+
 func generationManifestMatches(input Input, base, candidate decodedSubject) bool {
 	var snapshot struct {
-		Contract                string               `json:"contract"`
-		Version                 string               `json:"version"`
-		GenerationID            string               `json:"generation_id"`
-		RunID                   string               `json:"run_id"`
-		PlanID                  string               `json:"plan_id"`
-		PlanRevision            int64                `json:"plan_revision"`
-		PlanArtifactDigest      string               `json:"plan_artifact_digest"`
-		Base                    execution.Identity   `json:"base"`
-		Candidate               execution.Identity   `json:"candidate"`
-		PatchDigest             string               `json:"patch_digest"`
-		MaterializedTestDigest  string               `json:"materialized_test_digest"`
-		Status                  string               `json:"status"`
-		Worker                  execution.Identity   `json:"worker"`
-		Artifacts               []execution.Artifact `json:"artifacts"`
+		Contract                string             `json:"contract"`
+		Version                 string             `json:"version"`
+		GenerationID            string             `json:"generation_id"`
+		RunID                   string             `json:"run_id"`
+		PlanID                  string             `json:"plan_id"`
+		PlanRevision            int64              `json:"plan_revision"`
+		PlanArtifactDigest      string             `json:"plan_artifact_digest"`
+		Base                    execution.Identity `json:"base"`
+		Candidate               execution.Identity `json:"candidate"`
+		PatchDigest             string             `json:"patch_digest"`
+		MaterializedTestDigest  string             `json:"materialized_test_digest"`
+		Status                  string             `json:"status"`
+		Worker                  execution.Identity `json:"worker"`
+		Artifacts               []manifestArtifact `json:"artifacts"`
 		SubjectMaterializations []struct {
 			Subject    execution.Identity `json:"subject"`
 			TestDigest string             `json:"test_digest"`
@@ -581,9 +587,10 @@ func generationManifestMatches(input Input, base, candidate decodedSubject) bool
 	return baseFound && candidateFound
 }
 
-func manifestContainsArtifact(artifacts []execution.Artifact, expected execution.Artifact) bool {
+func manifestContainsArtifact(artifacts []manifestArtifact, expected execution.Artifact) bool {
 	for _, artifact := range artifacts {
-		if artifact == expected {
+		if artifact.ArtifactID == expected.ArtifactID && artifact.MediaType == expected.MediaType && artifact.Digest == expected.Digest && artifact.URI == expected.URI &&
+			(artifact.SizeBytes == nil || *artifact.SizeBytes == expected.SizeBytes) {
 			return true
 		}
 	}
@@ -771,8 +778,13 @@ func analysisStatus(input Input) CheckStatus {
 		if fact.AssertionCount < 1 || fact.TrivialAssertions >= fact.AssertionCount {
 			return CheckFail
 		}
-		if fact.HadPreviousTest && (fact.AssertionCount < fact.PreviousAssertions || fact.TrivialAssertions > fact.PreviousTrivial || fact.StrongAssertions < fact.PreviousStrong || !assertionsNotWeaker(fact.PreviousAssertionFacts, fact.Assertions)) {
-			return CheckFail
+		if fact.HadPreviousTest {
+			if fact.AssertionCount < fact.PreviousAssertions || fact.TrivialAssertions > fact.PreviousTrivial || fact.StrongAssertions < fact.PreviousStrong {
+				return CheckFail
+			}
+			if !fact.PreviousAssertionAnalysisComplete || !assertionsNotWeaker(fact.PreviousAssertionFacts, fact.Assertions) {
+				return CheckInconclusive
+			}
 		}
 		for _, objective := range objectives {
 			if containsTargetAssertion(fact.Assertions, objective.TargetSymbols) {
@@ -816,7 +828,7 @@ func sameAssertionFacts(left, right []AssertionFact) bool {
 		return false
 	}
 	for i := range left {
-		if left[i].API != right[i].API || left[i].ExpectedExceptionType != right[i].ExpectedExceptionType || !sameSet(left[i].TargetCalls, right[i].TargetCalls) {
+		if left[i].API != right[i].API || left[i].ExpectedExceptionType != right[i].ExpectedExceptionType || left[i].ExpressionDigest != right[i].ExpressionDigest || !sameSet(left[i].TargetCalls, right[i].TargetCalls) {
 			return false
 		}
 	}
@@ -833,11 +845,15 @@ func containsTargetAssertion(assertions []AssertionFact, targets []string) bool 
 }
 
 func assertionsNotWeaker(previous, current []AssertionFact) bool {
+	// A structural match is required; this analyzer cannot prove implication between different expressions.
 	used := make([]bool, len(current))
 	for _, prior := range previous {
+		if !validDigest(prior.ExpressionDigest) {
+			return false
+		}
 		preserved := false
 		for index, candidate := range current {
-			if !used[index] && candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && sameSet(candidate.TargetCalls, prior.TargetCalls) {
+			if !used[index] && candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && candidate.ExpressionDigest == prior.ExpressionDigest && sameSet(candidate.TargetCalls, prior.TargetCalls) {
 				used[index] = true
 				preserved = true
 				break

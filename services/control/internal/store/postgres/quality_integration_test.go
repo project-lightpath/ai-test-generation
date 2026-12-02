@@ -147,7 +147,7 @@ func TestPostgresPersistsExplicitInconclusiveDecisionWithoutPlan(t *testing.T) {
 	result.InputRefs = append(result.InputRefs[1:], baseRef, candidateRef)
 	result.ExecutionRefs = []string{baseRef.ArtifactID, candidateRef.ArtifactID}
 	for i := range result.Checks {
-		if result.Checks[i].Name == "pair-binding" {
+		if result.Checks[i].Name == "plan-coverage" {
 			result.Checks[i].Status = quality.CheckInconclusive
 			result.Checks[i].Reason = "approved plan evidence is unavailable"
 		}
@@ -157,6 +157,24 @@ func TestPostgresPersistsExplicitInconclusiveDecisionWithoutPlan(t *testing.T) {
 	}
 	if _, created, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-no-plan", 5, 5, result, now); err != nil || !created {
 		t.Fatalf("persist missing-plan result created=%t err=%v", created, err)
+	}
+}
+
+func TestSameQualityDecisionMatchesPersistedJSON(t *testing.T) {
+	prior := quality.Result{
+		EvaluatedAt: "2026-12-01T16:00:00Z", DecisionRevision: 2,
+		Checks: []quality.Check{{Name: "plan-coverage", Status: quality.CheckInconclusive, Reason: "plan is missing"}},
+	}
+	candidate := quality.Result{
+		EvaluatedAt: "2026-12-01T17:00:00Z", DecisionRevision: 1,
+		Checks: []quality.Check{{Name: "plan-coverage", Status: quality.CheckInconclusive, Reason: "plan is missing", EvidenceRefs: []string{}}},
+	}
+	if !sameQualityDecision(prior, candidate) {
+		t.Fatal("equivalent persisted decisions compared unequal")
+	}
+	candidate.Checks[0].Reason = "plan digest does not match"
+	if sameQualityDecision(prior, candidate) {
+		t.Fatal("changed check reason was ignored")
 	}
 }
 

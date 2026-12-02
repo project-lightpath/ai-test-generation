@@ -398,6 +398,22 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._validator("quality").validate(quality)
 
+    def test_plan_coverage_accepts_java_test_identifiers_with_dollar_and_underscore(self):
+        plan = self._load("examples", "plan.json")
+        coverage = plan["coverage_matrix"][0]
+        validator = self._validator("plan")
+        for test_id in ("pkg.Cash$Test#test", "_Test#test", "$Test#test", "/Test#test", "Test#an invalid name"):
+            with self.subTest(test_id=test_id):
+                coverage["test_ids"] = [test_id]
+                coverage["expected_outcomes"][0]["test_id"] = test_id
+                if test_id.startswith("/") or " " in test_id:
+                    self.assertEqual(
+                        {tuple(error.absolute_path) for error in validator.iter_errors(plan)},
+                        {("coverage_matrix", 0, "test_ids", 0), ("coverage_matrix", 0, "expected_outcomes", 0, "test_id")},
+                    )
+                else:
+                    validator.validate(plan)
+
     def test_non_success_quality_may_have_sparse_input_references(self):
         validator = self._validator("quality")
         inconclusive = self._load("examples", "quality-inconclusive-no-plan.json")
