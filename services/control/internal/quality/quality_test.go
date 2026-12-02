@@ -39,6 +39,7 @@ func TestEvaluateFailureRegister(t *testing.T) {
 			switch test.ID {
 			case "valid-fixed-behavior":
 			case "base-does-not-fail-as-approved":
+				input.Base.TaskStatus = "completed"
 				mutateResult(t, &input.Base, func(result *execution.ExecutionResult) {
 					result.Status = execution.ResultCompleted
 					result.ObservedOutcome = execution.ResultCompleted
@@ -48,6 +49,7 @@ func TestEvaluateFailureRegister(t *testing.T) {
 					result.Phases[0].FailureCategory = ""
 				})
 			case "candidate-does-not-pass-as-approved":
+				input.Candidate.TaskStatus = "failed"
 				mutateResult(t, &input.Candidate, func(result *execution.ExecutionResult) {
 					result.Status = execution.ResultFailed
 					result.ObservedOutcome = execution.ResultFailed
@@ -88,25 +90,7 @@ func TestEvaluateFailureRegister(t *testing.T) {
 			case "duplicate-test-body":
 				duplicate := input.Analysis.Tests[0]
 				duplicate.ID = "sample.OtherTest#sameBody"
-				objective := &input.Plan.Objectives[0]
-				objective.TestIDs = append(objective.TestIDs, duplicate.ID)
-				objective.ExpectedOutcomes = append(objective.ExpectedOutcomes, ExpectedOutcome{TestID: duplicate.ID, Base: "fail", Candidate: "pass"})
-				input.Generation.ExpectedTestIDs = append(input.Generation.ExpectedTestIDs, duplicate.ID)
-				for _, subject := range []*SubjectEvidence{&input.Base, &input.Candidate} {
-					spec := decodeSpec(t, subject.SpecificationBytes)
-					spec.ExpectedTestIDs = append(spec.ExpectedTestIDs, duplicate.ID)
-					subject.SpecificationBytes = marshal(t, spec)
-					mutateResult(t, subject, func(result *execution.ExecutionResult) {
-						result.Tests.ExpectedTestIDs = append(result.Tests.ExpectedTestIDs, duplicate.ID)
-						result.Tests.DiscoveredTestIDs = append(result.Tests.DiscoveredTestIDs, duplicate.ID)
-						result.Tests.SelectedTestIDs = append(result.Tests.SelectedTestIDs, duplicate.ID)
-						result.Tests.ExecutedTestIDs = append(result.Tests.ExecutedTestIDs, duplicate.ID)
-						if spec.SubjectRole == "base" {
-							result.Tests.FailedTestIDs = append(result.Tests.FailedTestIDs, duplicate.ID)
-						}
-					})
-				}
-				refreshPlanEvidence(t, &input)
+				addApprovedDifferentialTest(t, &input, duplicate.ID)
 				originalFingerprint := duplicate.Fingerprint
 				duplicate.Fingerprint = testDigest("distinct body")
 				input.Analysis.Tests = append(input.Analysis.Tests, duplicate)
@@ -314,7 +298,7 @@ func TestJavaLanguageAssertOnlyCreditsCondition(t *testing.T) {
 				t.Fatalf("parsed methods = %+v, err=%v", methods, err)
 			}
 			fact := methods[0].fact
-			if fact.AssertionAnalysisComplete != test.complete || !slices.Contains(fact.TargetCalls, "com.example.Target#message") {
+			if fact.AssertionAnalysisComplete || !slices.Contains(fact.TargetCalls, "com.example.Target#message") {
 				t.Fatalf("unexpected condition/message facts: %+v", fact)
 			}
 			if test.complete && (len(fact.Assertions) != 1 || !slices.Equal(fact.Assertions[0].TargetCalls, test.calls)) || !test.complete && len(fact.Assertions) != 0 {
@@ -535,6 +519,117 @@ func TestCancelledTaskCannotSupportPositiveQualityOutcome(t *testing.T) {
 	}
 }
 
+func TestCancelledTaskCannotSupportBehavioralFailure(t *testing.T) {
+	for _, status := range []string{"cancel_requested", "cancelled", "blocked", "outcome_unknown", "completed"} {
+		t.Run(status, func(t *testing.T) {
+			input := validInput(t)
+			input.Candidate.TaskStatus = status
+			mutateResult(t, &input.Candidate, func(result *execution.ExecutionResult) {
+				result.Status, result.ObservedOutcome = execution.ResultFailed, execution.ResultFailed
+				result.FailureCategory = "test_assertion_failed"
+				result.Phases[0].Status, result.Phases[0].FailureCategory = "failed", "test_assertion_failed"
+				result.Tests.FailedTestIDs = []string{generatedTestID}
+			})
+			result := Evaluate(input)
+			if result.Outcome != OutcomeInconclusive || checkStatus(result, "differential-oracle") != CheckInconclusive {
+				t.Fatalf("retained result classified behavior: outcome=%s, checks=%+v", result.Outcome, result.Checks)
+			}
+			input.Analysis.Tests[0].AssertionCount = 0
+			result = Evaluate(input)
+			if result.Outcome != OutcomeFailed || checkStatus(result, "generated-test-quality") != CheckFail {
+				t.Fatalf("authoritative task status suppressed independent generation failure: %+v", result.Checks)
+			}
+		})
+	}
+}
+
+func TestJUnitErrorsAndRetriesDoNotCorroborateAssertionFailure(t *testing.T) {
+	for _, test := range []struct{ marker, reason string }{
+		{"error", "execution error"},
+		{"rerunFailure", "retry or flaky"}, {"rerunError", "retry or flaky"},
+		{"flakyFailure", "retry or flaky"}, {"flakyError", "retry or flaky"},
+	} {
+		t.Run(test.marker, func(t *testing.T) {
+			input := validInput(t)
+			original := input.Base.Reports[0].Bytes
+			replaceTestReport(t, &input.Base, []byte(strings.Replace(string(original), "<failure ", "<"+test.marker+" ", 1)))
+			result := Evaluate(input)
+			if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive || !strings.Contains(result.Checks[0].Reason, test.reason) {
+				t.Fatalf("%s was credited as assertion failure: outcome=%s, checks=%+v", test.marker, result.Outcome, result.Checks)
+			}
+		})
+	}
+}
+
+func TestJUnitSkippedCasesReconcileSeparatelyFromExecutedCases(t *testing.T) {
+	input := validInput(t)
+	mutateResult(t, &input.Candidate, func(result *execution.ExecutionResult) {
+		result.Tests.ExecutedTestIDs = []string{}
+		result.Tests.SkippedTestIDs = []string{generatedTestID}
+	})
+	result := Evaluate(input)
+	if checkStatus(result, "evidence-completeness") != CheckPass || checkStatus(result, "execution-manifest") != CheckFail || checkStatus(result, "differential-oracle") != CheckNotRun {
+		t.Fatalf("a reported skip did not reconcile as an unexecuted test: %+v", result.Checks)
+	}
+	for _, check := range result.Checks {
+		if check.Name == "execution-manifest" && strings.Contains(check.Reason, "were skipped") {
+			return
+		}
+	}
+	t.Fatalf("missing skip diagnosis: %+v", result.Checks)
+}
+
+func TestReportRetrievalOrderDoesNotChangeQualityDecisionIdentity(t *testing.T) {
+	input := validInput(t)
+	other := input.Analysis.Tests[0]
+	other.ID, other.Fingerprint = "sample.OtherTest#detectsTarget", testDigest("other test body")
+	input.Analysis.Tests = append(input.Analysis.Tests, other)
+	addApprovedDifferentialTest(t, &input, other.ID)
+	var result execution.ExecutionResult
+	if err := json.Unmarshal(input.Candidate.ResultBytes, &result); err != nil {
+		t.Fatal(err)
+	}
+	input.Candidate.Reports, result.Tests.ReportArtifacts = nil, nil
+	for i, id := range []string{generatedTestID, other.ID} {
+		content := junitReportBytes([]string{id}, nil, nil)
+		ref := artifact(fmt.Sprintf("report-candidate-%d", i), "application/xml", content)
+		input.Candidate.Reports = append(input.Candidate.Reports, ReportArtifactEvidence{Reference: ref, Bytes: content})
+		result.Tests.ReportArtifacts = append(result.Tests.ReportArtifacts, ref)
+	}
+	input.Candidate.ResultBytes = marshal(t, result)
+	input.Candidate.ResultRef = artifact(result.ResultID, execution.ExecutionResultMediaType, input.Candidate.ResultBytes)
+	first := Evaluate(input)
+	slices.Reverse(input.Candidate.Reports)
+	firstReport := input.Candidate.Reports[0].Reference
+	second := Evaluate(input)
+	if first.Outcome != OutcomeFixedBehavior || second.Outcome != first.Outcome || second.InputDigest != first.InputDigest || second.QualityID != first.QualityID || input.Candidate.Reports[0].Reference != firstReport {
+		t.Fatalf("resolver order changed decision or was mutated: first=%+v, second=%+v", first, second)
+	}
+}
+
+func addApprovedDifferentialTest(t *testing.T, input *Input, id string) {
+	t.Helper()
+	objective := &input.Plan.Objectives[0]
+	objective.TestIDs = append(objective.TestIDs, id)
+	objective.ExpectedOutcomes = append(objective.ExpectedOutcomes, ExpectedOutcome{TestID: id, Base: "fail", Candidate: "pass"})
+	input.Generation.ExpectedTestIDs = append(input.Generation.ExpectedTestIDs, id)
+	for _, subject := range []*SubjectEvidence{&input.Base, &input.Candidate} {
+		spec := decodeSpec(t, subject.SpecificationBytes)
+		spec.ExpectedTestIDs = append(spec.ExpectedTestIDs, id)
+		subject.SpecificationBytes = marshal(t, spec)
+		mutateResult(t, subject, func(result *execution.ExecutionResult) {
+			result.Tests.ExpectedTestIDs = append(result.Tests.ExpectedTestIDs, id)
+			result.Tests.DiscoveredTestIDs = append(result.Tests.DiscoveredTestIDs, id)
+			result.Tests.SelectedTestIDs = append(result.Tests.SelectedTestIDs, id)
+			result.Tests.ExecutedTestIDs = append(result.Tests.ExecutedTestIDs, id)
+			if spec.SubjectRole == "base" {
+				result.Tests.FailedTestIDs = append(result.Tests.FailedTestIDs, id)
+			}
+		})
+	}
+	refreshPlanEvidence(t, input)
+}
+
 func TestExecutionReportsMustContainAndMatchReportedTests(t *testing.T) {
 	for name, content := range map[string][]byte{
 		"empty suite":   []byte(`<testsuite/>`),
@@ -679,6 +774,111 @@ func TestGenerationManifestMustBindPatchAndArtifactReferences(t *testing.T) {
 	}
 }
 
+func TestGenerationBaselineMustComeFromFinalVerifiedAttemptAndReadyHandoff(t *testing.T) {
+	for name, mutate := range map[string]func(map[string]any){
+		"missing attempts": func(manifest map[string]any) {
+			delete(manifest, "attempts")
+		},
+		"earlier verified attempt does not make final attempt verified": func(manifest map[string]any) {
+			attempts := manifest["attempts"].([]any)
+			final := map[string]any{}
+			for key, value := range attempts[0].(map[string]any) {
+				final[key] = value
+			}
+			final["attempt"], final["status"] = 2, "rejected"
+			manifest["attempts"] = append(attempts, final)
+		},
+		"final attempt selects another baseline": func(manifest map[string]any) {
+			manifest["attempts"].([]any)[0].(map[string]any)["base_artifact_id"] = "other-baseline"
+		},
+		"final attempt output does not match patch": func(manifest map[string]any) {
+			manifest["attempts"].([]any)[0].(map[string]any)["output_digest"] = testDigest("other-patch")
+		},
+		"missing handoff": func(manifest map[string]any) {
+			delete(manifest, "materialization_handoff")
+		},
+		"handoff not ready": func(manifest map[string]any) {
+			manifest["materialization_handoff"].(map[string]any)["status"] = "pending"
+		},
+		"handoff selects another baseline": func(manifest map[string]any) {
+			manifest["materialization_handoff"].(map[string]any)["base_artifact_id"] = "other-baseline"
+		},
+		"handoff refers to a different plan decision": func(manifest map[string]any) {
+			manifest["materialization_handoff"].(map[string]any)["plan_decision_id"] = "other-decision"
+		},
+		"handoff changed files differ from final attempt": func(manifest map[string]any) {
+			changed := []string{"src/test/java/sample/OtherTest.java"}
+			manifest["changed_files"] = changed
+			manifest["materialization_handoff"].(map[string]any)["changed_files"] = changed
+		},
+		"handoff omits one subject": func(manifest map[string]any) {
+			handoff := manifest["materialization_handoff"].(map[string]any)
+			subjects := handoff["subjects"].([]any)
+			subjects[1] = subjects[0]
+		},
+		"baseline ID is ambiguous": func(manifest map[string]any) {
+			artifacts := manifest["artifacts"].([]any)
+			for _, raw := range artifacts {
+				ref := raw.(map[string]any)
+				if ref["artifact_id"] == "baseline-tests" {
+					manifest["artifacts"] = append(artifacts, map[string]any{
+						"artifact_id": ref["artifact_id"], "media_type": ref["media_type"], "digest": testDigest("other-baseline"),
+					})
+					break
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := validInput(t)
+			var manifest map[string]any
+			if err := json.Unmarshal(input.Generation.ManifestBytes, &manifest); err != nil {
+				t.Fatal(err)
+			}
+			mutate(manifest)
+			bindGenerationManifest(t, &input, manifest)
+			result := Evaluate(input)
+			if result.Outcome != OutcomeInconclusive || checkStatus(result, "pair-binding") != CheckInconclusive {
+				t.Fatalf("unbound baseline outcome=%q checks=%+v", result.Outcome, result.Checks)
+			}
+		})
+	}
+}
+
+func TestQualityRejectsEarlierAttemptBaselineEvenWhenInApprovedInventory(t *testing.T) {
+	input := validInput(t)
+	var manifest map[string]any
+	if err := json.Unmarshal(input.Generation.ManifestBytes, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	priorBytes := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; class GeneratedTest {}"}`)
+	priorBaseline := artifact("earlier-baseline", "application/vnd.atg.base-files+json", priorBytes)
+	manifest["artifacts"] = append(manifest["artifacts"].([]any), priorBaseline)
+	final := manifest["attempts"].([]any)[0].(map[string]any)
+	prior := make(map[string]any, len(final))
+	for key, value := range final {
+		prior[key] = value
+	}
+	prior["base_artifact_id"], prior["status"] = priorBaseline.ArtifactID, "rejected"
+	final["attempt"] = 2
+	manifest["attempts"] = []any{prior, final}
+	bindGenerationManifest(t, &input, manifest)
+	if result := Evaluate(input); result.Outcome != OutcomeFixedBehavior || checkStatus(result, "pair-binding") != CheckPass {
+		t.Fatalf("final attempt's baseline did not pass: outcome=%q checks=%+v", result.Outcome, result.Checks)
+	}
+
+	input.Generation.BaselineTests, input.Generation.BaselineBytes = priorBaseline, priorBytes
+	analysis, err := AnalyzeJavaArtifacts(input.Generation.TestsBytes, priorBytes, analyzerIdentity(), input.Generation.Tests.Digest, priorBaseline.Digest)
+	if err != nil || analysis.Unsupported != "" {
+		t.Fatalf("substitute baseline did not analyze: %v, %s", err, analysis.Unsupported)
+	}
+	input.Analysis = analysis
+	result := Evaluate(input)
+	if result.Outcome != OutcomeInconclusive || checkStatus(result, "pair-binding") != CheckInconclusive {
+		t.Fatalf("earlier baseline was not rejected: outcome=%q checks=%+v", result.Outcome, result.Checks)
+	}
+}
+
 func TestGenerationManifestChecksArtifactSizeOnlyWhenPresent(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -783,7 +983,7 @@ func validInput(t *testing.T) Input {
 	t.Helper()
 	now := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
 	testsBytes := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); } }"}`)
-	baselineBytes := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
+	baselineBytes := []byte(`{}`)
 	tests := artifact("materialized-tests", "application/vnd.atg.materialized-tests+json", testsBytes)
 	baseline := artifact("baseline-tests", "application/vnd.atg.base-files+json", baselineBytes)
 	patch := execution.Artifact{ArtifactID: "patch", MediaType: "text/x-diff", Digest: testDigest("patch")}
@@ -831,7 +1031,7 @@ func validInput(t *testing.T) Input {
 			Worker: worker, ExpectedTestIDs: []string{generatedTestID},
 		},
 		Base: SubjectEvidence{
-			TaskStatus: "completed", SpecificationBytes: baseSpecBytes, ResultBytes: baseResultBytes,
+			TaskStatus: "failed", SpecificationBytes: baseSpecBytes, ResultBytes: baseResultBytes,
 			ResultRef:           artifact("result-base", execution.ExecutionResultMediaType, baseResultBytes),
 			Reports:             []ReportArtifactEvidence{{Reference: baseResult.Tests.ReportArtifacts[0], Bytes: junitReportBytes([]string{generatedTestID}, []string{generatedTestID}, nil)}},
 			CurrentTaskRevision: 2,
@@ -869,6 +1069,10 @@ func generationManifestBytes(t *testing.T, plan Plan, generationID string, worke
 	endpoint := execution.Identity{Kind: "model-endpoint", ID: "approved-endpoint", Version: "1"}
 	tool := execution.Identity{Kind: "generation-tool", ID: "bounded-generator", Version: "1"}
 	changed := []string{"src/test/java/sample/GeneratedTest.java"}
+	subjects := []map[string]any{
+		{"subject": base.Subject.Identity, "test_digest": tests.Digest},
+		{"subject": candidate.Subject.Identity, "test_digest": tests.Digest},
+	}
 	checks := []map[string]string{
 		{"name": "approved_path", "status": "pass"}, {"name": "syntax", "status": "pass"},
 		{"name": "format", "status": "pass"}, {"name": "compile", "status": "pass"},
@@ -881,20 +1085,25 @@ func generationManifestBytes(t *testing.T, plan Plan, generationID string, worke
 		"plan_checkpoint_id": "plan-review-1", "plan_decision_id": "plan-decision-1",
 		"base": base.Subject.Identity, "candidate": candidate.Subject.Identity,
 		"patch_digest": patch.Digest, "materialized_test_digest": tests.Digest,
-		"subject_materializations": []map[string]any{
-			{"subject": base.Subject.Identity, "test_digest": tests.Digest},
-			{"subject": candidate.Subject.Identity, "test_digest": tests.Digest},
-		},
-		"changed_files": changed, "status": "verified", "created_at": now.UTC().Format(time.RFC3339Nano),
+		"subject_materializations": subjects,
+		"changed_files":            changed, "status": "verified", "created_at": now.UTC().Format(time.RFC3339Nano),
 		"model": model, "model_endpoint": endpoint, "tool": tool, "worker": worker,
 		"prompt_digest": testDigest("prompt"), "config_digest": testDigest("config"), "invocation_digest": testDigest("invocation"),
 		"attempts": []map[string]any{{
-			"attempt": 1, "input_digest": testDigest("input"), "output_digest": testDigest("output"),
+			"attempt": 1, "input_digest": testDigest("input"), "output_digest": patch.Digest,
 			"patch_artifact_id": patch.ArtifactID, "materialized_artifact_id": tests.ArtifactID, "base_artifact_id": baseline.ArtifactID,
 			"changed_files": changed, "model": model, "model_endpoint": endpoint, "tool": tool, "worker": worker,
 			"prompt_digest": testDigest("prompt"), "config_digest": testDigest("config"), "invocation_digest": testDigest("invocation"),
 			"status": "verified", "checks": checks,
 		}},
+		"materialization_handoff": map[string]any{
+			"status": "ready", "generation_id": generationID, "run_id": base.RunID,
+			"plan_id": plan.ID, "plan_revision": plan.Revision, "plan_artifact_digest": plan.Artifact.Digest,
+			"plan_checkpoint_id": "plan-review-1", "plan_decision_id": "plan-decision-1",
+			"subjects": subjects, "allowed_paths": []string{"src/test/"}, "changed_files": changed,
+			"patch_digest": patch.Digest, "materialized_test_digest": tests.Digest,
+			"patch_artifact_id": patch.ArtifactID, "materialized_artifact_id": tests.ArtifactID, "base_artifact_id": baseline.ArtifactID,
+		},
 		"artifacts":   []execution.Artifact{patch, tests, baseline},
 		"limitations": []any{},
 	})
@@ -1000,8 +1209,8 @@ func junitReportBytes(executed, failed, skipped []string) []byte {
 		skippedIDs[id] = struct{}{}
 	}
 	var report strings.Builder
-	fmt.Fprintf(&report, `<testsuite tests="%d" failures="%d" skipped="%d">`, len(executed), len(failed), len(skipped))
-	for _, id := range executed {
+	fmt.Fprintf(&report, `<testsuite tests="%d" failures="%d" skipped="%d">`, len(executed)+len(skipped), len(failed), len(skipped))
+	for _, id := range slices.Concat(executed, skipped) {
 		className, methodName, _ := strings.Cut(id, "#")
 		fmt.Fprintf(&report, `<testcase classname="%s" name="%s">`, className, methodName)
 		if _, ok := failedIDs[id]; ok {

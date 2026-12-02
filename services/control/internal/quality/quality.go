@@ -1,6 +1,7 @@
 package quality
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,7 +15,7 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 )
 
-const GateVersion = "1.0.0"
+const GateVersion = "1.0.1"
 
 type Outcome string
 
@@ -147,6 +148,7 @@ type AssertionFact struct {
 	ExpectedExceptionType string   `json:"expected_exception_type,omitempty"`
 	TargetCalls           []string `json:"target_calls,omitempty"`
 	ExpressionDigest      string   `json:"expression_digest,omitempty"`
+	ContextDigest         string   `json:"context_digest,omitempty"`
 }
 
 type Analysis struct {
@@ -233,6 +235,16 @@ type decodedSubject struct {
 }
 
 func Evaluate(input Input) Result {
+	// Reconciliation and identity must see the same report order, even for invalid evidence.
+	for _, subject := range []*SubjectEvidence{&input.Base, &input.Candidate} {
+		subject.Reports = slices.Clone(subject.Reports)
+		slices.SortFunc(subject.Reports, func(a, b ReportArtifactEvidence) int {
+			if order := strings.Compare(artifactKey(a.Reference), artifactKey(b.Reference)); order != 0 {
+				return order
+			}
+			return bytes.Compare(a.Bytes, b.Bytes)
+		})
+	}
 	baseReference := input.Base.ResultRef.ArtifactID
 	if baseReference == "" {
 		baseReference = input.Base.TaskID
@@ -272,9 +284,14 @@ func Evaluate(input Input) Result {
 	}
 	appendCheck(&result, "plan-coverage", planStatus(input.Plan, input.RunID, input.Generation), []string{input.Plan.Artifact.ArtifactID}, "every planned objective needs an explicit test association; unsupported or absent mapping is not a pass")
 	appendCheck(&result, "generated-test-quality", analysisStatus(input), []string{input.Generation.Tests.ArtifactID}, "test facts must bind to the exact materialized artifact and satisfy assertion, target, duplicate, and non-weakening checks")
-	appendCheck(&result, "execution-manifest", executionStatus(input, base, candidate, decoded), compactIDs([]string{input.Base.ResultRef.ArtifactID, input.Candidate.ResultRef.ArtifactID}), "approved tests must be discovered, selected, and executed without skipped or missing cases")
+	executionCheck := executionStatus(input, base, candidate, decoded)
+	executionReason := "approved tests must be discovered, selected, and executed without skipped or missing cases"
+	if executionCheck == CheckFail && (len(base.result.Tests.SkippedTestIDs) > 0 || len(candidate.result.Tests.SkippedTestIDs) > 0) {
+		executionReason = "one or more approved tests were skipped"
+	}
+	appendCheck(&result, "execution-manifest", executionCheck, compactIDs([]string{input.Base.ResultRef.ArtifactID, input.Candidate.ResultRef.ArtifactID}), executionReason)
 	if input.ComparisonMode == "differential" {
-		appendCheck(&result, "differential-oracle", differentialStatus(input, base, candidate, decoded), compactIDs([]string{input.Base.ResultRef.ArtifactID, input.Candidate.ResultRef.ArtifactID}), "positive differential claims require the approved base-fail/candidate-pass oracle")
+		appendCheck(&result, "differential-oracle", differentialStatus(input, base, candidate, executionCheck), compactIDs([]string{input.Base.ResultRef.ArtifactID, input.Candidate.ResultRef.ArtifactID}), "positive differential claims require the approved base-fail/candidate-pass oracle")
 	}
 
 	result.Outcome = outcomeFor(result.Checks, hasStatedGap(input.Plan))
@@ -436,25 +453,22 @@ func validateTestReports(summary execution.TestExecutionEvidence, reports []Repo
 				return CheckInconclusive, "JUnit test case has no class or method identity"
 			}
 			id := testCase.Classname + "#" + testCase.Name
-			status, failedCase, skippedCase := "passed", false, false
+			status := "passed"
 			for _, child := range testCase.Children {
 				switch child.XMLName.Local {
-				case "failure", "error", "rerunFailure", "rerunError", "flakyFailure":
-					failedCase = true
-				case "skipped":
-					skippedCase = true
+				case "failure", "skipped":
+					if status != "passed" {
+						return CheckInconclusive, "JUnit test case contains multiple outcome elements"
+					}
+					status = child.XMLName.Local
+				case "error":
+					return CheckInconclusive, "JUnit report records an execution error, not an assertion failure"
+				case "rerunFailure", "rerunError", "flakyFailure", "flakyError":
+					return CheckInconclusive, "JUnit report contains retry or flaky outcome evidence"
 				case "system-out", "system-err":
 				default:
 					return CheckInconclusive, "JUnit report contains an unsupported test-case outcome element"
 				}
-			}
-			if failedCase && skippedCase {
-				return CheckInconclusive, "JUnit test case is both failed and skipped"
-			}
-			if failedCase {
-				status = "failed"
-			} else if skippedCase {
-				status = "skipped"
 			}
 			if _, duplicate := reported[id]; duplicate {
 				return CheckInconclusive, "JUnit report contains duplicate test identities"
@@ -462,17 +476,19 @@ func validateTestReports(summary execution.TestExecutionEvidence, reports []Repo
 			reported[id] = status
 		}
 	}
-	if !sameSet(mapKeysString(reported), summary.ExecutedTestIDs) {
-		return CheckInconclusive, "JUnit test identities do not match executed-test summary"
-	}
-	var failed, skipped []string
+	var executed, failed, skipped []string
 	for id, status := range reported {
-		if status == "failed" {
-			failed = append(failed, id)
-		}
 		if status == "skipped" {
 			skipped = append(skipped, id)
+			continue
 		}
+		executed = append(executed, id)
+		if status == "failure" {
+			failed = append(failed, id)
+		}
+	}
+	if !sameSet(executed, summary.ExecutedTestIDs) {
+		return CheckInconclusive, "JUnit test identities do not match executed-test summary"
 	}
 	if !sameSet(failed, summary.FailedTestIDs) || !sameSet(skipped, summary.SkippedTestIDs) {
 		return CheckInconclusive, "JUnit outcomes conflict with execution-result test summary"
@@ -485,14 +501,6 @@ func collectJUnitCases(suite junitSuite, cases *[]junitCase) {
 	for _, nested := range suite.Suites {
 		collectJUnitCases(nested, cases)
 	}
-}
-
-func mapKeysString(values map[string]string) []string {
-	result := make([]string, 0, len(values))
-	for value := range values {
-		result = append(result, value)
-	}
-	return result
 }
 
 func pairStatus(input Input, base, candidate decodedSubject) CheckStatus {
@@ -535,26 +543,55 @@ type manifestArtifact struct {
 	SizeBytes *int64 `json:"size_bytes"`
 }
 
+type manifestMaterializationBinding struct {
+	GenerationID           string `json:"generation_id"`
+	RunID                  string `json:"run_id"`
+	PlanID                 string `json:"plan_id"`
+	PlanRevision           int64  `json:"plan_revision"`
+	PlanArtifactDigest     string `json:"plan_artifact_digest"`
+	PlanCheckpointID       string `json:"plan_checkpoint_id"`
+	PlanDecisionID         string `json:"plan_decision_id"`
+	PatchDigest            string `json:"patch_digest"`
+	MaterializedTestDigest string `json:"materialized_test_digest"`
+}
+
+type manifestMaterializationArtifacts struct {
+	PatchArtifactID        string `json:"patch_artifact_id"`
+	MaterializedArtifactID string `json:"materialized_artifact_id"`
+	BaseArtifactID         string `json:"base_artifact_id"`
+}
+
+type manifestSubjectMaterialization struct {
+	Subject    execution.Identity `json:"subject"`
+	TestDigest string             `json:"test_digest"`
+}
+
 func generationManifestMatches(input Input, base, candidate decodedSubject) bool {
 	var snapshot struct {
-		Contract                string             `json:"contract"`
-		Version                 string             `json:"version"`
-		GenerationID            string             `json:"generation_id"`
-		RunID                   string             `json:"run_id"`
-		PlanID                  string             `json:"plan_id"`
-		PlanRevision            int64              `json:"plan_revision"`
-		PlanArtifactDigest      string             `json:"plan_artifact_digest"`
-		Base                    execution.Identity `json:"base"`
-		Candidate               execution.Identity `json:"candidate"`
-		PatchDigest             string             `json:"patch_digest"`
-		MaterializedTestDigest  string             `json:"materialized_test_digest"`
-		Status                  string             `json:"status"`
-		Worker                  execution.Identity `json:"worker"`
-		Artifacts               []manifestArtifact `json:"artifacts"`
-		SubjectMaterializations []struct {
-			Subject    execution.Identity `json:"subject"`
-			TestDigest string             `json:"test_digest"`
-		} `json:"subject_materializations"`
+		manifestMaterializationBinding
+		Contract                string                           `json:"contract"`
+		Version                 string                           `json:"version"`
+		Base                    execution.Identity               `json:"base"`
+		Candidate               execution.Identity               `json:"candidate"`
+		Status                  string                           `json:"status"`
+		Worker                  execution.Identity               `json:"worker"`
+		Artifacts               []manifestArtifact               `json:"artifacts"`
+		SubjectMaterializations []manifestSubjectMaterialization `json:"subject_materializations"`
+		ChangedFiles            []string                         `json:"changed_files"`
+		Attempts                []struct {
+			manifestMaterializationArtifacts
+			Status       string   `json:"status"`
+			OutputDigest string   `json:"output_digest"`
+			ChangedFiles []string `json:"changed_files"`
+		} `json:"attempts"`
+		Handoff struct {
+			manifestMaterializationBinding
+			manifestMaterializationArtifacts
+			Status       string                           `json:"status"`
+			AllowedPaths []string                         `json:"allowed_paths"`
+			ChangedFiles []string                         `json:"changed_files"`
+			Subjects     []manifestSubjectMaterialization `json:"subjects"`
+		} `json:"materialization_handoff"`
 	}
 	if json.Unmarshal(input.Generation.ManifestBytes, &snapshot) != nil ||
 		snapshot.Contract != "atg.generation" || snapshot.Version != "1.0" ||
@@ -564,37 +601,45 @@ func generationManifestMatches(input Input, base, candidate decodedSubject) bool
 		snapshot.Base != base.spec.Subject.Identity || snapshot.Candidate != candidate.spec.Subject.Identity ||
 		snapshot.PatchDigest != base.spec.Generation.Patch.Digest ||
 		snapshot.MaterializedTestDigest != input.Generation.Tests.Digest ||
-		snapshot.Status != input.Generation.Status || snapshot.Worker != input.Generation.Worker || len(snapshot.SubjectMaterializations) != 2 {
+		snapshot.Status != input.Generation.Status || snapshot.Worker != input.Generation.Worker ||
+		snapshot.PlanCheckpointID == "" || snapshot.PlanDecisionID == "" || len(snapshot.Attempts) == 0 || len(snapshot.ChangedFiles) == 0 {
 		return false
 	}
-	if !manifestContainsArtifact(snapshot.Artifacts, base.spec.Generation.Patch) ||
-		!manifestContainsArtifact(snapshot.Artifacts, input.Generation.Tests) ||
-		!manifestContainsArtifact(snapshot.Artifacts, input.Generation.BaselineTests) {
+	// The task specs bind the reviewed manifest digest. Its ready handoff, not
+	// the inventory of artifacts from all attempts, selects the baseline.
+	handoff := snapshot.Handoff
+	final := snapshot.Attempts[len(snapshot.Attempts)-1]
+	if handoff.Status != "ready" || handoff.manifestMaterializationBinding != snapshot.manifestMaterializationBinding ||
+		len(handoff.AllowedPaths) == 0 || !slices.Equal(handoff.ChangedFiles, snapshot.ChangedFiles) ||
+		final.Status != "verified" || final.OutputDigest != handoff.PatchDigest || !slices.Equal(final.ChangedFiles, handoff.ChangedFiles) ||
+		final.manifestMaterializationArtifacts != handoff.manifestMaterializationArtifacts ||
+		handoff.PatchArtifactID != base.spec.Generation.Patch.ArtifactID || handoff.MaterializedArtifactID != input.Generation.Tests.ArtifactID ||
+		handoff.BaseArtifactID != input.Generation.BaselineTests.ArtifactID || input.Generation.BaselineTests.MediaType != "application/vnd.atg.base-files+json" {
 		return false
 	}
-	baseFound, candidateFound := false, false
-	for _, materialized := range snapshot.SubjectMaterializations {
-		if materialized.TestDigest != input.Generation.Tests.Digest {
+	baseMaterialization := manifestSubjectMaterialization{Subject: snapshot.Base, TestDigest: snapshot.MaterializedTestDigest}
+	candidateMaterialization := manifestSubjectMaterialization{Subject: snapshot.Candidate, TestDigest: snapshot.MaterializedTestDigest}
+	for _, subjects := range [][]manifestSubjectMaterialization{snapshot.SubjectMaterializations, handoff.Subjects} {
+		if len(subjects) != 2 || !(subjects[0] == baseMaterialization && subjects[1] == candidateMaterialization ||
+			subjects[0] == candidateMaterialization && subjects[1] == baseMaterialization) {
 			return false
 		}
-		if materialized.Subject == base.spec.Subject.Identity {
-			baseFound = true
+	}
+	artifacts := make(map[string]manifestArtifact, len(snapshot.Artifacts))
+	for _, artifact := range snapshot.Artifacts {
+		if _, duplicate := artifacts[artifact.ArtifactID]; duplicate || artifact.Validate() != nil || artifact.SizeBytes != nil && *artifact.SizeBytes < 0 {
+			return false
 		}
-		if materialized.Subject == candidate.spec.Subject.Identity {
-			candidateFound = true
+		artifacts[artifact.ArtifactID] = artifact
+	}
+	for _, expected := range []execution.Artifact{base.spec.Generation.Patch, input.Generation.Tests, input.Generation.BaselineTests} {
+		artifact, found := artifacts[expected.ArtifactID]
+		if !found || artifact.MediaType != expected.MediaType || artifact.Digest != expected.Digest || artifact.URI != expected.URI ||
+			artifact.SizeBytes != nil && *artifact.SizeBytes != expected.SizeBytes {
+			return false
 		}
 	}
-	return baseFound && candidateFound
-}
-
-func manifestContainsArtifact(artifacts []manifestArtifact, expected execution.Artifact) bool {
-	for _, artifact := range artifacts {
-		if artifact.ArtifactID == expected.ArtifactID && artifact.MediaType == expected.MediaType && artifact.Digest == expected.Digest && artifact.URI == expected.URI &&
-			(artifact.SizeBytes == nil || *artifact.SizeBytes == expected.SizeBytes) {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 func planStatus(plan Plan, runID string, generation Generation) CheckStatus {
@@ -766,6 +811,9 @@ func analysisStatus(input Input) CheckStatus {
 			if unchangedExistingTest(fact) {
 				continue
 			}
+			if fact.HadPreviousTest && fact.Fingerprint == fact.PreviousFingerprint {
+				return CheckInconclusive
+			}
 			return CheckFail
 		}
 		if _, duplicate := seenFingerprints[fact.Fingerprint]; duplicate {
@@ -820,7 +868,10 @@ func unchangedExistingTest(fact TestFact) bool {
 	return fact.HadPreviousTest && fact.Fingerprint == fact.PreviousFingerprint &&
 		fact.AssertionAnalysisComplete == fact.PreviousAssertionAnalysisComplete &&
 		fact.TargetAnalysisComplete == fact.PreviousTargetAnalysisComplete &&
-		slices.Equal(fact.TargetCalls, fact.PreviousTargetCalls) && sameAssertionFacts(fact.Assertions, fact.PreviousAssertionFacts)
+		slices.Equal(fact.TargetCalls, fact.PreviousTargetCalls) && sameAssertionFacts(fact.Assertions, fact.PreviousAssertionFacts) &&
+		slices.EqualFunc(fact.Assertions, fact.PreviousAssertionFacts, func(current, previous AssertionFact) bool {
+			return current.ContextDigest == previous.ContextDigest
+		})
 }
 
 func sameAssertionFacts(left, right []AssertionFact) bool {
@@ -845,15 +896,15 @@ func containsTargetAssertion(assertions []AssertionFact, targets []string) bool 
 }
 
 func assertionsNotWeaker(previous, current []AssertionFact) bool {
-	// A structural match is required; this analyzer cannot prove implication between different expressions.
+	// Matching text is not enough when earlier statements or source declarations changed.
 	used := make([]bool, len(current))
 	for _, prior := range previous {
-		if !validDigest(prior.ExpressionDigest) {
+		if !validDigest(prior.ExpressionDigest) || !validDigest(prior.ContextDigest) {
 			return false
 		}
 		preserved := false
 		for index, candidate := range current {
-			if !used[index] && candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && candidate.ExpressionDigest == prior.ExpressionDigest && sameSet(candidate.TargetCalls, prior.TargetCalls) {
+			if !used[index] && candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && candidate.ExpressionDigest == prior.ExpressionDigest && candidate.ContextDigest == prior.ContextDigest && sameSet(candidate.TargetCalls, prior.TargetCalls) {
 				used[index] = true
 				preserved = true
 				break
@@ -870,10 +921,13 @@ func executionStatus(input Input, base, candidate decodedSubject, decoded bool) 
 	if !decoded {
 		return CheckNotRun
 	}
-	for _, subject := range []decodedSubject{base, candidate} {
-		if subject.taskStatus == "cancelled" || subject.taskStatus == "cancel_requested" {
+	subjects := []decodedSubject{base, candidate}
+	for _, subject := range subjects {
+		if (subject.taskStatus != "completed" && subject.taskStatus != "failed") || subject.taskStatus != string(subject.result.Status) {
 			return CheckInconclusive
 		}
+	}
+	for _, subject := range subjects {
 		result := subject.result
 		if result.Status == execution.ResultCompleted {
 			if result.ObservedOutcome != execution.ResultCompleted || result.FailureCategory != "" || !allPhasesSucceeded(result) {
@@ -930,11 +984,11 @@ func observedOutcome(failed bool) string {
 	return "pass"
 }
 
-func differentialStatus(input Input, base, candidate decodedSubject, decoded bool) CheckStatus {
-	if !decoded {
-		return CheckNotRun
+func differentialStatus(input Input, base, candidate decodedSubject, executionCheck CheckStatus) CheckStatus {
+	if executionCheck == CheckInconclusive {
+		return CheckInconclusive
 	}
-	if input.ComparisonMode != "differential" {
+	if executionCheck != CheckPass {
 		return CheckNotRun
 	}
 	expectedOutcomes, ok := approvedExpectedOutcomes(input.Plan)

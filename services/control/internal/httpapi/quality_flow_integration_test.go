@@ -94,8 +94,12 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 			t.Fatalf("missing result reference for %s", task.TaskID)
 		}
 		resultRefBytes := marshalJSON(t, resultRef)
-		if _, err := db.ExecContext(ctx, `UPDATE execution_tasks SET status = 'completed', revision = 2, execution_result_bytes = $2, updated_at = $3 WHERE task_id = $1`, task.TaskID, resultRefBytes, now); err != nil {
-			t.Fatalf("seed completed quality-flow task %s: %v", task.TaskID, err)
+		status := "completed"
+		if task.TaskID == pair.BaseTask.TaskID {
+			status = "failed"
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE execution_tasks SET status = $4, revision = 2, execution_result_bytes = $2, updated_at = $3 WHERE task_id = $1`, task.TaskID, resultRefBytes, now, status); err != nil {
+			t.Fatalf("seed finalized quality-flow task %s: %v", task.TaskID, err)
 		}
 	}
 	base, err := store.GetTask(ctx, pair.BaseTask.TaskID)
@@ -204,7 +208,7 @@ func (r postgresQualityFlowPairResolver) ResolvePair(_ context.Context, _ Princi
 	base.ExpectedTestIDs, candidate.ExpectedTestIDs = []string{qualityFlowTestID}, []string{qualityFlowTestID}
 
 	testsBytes := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); } }"}`)
-	baselineBytes := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
+	baselineBytes := []byte(`{}`)
 	patchBytes := []byte("diff --git a/src/test/java/sample/GeneratedTest.java b/src/test/java/sample/GeneratedTest.java\n")
 	tests := qualityFlowArtifact("tests-"+request.GenerationID, "application/vnd.atg.materialized-tests+json", testsBytes)
 	baseline := qualityFlowArtifact("baseline-"+request.GenerationID, "application/vnd.atg.base-files+json", baselineBytes)
@@ -301,16 +305,45 @@ func qualityFlowPlanBytes(t *testing.T, runID string, subject execution.Identity
 }
 
 func qualityFlowManifestBytes(t *testing.T, request CreatePairRequest, plan quality.Plan, worker execution.Identity, base, candidate execution.TaskSpec, patch, tests, baseline execution.Artifact, now time.Time) []byte {
+	changed := []string{"src/test/java/sample/GeneratedTest.java"}
+	subjects := []map[string]any{
+		{"subject": base.Subject.Identity, "test_digest": tests.Digest},
+		{"subject": candidate.Subject.Identity, "test_digest": tests.Digest},
+	}
+	model := execution.Identity{Kind: "model", ID: "quality-flow-model", Version: "1"}
+	endpoint := execution.Identity{Kind: "model-endpoint", ID: "quality-flow-endpoint", Version: "1"}
+	tool := execution.Identity{Kind: "generation-tool", ID: "quality-flow-tool", Version: "1"}
+	checks := []map[string]string{
+		{"name": "approved_path", "status": "pass"}, {"name": "syntax", "status": "pass"},
+		{"name": "format", "status": "pass"}, {"name": "compile", "status": "pass"},
+		{"name": "collection", "status": "pass"}, {"name": "assertion", "status": "pass"},
+		{"name": "target", "status": "pass"},
+	}
 	return marshalFlowJSON(t, map[string]any{
 		"contract": "atg.generation", "version": "1.0", "generation_id": request.GenerationID, "run_id": request.RunID,
 		"plan_id": plan.ID, "plan_revision": plan.Revision, "plan_artifact_digest": plan.Artifact.Digest,
+		"plan_checkpoint_id": "quality-flow-plan-review", "plan_decision_id": "quality-flow-plan-decision",
 		"base": base.Subject.Identity, "candidate": candidate.Subject.Identity,
 		"patch_digest": patch.Digest, "materialized_test_digest": tests.Digest,
-		"subject_materializations": []map[string]any{
-			{"subject": base.Subject.Identity, "test_digest": tests.Digest},
-			{"subject": candidate.Subject.Identity, "test_digest": tests.Digest},
+		"subject_materializations": subjects, "changed_files": changed,
+		"materialization_handoff": map[string]any{
+			"status": "ready", "generation_id": request.GenerationID, "run_id": request.RunID,
+			"plan_id": plan.ID, "plan_revision": plan.Revision, "plan_artifact_digest": plan.Artifact.Digest,
+			"plan_checkpoint_id": "quality-flow-plan-review", "plan_decision_id": "quality-flow-plan-decision",
+			"subjects": subjects, "allowed_paths": []string{"src/test/java/"}, "changed_files": changed,
+			"patch_digest": patch.Digest, "materialized_test_digest": tests.Digest,
+			"patch_artifact_id": patch.ArtifactID, "materialized_artifact_id": tests.ArtifactID, "base_artifact_id": baseline.ArtifactID,
 		},
 		"status": "verified", "created_at": now.UTC().Format(time.RFC3339Nano), "worker": worker,
+		"model": model, "model_endpoint": endpoint, "tool": tool,
+		"prompt_digest": testDigest("1"), "config_digest": testDigest("2"), "invocation_digest": testDigest("3"),
+		"attempts": []map[string]any{{
+			"attempt": 1, "input_digest": testDigest("4"), "output_digest": patch.Digest,
+			"patch_artifact_id": patch.ArtifactID, "materialized_artifact_id": tests.ArtifactID, "base_artifact_id": baseline.ArtifactID,
+			"changed_files": changed, "model": model, "model_endpoint": endpoint, "tool": tool, "worker": worker,
+			"prompt_digest": testDigest("1"), "config_digest": testDigest("2"), "invocation_digest": testDigest("3"),
+			"status": "verified", "checks": checks,
+		}},
 		"artifacts": []execution.Artifact{patch, tests, baseline},
 	})
 }

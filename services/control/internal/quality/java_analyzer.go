@@ -36,6 +36,13 @@ var (
 	javaFieldRE      = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$.]*(?:<[^<>;=]+>)?(?:\[\])?)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:=|;)`)
 )
 
+var (
+	javaControlFlowRE   = regexp.MustCompile(`\b(?:if|else|for|while|do|switch|case|default|try|catch|finally|return|throw|break|continue|yield|synchronized)\b|\?|&&|\|\||::|\)\s*\{|\b(?:class|interface|enum|record)\s+[A-Za-z_$]|\b(?:assume[A-Z][A-Za-z0-9_$]*|abort|fail)\s*\(`)
+	javaLambdaRE        = regexp.MustCompile(`^\(\s*\)\s*->\s*`)
+	javaClassLiteralRE  = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*\s*\.\s*class$`)
+	javaUnicodeEscapeRE = regexp.MustCompile(`\\u+[0-9a-fA-F]{4}`)
+)
+
 type SourceFile struct {
 	Path    string
 	Content []byte
@@ -157,6 +164,7 @@ func AnalyzeJava(files []SourceFile, identity execution.Identity, testsDigest, b
 		return analysis
 	}
 	seenPaths := map[string]struct{}{}
+	changedPaths := map[string]struct{}{}
 	var current, previous []sourceMethod
 	for _, file := range files {
 		if file.Path == "" {
@@ -168,6 +176,9 @@ func AnalyzeJava(files []SourceFile, identity execution.Identity, testsDigest, b
 			return analysis
 		}
 		seenPaths[file.Path] = struct{}{}
+		if javaFingerprint(string(file.Content)) != javaFingerprint(string(file.Base)) {
+			changedPaths[file.Path] = struct{}{}
+		}
 		if !strings.HasSuffix(strings.ToLower(file.Path), ".java") {
 			analysis.Unsupported = "Java analyzer received an unsupported source language"
 			return analysis
@@ -216,6 +227,14 @@ func AnalyzeJava(files []SourceFile, identity execution.Identity, testsDigest, b
 			method.fact.PreviousTargetCalls = old.TargetCalls
 			method.fact.PreviousAssertionAnalysisComplete = old.AssertionAnalysisComplete
 			method.fact.PreviousTargetAnalysisComplete = old.TargetAnalysisComplete
+			// Without cross-file resolution, another changed source could redefine an operand.
+			otherChanges := len(changedPaths)
+			if _, changed := changedPaths[method.fact.Path]; changed {
+				otherChanges--
+			}
+			if otherChanges > 0 && old.AssertionCount > 0 {
+				method.fact.AssertionAnalysisComplete = false
+			}
 		}
 		analysis.Tests = append(analysis.Tests, method.fact)
 	}
@@ -230,6 +249,10 @@ func AnalyzeJava(files []SourceFile, identity execution.Identity, testsDigest, b
 }
 
 func parseJavaTests(path, source string) ([]sourceMethod, error) {
+	// Java translates Unicode escapes before lexing, including within comments.
+	if javaUnicodeEscapeRE.MatchString(source) {
+		return nil, fmt.Errorf("unsupported Java Unicode escape in %s", path)
+	}
 	code, err := maskJavaNonCode(source)
 	if err != nil {
 		return nil, err
@@ -263,6 +286,9 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		scopes = append(scopes, javaTypeScope{start: opening, end: end, name: code[match[2]:match[3]]})
 	}
 	var methods []sourceMethod
+	var declarations []string
+	var contextParts []string
+	contextStart := 0
 	fieldsByType := make(map[int]map[string]string)
 	for _, annotation := range javaTestRE.FindAllStringSubmatchIndex(code, -1) {
 		if code[annotation[2]:annotation[3]] != "Test" {
@@ -301,6 +327,13 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 			qualifiedType = packageName + "." + qualifiedType
 		}
 		bodyStart := opening + 1
+		if annotationStart < contextStart {
+			return nil, fmt.Errorf("unsupported nested test method in %s", path)
+		}
+		declarationStart := contextStart + strings.LastIndexAny(code[contextStart:annotationStart], ";{}") + 1
+		contextParts = append(contextParts, source[contextStart:declarationStart])
+		declarations = append(declarations, javaFingerprint(source[declarationStart:bodyStart]))
+		contextStart = end
 		body := code[bodyStart : end-1]
 		scope := enclosing[len(enclosing)-1]
 		fields, found := fieldsByType[scope.start]
@@ -311,6 +344,18 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, fields)
 		methods = append(methods, sourceMethod{fact: facts})
 	}
+	if len(methods) > 0 {
+		// Include imports, fields, and helpers, but not other test declarations or
+		// bodies, so independent test methods can be added without changing setup.
+		fileContext := javaFingerprint(strings.Join(append(contextParts, source[contextStart:]), "\n"))
+		for i := range methods {
+			context := fileContext + ":" + declarations[i]
+			for j := range methods[i].fact.Assertions {
+				assertion := &methods[i].fact.Assertions[j]
+				assertion.ContextDigest = javaFingerprint(context + ":" + assertion.ContextDigest)
+			}
+		}
+	}
 	return methods, nil
 }
 
@@ -318,10 +363,16 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 	assertions := 0
 	trivial := 0
 	strong := 0
-	assertionAnalysisComplete := true
+	// Do not infer reachability from matches in arbitrary Java control flow.
+	assertionAnalysisComplete := !javaControlFlowRE.MatchString(body)
+	invokedLambdas := map[int]struct{}{}
 	var assertionFacts []AssertionFact
 	locals := javaLocalVariables(body, packageName, imports)
 	statements := javaAssertStmtRE.FindAllStringSubmatchIndex(body, -1)
+	if len(statements) > 0 {
+		// Java's language assert may be disabled at runtime.
+		assertionAnalysisComplete = false
+	}
 	statementIndex := 0
 	for _, match := range javaAssertRE.FindAllStringSubmatchIndex(body, -1) {
 		for statementIndex < len(statements) && statements[statementIndex][1] <= match[0] {
@@ -364,6 +415,14 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 			argument := arguments[i]
 			start := cursor + strings.Index(args[cursor:], argument)
 			cursor = start + len(argument)
+			if name == "assertThrows" && i == 1 {
+				lambda := directJavaThrowsLambda(body, owner, match[0], end, arguments[0], argument)
+				if lambda < 0 {
+					assertionAnalysisComplete = false
+				} else {
+					invokedLambdas[opening+1+start+lambda] = struct{}{}
+				}
+			}
 			if !slices.Contains(argumentIndexes, i) {
 				continue
 			}
@@ -381,7 +440,19 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		assertionFacts = append(assertionFacts, AssertionFact{
 			API: name, ExpectedExceptionType: exceptionType,
 			TargetCalls: targetCalls, ExpressionDigest: javaFingerprint(owner + ":" + originalBody[match[2]:assertionEnd]),
+			ContextDigest: javaFingerprint(originalBody[:match[0]]),
 		})
+	}
+	for suffix := body; ; {
+		i := strings.Index(suffix, "->")
+		if i < 0 {
+			break
+		}
+		if _, invoked := invokedLambdas[len(body)-len(suffix)+i]; !invoked {
+			assertionAnalysisComplete = false
+			break
+		}
+		suffix = suffix[i+2:]
 	}
 	for _, match := range statements {
 		condition, ok := javaAssertCondition(body[match[2]:match[3]])
@@ -398,7 +469,8 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		targetCalls, complete := javaTargetCalls(condition, match[2], packageName, imports, fields, locals)
 		assertionAnalysisComplete = assertionAnalysisComplete && complete
 		assertionFacts = append(assertionFacts, AssertionFact{API: "assert", TargetCalls: targetCalls,
-			ExpressionDigest: javaFingerprint(originalBody[match[2] : match[2]+len(condition)])})
+			ExpressionDigest: javaFingerprint(originalBody[match[2] : match[2]+len(condition)]),
+			ContextDigest:    javaFingerprint(originalBody[:match[0]])})
 	}
 	fingerprint := javaFingerprint(originalBody)
 	symbols := map[string]struct{}{}
@@ -428,6 +500,34 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		AssertionCount: assertions, TrivialAssertions: trivial, StrongAssertions: strong, Symbols: orderedSymbols,
 		Assertions: assertionFacts, TargetCalls: targetCalls, TargetAnalysisComplete: targetAnalysisComplete,
 	}
+}
+
+// Only a standalone JUnit assertThrows with a direct single-call expression
+// lambda has known invocation semantics in this analyzer.
+func directJavaThrowsLambda(body, owner string, assertionStart, assertionEnd int, expected, executable string) int {
+	if owner != "org.junit.jupiter.api.Assertions" && owner != "org.junit.Assert" || !javaClassLiteralRE.MatchString(expected) {
+		return -1
+	}
+	prefix := body[strings.LastIndexByte(body[:assertionStart], ';')+1 : assertionStart]
+	if qualifier := normalizeJavaExpr(prefix); qualifier != "" && !javaQualifierRE.MatchString(qualifier) {
+		return -1
+	}
+	if !strings.HasPrefix(strings.TrimSpace(body[assertionEnd:]), ";") {
+		return -1
+	}
+	lambda := javaLambdaRE.FindString(executable)
+	if lambda == "" {
+		return -1
+	}
+	expression := executable[len(lambda):]
+	for _, callRE := range []*regexp.Regexp{javaNewCallRE, javaReceiverRE} {
+		if call := callRE.FindStringIndex(expression); call != nil && call[0] == 0 {
+			if _, end := javaCallArguments(expression, call[1]-1); end == len(expression) {
+				return strings.Index(lambda, "->")
+			}
+		}
+	}
+	return -1
 }
 
 func javaAssertionOwner(name, prefix string, imports, fields map[string]string, locals []javaLocalVariable, position int) string {
@@ -512,8 +612,9 @@ func expectedExceptionType(name, args, packageName string, imports map[string]st
 	if len(values) != 2 {
 		return ""
 	}
-	className := strings.TrimSpace(strings.TrimSuffix(values[0], ".class"))
-	if className == values[0] {
+	classLiteral := normalizeJavaExpr(values[0])
+	className, ok := strings.CutSuffix(classLiteral, ".class")
+	if !ok {
 		return ""
 	}
 	if resolved := resolveJavaType(className, packageName, imports); resolved != "" {

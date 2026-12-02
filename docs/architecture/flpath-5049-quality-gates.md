@@ -23,10 +23,17 @@ from setup, collection, cancellation, and unknown-outcome failures.
 - The base and candidate task specifications bind the same run revision, pair,
   generation, approved profile, materialized test artifact, and expected test
   inventory. Differential subjects must remain distinct and immutable.
+- The baseline for source comparison must be the base-files artifact selected
+  by the final verified generation attempt and its ready handoff in the
+  approved generation manifest. Inclusion in the artifact inventory is not
+  sufficient, even when the baseline bytes match that entry's digest.
 - Final execution evidence must match each task and attempt, include confirmed
-  termination and cleanup, and bind report artifacts by digest. Each approved
-  expected test must be selected, discovered, and executed; skipped or missing
-  tests cannot support a positive claim.
+  termination and cleanup, and bind report artifacts by digest. A retained
+  result from a cancelled or otherwise non-comparable task cannot determine
+  the oracle. JUnit execution errors and retry or flaky outcomes cannot
+  corroborate an expected assertion failure. Each approved expected test must
+  be selected, discovered, and executed; skips are reconciled separately and
+  cannot support a positive claim.
 - The approved plan accounts for every objective as planned, excluded, stated
   gap, or not evaluable. Planned objectives require explicit test associations
   and target evidence; model-authored assertions alone do not establish coverage.
@@ -49,6 +56,7 @@ atomically with a revision-bound quality event. `evaluated_revision` identifies
 the run-state snapshot used; `decision_revision` is a monotonically increasing
 quality-decision sequence within the pair, not a run-state revision. The
 decision identity binds the canonical input digest and gate/policy version.
+Retrieving the same report artifacts in a different order does not change it.
 Replaying the same decision is a no-op; reusing its identity with different
 payload bytes is a conflict. The resolver checks the current run head before
 evaluation. The quality endpoint does not advance run state; any downstream
