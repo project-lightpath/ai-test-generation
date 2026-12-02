@@ -88,7 +88,7 @@ func (s *Store) claimNextGenerationRun(ctx context.Context, holder, profileDiges
 	defer tx.Rollback()
 	run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+`
 		WHERE status IN ('queued', 'running', 'cancel_requested')
-		  AND next_action_at <= clock_timestamp()
+		  AND (next_action_at <= clock_timestamp() OR status = 'cancel_requested')
 		  AND (claim_lease_until IS NULL OR claim_lease_until <= clock_timestamp())
 		  AND convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'input_mode' = $2
 		  AND ($1 = '' OR convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'profile_digest' = $1)

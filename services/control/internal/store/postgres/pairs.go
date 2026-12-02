@@ -27,6 +27,9 @@ func (s *Store) CreatePair(ctx context.Context, input execution.PairInput) (exec
 	if err := execution.ValidatePair(base, candidate); err != nil {
 		return execution.PairRecord{}, false, err
 	}
+	if base.CodeApproval.ReviewedTestArtifactDigest != "" {
+		return execution.PairRecord{}, false, fmt.Errorf("%w: observed Code approval cannot authorize dispatch", execution.ErrInvalidTaskSpec)
+	}
 
 	digest := input.RequestDigest()
 	tx, err := s.db.BeginTx(ctx, nil)
