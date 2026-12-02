@@ -189,6 +189,32 @@ func TestAnalyzeJavaDetectsAssertionsTargetsAndWeakening(t *testing.T) {
 	}
 }
 
+func TestAnalyzeJavaCountsAssertJFluentAssertionsAsStrong(t *testing.T) {
+	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.assertj.core.api.Assertions.assertThat; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertThat(new Target().handle()).as(\"result\").isEqualTo(\"ok\"); } }"}`)
+	baseline := []byte(`{"src/test/java/sample/OldTest.java":"package sample; class OldTest {}"}`)
+	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
+	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
+		t.Fatalf("AssertJ analysis=%+v err=%v", analysis, err)
+	}
+	fact := analysis.Tests[0]
+	if fact.AssertionCount != 1 || fact.StrongAssertions != 1 || !fact.AssertionAnalysisComplete || !slices.Contains(fact.Assertions[0].TargetCalls, "com.example.Target#handle") {
+		t.Fatalf("AssertJ fluent assertion facts = %+v", fact)
+	}
+}
+
+func TestJavaLineCommentsDoNotContributeAssertionOrTargetFacts(t *testing.T) {
+	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertEquals; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals(\"ok\", new Target().handle()); // assertFalse(true); new Other().fake();\n } }"}`)
+	baseline := []byte(`{"src/test/java/sample/OldTest.java":"class OldTest {}"}`)
+	analysis, err := AnalyzeJavaArtifacts(tests, baseline, analyzerIdentity(), digest(tests), digest(baseline))
+	if err != nil || analysis.Unsupported != "" || len(analysis.Tests) != 1 {
+		t.Fatalf("comment analysis=%+v err=%v", analysis, err)
+	}
+	fact := analysis.Tests[0]
+	if fact.AssertionCount != 1 || slices.Contains(fact.TargetCalls, "sample.Other#fake") || !slices.Contains(fact.TargetCalls, "com.example.Target#handle") {
+		t.Fatalf("comment text contributed Java facts: %+v", fact)
+	}
+}
+
 func TestAnalyzeJavaRejectsTrivialAssertionAsQualityFailure(t *testing.T) {
 	identity := analyzerIdentity()
 	tests := []byte(`{"src/test/java/sample/GeneratedTest.java":"package sample; import org.junit.jupiter.api.Test; import static org.junit.jupiter.api.Assertions.assertTrue; class GeneratedTest { @Test void detectsTarget() { assertTrue(true); new Target().handle(); } }"}`)
@@ -278,6 +304,76 @@ func TestAssertThrowsTypeChangesAreNotConsideredNonWeakening(t *testing.T) {
 	}
 }
 
+func TestAssertionReplacementsMustPreserveExistingAssertionStrength(t *testing.T) {
+	previous := []AssertionFact{{API: "assertEquals", TargetCalls: []string{"com.example.Target#handle"}}}
+	weaker := []AssertionFact{{API: "assertTrue", TargetCalls: []string{"com.example.Target#handle"}}}
+	if assertionsNotWeaker(previous, weaker) {
+		t.Fatal("replacing an equality assertion with a boolean assertion was accepted")
+	}
+	if !assertionsNotWeaker(previous, append([]AssertionFact{}, previous...)) {
+		t.Fatal("unchanged assertion was rejected")
+	}
+}
+
+func TestCoverageNormalizationDoesNotMutateNestedExpectedOutcomes(t *testing.T) {
+	left := []Objective{{Ref: "objective-1", ExpectedOutcomes: []ExpectedOutcome{
+		{TestID: "test-b", Base: "fail", Candidate: "pass"},
+		{TestID: "test-a", Base: "pass", Candidate: "pass"},
+	}}}
+	right := []Objective{{Ref: "objective-1", ExpectedOutcomes: []ExpectedOutcome{
+		{TestID: "test-a", Base: "pass", Candidate: "pass"},
+		{TestID: "test-b", Base: "fail", Candidate: "pass"},
+	}}}
+	original := append([]ExpectedOutcome(nil), left[0].ExpectedOutcomes...)
+	if !sameCoverage(left, right) {
+		t.Fatal("equivalent coverage with reordered outcomes did not match")
+	}
+	if !slices.Equal(left[0].ExpectedOutcomes, original) {
+		t.Fatalf("coverage comparison mutated input: got %v, want %v", left[0].ExpectedOutcomes, original)
+	}
+}
+
+func TestNonSuccessQualityResultCanPreserveSparseInputReferences(t *testing.T) {
+	result := Evaluate(validInput(t))
+	result.InputRefs = []execution.Artifact{}
+	result.Outcome = OutcomeInconclusive
+	result.Checks[0].Status = CheckInconclusive
+	if err := result.Validate(); err != nil {
+		t.Fatalf("inconclusive result with sparse evidence was rejected: %v", err)
+	}
+
+	result.Outcome = OutcomeFixedBehavior
+	result.Checks[0].Status = CheckPass
+	if err := result.Validate(); err == nil {
+		t.Fatal("positive result with sparse input provenance was accepted")
+	}
+}
+
+func TestInputArtifactsHaveDeterministicTotalOrdering(t *testing.T) {
+	input := Input{
+		Plan:       Plan{Artifact: execution.Artifact{ArtifactID: "same", MediaType: "application/a", Digest: testDigest("same"), SizeBytes: 1}},
+		Generation: Generation{Manifest: execution.Artifact{ArtifactID: "same", MediaType: "application/b", Digest: testDigest("same"), SizeBytes: 1}},
+	}
+	first := inputArtifacts(input)
+	for range 10 {
+		if next := inputArtifacts(input); !slices.Equal(next, first) {
+			t.Fatalf("artifact ordering changed: first=%v next=%v", first, next)
+		}
+	}
+}
+
+func TestManifestArtifactMustMatchItsFullReference(t *testing.T) {
+	expected := execution.Artifact{ArtifactID: "artifact-1", MediaType: "application/json", Digest: testDigest("artifact"), SizeBytes: 10}
+	if !manifestContainsArtifact([]execution.Artifact{expected}, expected) {
+		t.Fatal("exact manifest artifact reference was rejected")
+	}
+	wrongSize := expected
+	wrongSize.SizeBytes++
+	if manifestContainsArtifact([]execution.Artifact{wrongSize}, expected) {
+		t.Fatal("manifest artifact with a conflicting size was accepted")
+	}
+}
+
 func TestJavaAnalyzerRejectsUnresolvedAssertionAPIsAndOverloads(t *testing.T) {
 	for name, source := range map[string]string{
 		"unresolved helper named assert":         `package sample; import org.junit.jupiter.api.Test; import com.example.Target; class GeneratedTest { @Test void detectsTarget() { assertEquals("ok", new Target().handle()); } }`,
@@ -360,6 +456,17 @@ func TestExecutionReportsAreBounded(t *testing.T) {
 	result := Evaluate(input)
 	if result.Outcome != OutcomeInconclusive || checkStatus(result, "evidence-completeness") != CheckInconclusive {
 		t.Fatalf("oversized report outcome=%q checks=%+v", result.Outcome, result.Checks)
+	}
+}
+
+func TestExecutionReportsAtSizeLimitAreAccepted(t *testing.T) {
+	input := validInput(t)
+	report := junitReportBytes([]string{generatedTestID}, []string{generatedTestID}, nil)
+	content := append(report, []byte(strings.Repeat(" ", 10_000_000-len(report)))...)
+	replaceTestReport(t, &input.Base, content)
+	result := Evaluate(input)
+	if result.Outcome != OutcomeFixedBehavior || checkStatus(result, "evidence-completeness") != CheckPass {
+		t.Fatalf("report at the size limit was rejected: outcome=%q checks=%+v", result.Outcome, result.Checks)
 	}
 }
 

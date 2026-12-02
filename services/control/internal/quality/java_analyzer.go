@@ -937,7 +937,7 @@ func strongJavaCall(name, args, suffix string) bool {
 		return true
 	}
 	if strings.HasSuffix(method, "assertthat") {
-		return hasAssertJTerminal(args+suffix, len(args)+1)
+		return hasAssertJTerminal(suffix, 0)
 	}
 	if strings.HasSuffix(method, "asserttrue") || strings.HasSuffix(method, "assertfalse") {
 		lower := strings.ToLower(args)

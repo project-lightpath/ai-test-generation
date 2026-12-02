@@ -398,6 +398,18 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._validator("quality").validate(quality)
 
+    def test_non_success_quality_may_have_sparse_input_references(self):
+        validator = self._validator("quality")
+        inconclusive = self._load("examples", "quality-inconclusive-no-plan.json")
+        inconclusive["input_refs"] = []
+        validator.validate(inconclusive)
+        validate_contract_document(inconclusive, "quality")
+
+        positive = self._load("examples", "quality.json")
+        positive["input_refs"] = []
+        with self.assertRaises(ValidationError):
+            validator.validate(positive)
+
     def test_quality_gate_result_requires_the_complete_mode_specific_check_set(self):
         quality = self._load("examples", "quality.json")
         quality["checks"] = [check for check in quality["checks"] if check["name"] != "execution-manifest"]

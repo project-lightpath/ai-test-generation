@@ -315,7 +315,19 @@ func inputArtifacts(input Input) []execution.Artifact {
 		if order := strings.Compare(left.ArtifactID, right.ArtifactID); order != 0 {
 			return order
 		}
-		return strings.Compare(left.Digest, right.Digest)
+		if order := strings.Compare(left.MediaType, right.MediaType); order != 0 {
+			return order
+		}
+		if order := strings.Compare(left.Digest, right.Digest); order != 0 {
+			return order
+		}
+		if left.SizeBytes < right.SizeBytes {
+			return -1
+		}
+		if left.SizeBytes > right.SizeBytes {
+			return 1
+		}
+		return strings.Compare(left.URI, right.URI)
 	})
 	return result
 }
@@ -571,7 +583,7 @@ func generationManifestMatches(input Input, base, candidate decodedSubject) bool
 
 func manifestContainsArtifact(artifacts []execution.Artifact, expected execution.Artifact) bool {
 	for _, artifact := range artifacts {
-		if artifact.ArtifactID == expected.ArtifactID && artifact.MediaType == expected.MediaType && artifact.Digest == expected.Digest {
+		if artifact == expected {
 			return true
 		}
 	}
@@ -665,9 +677,18 @@ func sameCoverage(left, right []Objective) bool {
 		for i := range result {
 			result[i].TestIDs = append([]string(nil), result[i].TestIDs...)
 			result[i].TargetSymbols = append([]string(nil), result[i].TargetSymbols...)
+			result[i].ExpectedOutcomes = append([]ExpectedOutcome(nil), result[i].ExpectedOutcomes...)
 			slices.Sort(result[i].TestIDs)
 			slices.Sort(result[i].TargetSymbols)
-			slices.SortFunc(result[i].ExpectedOutcomes, func(a, b ExpectedOutcome) int { return strings.Compare(a.TestID, b.TestID) })
+			slices.SortFunc(result[i].ExpectedOutcomes, func(a, b ExpectedOutcome) int {
+				if order := strings.Compare(a.TestID, b.TestID); order != 0 {
+					return order
+				}
+				if order := strings.Compare(a.Base, b.Base); order != 0 {
+					return order
+				}
+				return strings.Compare(a.Candidate, b.Candidate)
+			})
 		}
 		slices.SortFunc(result, func(a, b Objective) int { return strings.Compare(a.Ref, b.Ref) })
 		return result
@@ -812,13 +833,12 @@ func containsTargetAssertion(assertions []AssertionFact, targets []string) bool 
 }
 
 func assertionsNotWeaker(previous, current []AssertionFact) bool {
+	used := make([]bool, len(current))
 	for _, prior := range previous {
-		if prior.API != "assertThrows" {
-			continue
-		}
 		preserved := false
-		for _, candidate := range current {
-			if candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && sameSet(candidate.TargetCalls, prior.TargetCalls) {
+		for index, candidate := range current {
+			if !used[index] && candidate.API == prior.API && candidate.ExpectedExceptionType == prior.ExpectedExceptionType && sameSet(candidate.TargetCalls, prior.TargetCalls) {
+				used[index] = true
 				preserved = true
 				break
 			}
@@ -1144,11 +1164,14 @@ func (r Result) Validate() error {
 	if r.Contract != "atg.quality" || r.Version != "1.0" || r.QualityID == "" || r.RunID == "" || r.PairID == "" || r.GenerationID == "" || r.EvaluatedRevision < 1 ||
 		r.DecisionRevision < 1 || r.BaseTaskRevision < 1 || r.CandidateTaskRevision < 1 ||
 		!slices.Contains([]string{"differential", "same_subject_control"}, r.ComparisonMode) ||
-		r.GateVersion == "" || r.PolicyID == "" || !validDigest(r.PolicyDigest) || !validDigest(r.InputDigest) || len(r.InputRefs) < 4 || len(r.ExecutionRefs) != 2 || len(r.Checks) == 0 || !validIdentity(r.GenerationWorker) || !validIdentity(r.Analyzer) {
+		r.GateVersion == "" || r.PolicyID == "" || !validDigest(r.PolicyDigest) || !validDigest(r.InputDigest) || r.InputRefs == nil || len(r.ExecutionRefs) != 2 || len(r.Checks) == 0 || !validIdentity(r.GenerationWorker) || !validIdentity(r.Analyzer) {
 		return fmt.Errorf("quality result identity or provenance is incomplete")
 	}
 	if !slices.Contains([]Outcome{OutcomeValidated, OutcomeFixedBehavior, OutcomeFailed, OutcomeBlocked, OutcomeInconclusive, OutcomeStatedGap}, r.Outcome) {
 		return fmt.Errorf("quality result outcome is invalid")
+	}
+	if (r.Outcome == OutcomeValidated || r.Outcome == OutcomeFixedBehavior || r.Outcome == OutcomeStatedGap) && len(r.InputRefs) < 4 {
+		return fmt.Errorf("successful quality result has incomplete input provenance")
 	}
 	if r.PlanID == "" {
 		if r.PlanRevision != 0 || r.Outcome == OutcomeValidated || r.Outcome == OutcomeFixedBehavior || r.Outcome == OutcomeStatedGap {
