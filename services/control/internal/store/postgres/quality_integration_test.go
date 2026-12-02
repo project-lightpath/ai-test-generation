@@ -146,13 +146,45 @@ func TestPostgresPersistsExplicitInconclusiveDecisionWithoutPlan(t *testing.T) {
 	result.PlanID, result.PlanRevision, result.Outcome = "", 0, quality.OutcomeInconclusive
 	result.InputRefs = append(result.InputRefs[1:], baseRef, candidateRef)
 	result.ExecutionRefs = []string{baseRef.ArtifactID, candidateRef.ArtifactID}
-	result.Checks[1].Status = quality.CheckInconclusive
-	result.Checks[1].Reason = "approved plan evidence is unavailable"
+	for i := range result.Checks {
+		if result.Checks[i].Name == "pair-binding" {
+			result.Checks[i].Status = quality.CheckInconclusive
+			result.Checks[i].Reason = "approved plan evidence is unavailable"
+		}
+	}
 	if err := result.Validate(); err != nil {
 		t.Fatalf("missing-plan decision did not validate as non-success: %v", err)
 	}
 	if _, created, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-no-plan", 5, 5, result, now); err != nil || !created {
 		t.Fatalf("persist missing-plan result created=%t err=%v", created, err)
+	}
+}
+
+func TestPostgresPersistsFailedDecisionWhenExecutionResultsAreMissing(t *testing.T) {
+	store := integrationStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pair, created, err := store.CreatePair(ctx, pairInput(t, now, "same_subject_control", nil))
+	if err != nil || !created {
+		t.Fatalf("create pair = %#v, created %t, err %v", pair, created, err)
+	}
+	cleanupPair(t, store, pair.PairID)
+	if _, err := store.db.ExecContext(ctx, `UPDATE execution_tasks SET status = 'failed', revision = 5 WHERE pair_id = $1`, pair.PairID); err != nil {
+		t.Fatal(err)
+	}
+	result := persistedQualityResult(pair, now, 5, 5, strings.Repeat("b", 64))
+	result.Outcome = quality.OutcomeFailed
+	for i := range result.Checks {
+		if result.Checks[i].Name == "evidence-completeness" {
+			result.Checks[i].Status = quality.CheckFail
+			result.Checks[i].Reason = "approved execution evidence is incomplete"
+		}
+	}
+	if err := result.Validate(); err != nil {
+		t.Fatalf("failed result without execution artifacts is invalid: %v", err)
+	}
+	if _, created, err := store.PersistQualityDecision(ctx, pair.PairID, "quality-failed-no-results", 5, 5, result, now); err != nil || !created {
+		t.Fatalf("persist failed result created=%t err=%v", created, err)
 	}
 }
 

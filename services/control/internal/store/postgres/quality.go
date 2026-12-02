@@ -83,7 +83,7 @@ func (s *Store) PersistQualityDecision(ctx context.Context, pairID, idempotencyK
 	if candidate.ExecutionResult != nil {
 		candidateResultID = candidate.ExecutionResult.ArtifactID
 	}
-	if (base.ExecutionResult == nil || candidate.ExecutionResult == nil) && result.Outcome != quality.OutcomeBlocked && result.Outcome != quality.OutcomeInconclusive {
+	if (base.ExecutionResult == nil || candidate.ExecutionResult == nil) && result.Outcome != quality.OutcomeFailed && result.Outcome != quality.OutcomeBlocked && result.Outcome != quality.OutcomeInconclusive {
 		return quality.Result{}, false, execution.ErrResultNotReady
 	}
 	if !sameIDs(result.ExecutionRefs, []string{baseResultID, candidateResultID}) {
