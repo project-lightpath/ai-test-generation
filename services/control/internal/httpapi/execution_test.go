@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -264,16 +265,29 @@ func TestQualityDecisionIsAuthorizedRevisionBoundAndIdempotent(t *testing.T) {
 	base.Revision, candidate.Revision = 2, 2
 	repository.tasks[base.TaskID], repository.tasks[candidate.TaskID] = base, candidate
 	replay := sendJSON(handler, http.MethodPost, "/execution-pairs/pair-1/quality", body, "quality-1")
-	if replay.Code != http.StatusOK || repository.qualityCreates != 1 {
+	if replay.Code != http.StatusOK || repository.qualityCreates != 1 || !bytes.Equal(first.Body.Bytes(), replay.Body.Bytes()) {
 		t.Fatalf("quality replay = %d, store creates %d: %s", replay.Code, repository.qualityCreates, replay.Body)
 	}
 	get := httptest.NewRecorder()
 	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/execution-pairs/pair-1/quality/"+result.QualityID, nil))
-	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"input_digest"`) {
+	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"input_digest"`) || !bytes.Equal(first.Body.Bytes(), get.Body.Bytes()) {
 		t.Fatalf("quality read = %d: %s", get.Code, get.Body)
+	}
+	if audit.calls != 4 || audit.last.Permission != PermissionReadPair || audit.last.Resource != "pair-1" || !audit.last.AuthorizedAt.Equal(now) {
+		t.Fatalf("quality read authorization was not audited: %#v, calls %d", audit.last, audit.calls)
 	}
 	if !now.Equal(audit.last.AuthorizedAt) {
 		t.Fatalf("audit time = %s, want %s", audit.last.AuthorizedAt, now)
+	}
+}
+
+func TestQualityReadFailsClosedWhenAuthorizationAuditIsUnavailable(t *testing.T) {
+	handler, repository, _, _, _, audit, _ := newExecutionHandler()
+	audit.err = errors.New("audit store unavailable")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/execution-pairs/pair-1/quality/quality-1", nil))
+	if response.Code != http.StatusServiceUnavailable || repository.qualityReads != 0 {
+		t.Fatalf("unaudited quality read status/reads = %d/%d: %s", response.Code, repository.qualityReads, response.Body)
 	}
 }
 
@@ -289,8 +303,8 @@ func TestQualityEvaluationRejectsStaleRevisionsBeforeResolution(t *testing.T) {
 		ExpectedBaseTaskRevision: 99, ExpectedCandidateTaskRevision: 1,
 	}
 	response := sendJSON(handler, http.MethodPost, "/execution-pairs/pair-1/quality", marshalJSON(t, request), "quality-1")
-	if response.Code != http.StatusConflict || repository.qualityResolves != 0 || repository.qualityCreates != 0 {
-		t.Fatalf("stale evaluation = %d, resolves %d, stores %d: %s", response.Code, repository.qualityResolves, repository.qualityCreates, response.Body)
+	if response.Code != http.StatusConflict || repository.qualityResolver.calls != 0 || repository.qualityCreates != 0 {
+		t.Fatalf("stale evaluation = %d, resolves %d, stores %d: %s", response.Code, repository.qualityResolver.calls, repository.qualityCreates, response.Body)
 	}
 }
 
@@ -310,8 +324,8 @@ func TestQualityEvaluationRejectsStaleCurrentRunRevision(t *testing.T) {
 		ExpectedBaseTaskRevision: 1, ExpectedCandidateTaskRevision: 1,
 	}
 	response := sendJSON(handler, http.MethodPost, "/execution-pairs/pair-1/quality", marshalJSON(t, request), "quality-stale-run")
-	if response.Code != http.StatusConflict || repository.qualityCreates != 0 {
-		t.Fatalf("stale run evaluation = %d, quality creates %d: %s", response.Code, repository.qualityCreates, response.Body)
+	if response.Code != http.StatusConflict || repository.qualityResolver.calls != 1 || repository.qualityCreates != 0 {
+		t.Fatalf("stale run evaluation = %d, resolves %d, quality creates %d: %s", response.Code, repository.qualityResolver.calls, repository.qualityCreates, response.Body)
 	}
 }
 
@@ -498,16 +512,18 @@ type fakeExecutionRepository struct {
 	qualityDecisions      map[string]quality.Result
 	qualityIdempotency    map[string]string
 	qualityCreates        int
-	qualityResolves       int
+	qualityReads          int
 	qualityResolver       *fakeQualityInputResolver
 }
 
 type fakeQualityInputResolver struct {
 	err                error
 	currentRunRevision int64
+	calls              int
 }
 
 func (r *fakeQualityInputResolver) ResolveQualityEvidence(_ context.Context, _ Principal, pair execution.PairRecord, base, _ execution.TaskRecord) (quality.Evidence, error) {
+	r.calls++
 	if r.err != nil {
 		return quality.Evidence{}, r.err
 	}
@@ -606,6 +622,7 @@ func (r *fakeExecutionRepository) PersistQualityDecision(_ context.Context, pair
 }
 
 func (r *fakeExecutionRepository) GetQualityDecision(_ context.Context, pairID, qualityID string) (quality.Result, error) {
+	r.qualityReads++
 	result, ok := r.qualityDecisions[pairID+"\x00"+qualityID]
 	if !ok {
 		return quality.Result{}, execution.ErrQualityNotFound

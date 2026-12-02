@@ -482,7 +482,7 @@ func (a *ExecutionAPI) evaluateQuality(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ExecutionAPI) getQuality(w http.ResponseWriter, r *http.Request) {
-	if a == nil || a.QualityRepository == nil || a.Authenticator == nil || a.Authorizer == nil {
+	if a == nil || a.QualityRepository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
 		unavailable(w, r)
 		return
 	}
@@ -492,6 +492,12 @@ func (a *ExecutionAPI) getQuality(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.authorize(w, r, principal, PermissionReadPair, pairID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadPair, Resource: pairID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	result, err := a.QualityRepository.GetQualityDecision(r.Context(), pairID, qualityID)
