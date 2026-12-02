@@ -15,10 +15,12 @@ import (
 )
 
 var commitSHAPattern = regexp.MustCompile(`^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$`)
+var profileIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var profileVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+
+const JavaJUnitGenerationAdapter = "java-junit-v1"
 
 const (
-	SourceURL    = "https://github.com/lzspangler/spring-boot-example-application"
-	SourceCommit = "83b6f931c08071133678284548ff19b13f6f8db0"
 	DefaultImage = "localhost/atg-java17-maven-v3:local"
 	workerLabel  = "java17-maven-v3"
 	BaseImage    = "docker.io/library/maven@sha256:7d92f4b97ceca94699c70dfe41e186115de1a9e34dd50413ab3f96ce32bc60ec"
@@ -60,6 +62,7 @@ type Profile struct {
 	NetworkPolicy              string              `json:"network_policy"`
 	BaseImage                  string              `json:"base_image"`
 	WorkerRecipe               string              `json:"worker_recipe"`
+	GenerationAdapter          string              `json:"generation_adapter,omitempty"`
 	TestScope                  string              `json:"test_scope,omitempty"`
 	TestNetworkMode            string              `json:"test_network_mode,omitempty"`
 	DependencyPreparationGoals []string            `json:"dependency_preparation_goals,omitempty"`
@@ -104,25 +107,34 @@ func DecodeProfile(raw []byte) (Profile, error) {
 }
 
 func (p Profile) validate() error {
-	if p.SchemaVersion != "1" || p.ID != "ssc-java17-maven" || (p.Version != "1.0.2" && p.Version != "1.0.4" && p.Version != "1.0.5" && p.Version != "1.0.6" && p.Version != "1.0.7" && p.Version != "1.0.8") || p.RepositoryURL != SourceURL && !(p.Version == "1.0.8" && p.ExecutionPair != nil && validRepositoryURL(p.RepositoryURL)) || p.Commit != SourceCommit || p.Subdirectory != "." || p.NetworkPolicy != "public-egress-development" || p.DeadlineSeconds < 60 || p.DeadlineSeconds > 1800 || p.RetentionSeconds < 60 || p.RetentionSeconds > 1800 {
+	if p.SchemaVersion != "1" || !profileIDPattern.MatchString(p.ID) || !profileVersionPattern.MatchString(p.Version) || (p.Version != "1.0.2" && p.Version != "1.0.4" && p.Version != "1.0.5" && p.Version != "1.0.6" && p.Version != "1.0.7" && p.Version != "1.0.8" && p.Version != "1.0.9" && p.Version != "1.0.10") || !validRepositoryURL(p.RepositoryURL) || !commitSHAPattern.MatchString(p.Commit) || !validSubdirectory(p.Subdirectory) || p.NetworkPolicy != "public-egress-development" || p.DeadlineSeconds < 60 || p.DeadlineSeconds > 1800 || p.RetentionSeconds < 60 || p.RetentionSeconds > 1800 {
 		return fmt.Errorf("unsupported local development worker profile")
 	}
-	if p.BaseImage != BaseImage || p.Sandbox != (Sandbox{MemoryMiB: 3072, WorkspaceMiB: 1536, TemporaryMiB: 64, PIDs: 256, CPUs: 2, FileMiB: 512}) || len(p.MavenGoals) != 3 {
+	if p.GenerationAdapter != "" && p.GenerationAdapter != JavaJUnitGenerationAdapter || p.Version == "1.0.10" && p.GenerationAdapter != JavaJUnitGenerationAdapter {
+		return fmt.Errorf("profile generation adapter is not supported by this worker")
+	}
+	if strings.HasPrefix(p.RepositoryURL, "http://") && ((p.Version != "1.0.8" && p.Version != "1.0.9") || p.ExecutionPair == nil) {
+		return fmt.Errorf("host-local HTTP source requires a paired profile version with local-source support")
+	}
+	if p.BaseImage != BaseImage || p.Sandbox != (Sandbox{MemoryMiB: 3072, WorkspaceMiB: 1536, TemporaryMiB: 64, PIDs: 256, CPUs: 2, FileMiB: 512}) || !validMavenGoals(p.MavenGoals) {
 		return fmt.Errorf("profile recipe, commands, or sandbox differs from the implemented worker")
 	}
 	ids := p.ExpectedTestIDs()
 	switch p.Version {
 	case "1.0.2":
-		if p.TestScope != "" || p.TestNetworkMode != "" || len(p.DependencyPreparationGoals) != 0 || p.SurefireProvider != "" || p.ContextDiscovery != nil || p.ExecutionPair != nil || p.WorkerRecipe != workerLabel || !slices.Equal(p.MavenGoals["package"], []string{"clean", "package"}) || !slices.Equal(p.MavenGoals["focused_tests"], []string{"clean", "test"}) || !slices.Equal(p.MavenGoals["verify"], []string{"clean", "verify"}) || len(ids) != 125 {
-			return fmt.Errorf("version 1.0.2 must retain the 125-test package profile")
+		if p.TestScope != "" || p.TestNetworkMode != "" || len(p.DependencyPreparationGoals) != 0 || p.SurefireProvider != "" || p.ContextDiscovery != nil || p.ExecutionPair != nil || p.WorkerRecipe != workerLabel {
+			return fmt.Errorf("version 1.0.2 must retain the package-only profile shape")
 		}
-	case "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8":
-		discoveryValid := p.Version == "1.0.4" && p.ContextDiscovery == nil || p.Version == "1.0.5" && p.ContextDiscovery != nil && p.ContextDiscovery.Validate() == nil && p.ContextDiscovery.MaxFiles <= 64 || (p.Version == "1.0.6" || p.Version == "1.0.7" || p.Version == "1.0.8") && p.ContextDiscovery != nil && p.ContextDiscovery.Validate() == nil
-		pairRequired := p.Version == "1.0.7" || p.Version == "1.0.8"
+	case "1.0.4", "1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.9", "1.0.10":
+		discoveryValid := p.Version == "1.0.4" && p.ContextDiscovery == nil || p.Version == "1.0.5" && p.ContextDiscovery != nil && p.ContextDiscovery.Validate() == nil && p.ContextDiscovery.MaxFiles <= 64 || (p.Version == "1.0.6" || p.Version == "1.0.7" || p.Version == "1.0.8" || p.Version == "1.0.9" || p.Version == "1.0.10") && p.ContextDiscovery != nil && p.ContextDiscovery.Validate() == nil
+		pairRequired := p.Version == "1.0.7" || p.Version == "1.0.8" || p.Version == "1.0.9" || p.Version == "1.0.10"
 		pairValid := !pairRequired && p.ExecutionPair == nil || pairRequired && p.ExecutionPair != nil && p.ExecutionPair.BaseCommit == p.Commit && commitSHAPattern.MatchString(p.ExecutionPair.CandidateCommit) && p.ExecutionPair.CandidateCommit != p.ExecutionPair.BaseCommit
-		if p.TestScope != "unit" || !discoveryValid || !pairValid || (p.TestNetworkMode != "offline" && p.TestNetworkMode != "online") || !slices.Equal(p.DependencyPreparationGoals, []string{"org.apache.maven.plugins:maven-dependency-plugin:3.6.1:go-offline", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve-plugins", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get"}) || p.SurefireProvider != "org.apache.maven.surefire:surefire-junit-platform:2.22.2" || p.WorkerRecipe != workerLabel || !slices.Equal(p.MavenGoals["package"], []string{"clean", "test"}) || !slices.Equal(p.MavenGoals["focused_tests"], []string{"clean", "test"}) || !slices.Equal(p.MavenGoals["verify"], []string{"clean", "test"}) || len(p.BaselineTests) != 1 || !slices.Equal(p.BaselineTests["com.redhat.lightwell.service.StatementImportServiceTest"], []string{"shouldImportDepositsAndWithdrawals", "shouldThrowNotFoundWhenAccountMissing", "shouldThrowRuntimeExceptionForMalformedXml", "shouldHandleEmptyStatement", "shouldSkipTransactionsWithMissingType", "shouldSkipTransactionsWithMissingAmount", "shouldUseDefaultDescriptionWhenMissing"}) {
+		if p.TestScope != "unit" || !discoveryValid || !pairValid || (p.TestNetworkMode != "offline" && p.TestNetworkMode != "online") || !slices.Equal(p.DependencyPreparationGoals, []string{"org.apache.maven.plugins:maven-dependency-plugin:3.6.1:go-offline", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:resolve-plugins", "org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get"}) || p.SurefireProvider != "org.apache.maven.surefire:surefire-junit-platform:2.22.2" || p.WorkerRecipe != workerLabel {
 			return fmt.Errorf("unit profile must have an explicit network mode, valid source-discovery rules, and a valid execution pair for its version")
 		}
+	}
+	if len(ids) == 0 || len(ids) > 4096 {
+		return fmt.Errorf("profile must define a bounded nonempty baseline test inventory")
 	}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -132,6 +144,28 @@ func (p Profile) validate() error {
 		seen[id] = true
 	}
 	return nil
+}
+
+func validSubdirectory(value string) bool {
+	return value == "." || validProfilePath(value)
+}
+
+func validMavenGoals(goals map[string][]string) bool {
+	if len(goals) != 3 {
+		return false
+	}
+	for _, phase := range []string{"package", "focused_tests", "verify"} {
+		args := goals[phase]
+		if len(args) == 0 || len(args) > 32 {
+			return false
+		}
+		for _, arg := range args {
+			if arg == "" || len(arg) > 512 || arg != strings.TrimSpace(arg) || strings.ContainsAny(arg, "\x00\r\n") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (d *ContextDiscovery) Validate() error {

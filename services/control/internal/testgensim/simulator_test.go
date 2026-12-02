@@ -43,10 +43,10 @@ func TestRunSuccessScenarioCompletesInOneAttempt(t *testing.T) {
 	}
 	want := []string{
 		"source:resolve",
-		"maven:package",
+		"execution:package",
 		"generation:attempt-1",
-		"maven:focused_tests",
-		"maven:verify",
+		"execution:focused_tests",
+		"execution:verify",
 		"scm:simulate-pr",
 	}
 	if len(report.WorkerCalls) != len(want) {
@@ -59,7 +59,7 @@ func TestRunSuccessScenarioCompletesInOneAttempt(t *testing.T) {
 	}
 }
 
-func TestRunNoChangesScenarioSkipsFocusedAndFinalMavenPhases(t *testing.T) {
+func TestRunNoChangesScenarioSkipsFocusedAndFinalExecutionPhases(t *testing.T) {
 	report, err := Run(context.Background(), ScenarioNoChanges)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestRunNoChangesScenarioSkipsFocusedAndFinalMavenPhases(t *testing.T) {
 	if report.Run.Status != testgenflow.StatusCompleted || report.Run.TestsAdded != 0 || report.Run.PRURL != "" {
 		t.Fatalf("no-change run = %#v", report.Run)
 	}
-	want := []string{"source:resolve", "maven:package", "generation:attempt-1"}
+	want := []string{"source:resolve", "execution:package", "generation:attempt-1"}
 	if len(report.WorkerCalls) != len(want) {
 		t.Fatalf("worker calls = %v, want %v", report.WorkerCalls, want)
 	}

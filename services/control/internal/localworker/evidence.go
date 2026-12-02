@@ -24,6 +24,9 @@ const MaxEvidenceBytes int64 = 40 * 1024 * 1024
 type Evidence struct {
 	SchemaVersion      string            `json:"schema_version"`
 	WorkerID           string            `json:"worker_id"`
+	Engine             string            `json:"engine,omitempty"`
+	StartedAt          time.Time         `json:"started_at,omitempty"`
+	CollectedAt        time.Time         `json:"collected_at,omitempty"`
 	InputDigest        string            `json:"input_digest"`
 	ProfileDigest      string            `json:"profile_digest"`
 	ImageID            string            `json:"image_id"`
@@ -95,7 +98,7 @@ func decodeCollection(raw []byte) (map[string][]byte, error) {
 		if h.Typeflag != tar.TypeReg || path.Clean(name) != name || files[name] != nil || len(files) >= 128 || h.Size < 0 || h.Size > 32*1024*1024 {
 			return nil, fmt.Errorf("invalid or oversized worker evidence entry")
 		}
-		if name != "exit" && name != "source-identity" && name != "source.tar.gz" && name != "toolchain" && name != "command.log" && !(strings.HasPrefix(name, "reports/TEST-") && strings.HasSuffix(name, ".xml") && path.Dir(name) == "reports") {
+		if name != "exit" && name != "source-identity" && name != "source-commit" && name != "source-tree" && name != "source.tar.gz" && name != "toolchain" && name != "command.log" && !(strings.HasPrefix(name, "reports/TEST-") && strings.HasSuffix(name, ".xml") && path.Dir(name) == "reports") {
 			return nil, fmt.Errorf("unexpected worker evidence path")
 		}
 		total += h.Size
@@ -167,20 +170,20 @@ func summarize(files map[string][]byte, expected []string) (report.Summary, erro
 	return combined, nil
 }
 
-func (w *Worker) collect(ctx context.Context, state containerState, input, phase string, code int, a TestArtifact, testArtifactDigest string, partial bool, subject executionSubject) (testgenflow.MavenResult, error) {
+func (w *Worker) collect(ctx context.Context, state containerState, input, phase string, code int, a TestArtifact, testArtifactDigest string, partial bool, subject executionSubject) (testgenflow.ExecutionResult, error) {
 	args := []string{"exec", state.ID, "/bin/bash", "/opt/atg/worker.sh", "collect"}
 	if partial {
 		args = append(args, "partial")
 	}
 	raw, err := w.exec(ctx, nil, MaxEvidenceBytes, args...)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	files, err := decodeCollection(raw)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
-	e := Evidence{SchemaVersion: "1", WorkerID: state.ID, InputDigest: input, ProfileDigest: w.ProfileDigest(), ImageID: state.Image, SourceCommit: subject.commit, Subject: subject.name, Phase: phase, ExitCode: code, Partial: partial, Artifacts: map[string]string{}}
+	e := Evidence{SchemaVersion: "1", WorkerID: state.ID, Engine: w.engine, StartedAt: state.State.StartedAt.UTC(), CollectedAt: time.Now().UTC(), InputDigest: input, ProfileDigest: w.ProfileDigest(), ImageID: state.Image, SourceCommit: subject.commit, Subject: subject.name, Phase: phase, ExitCode: code, Partial: partial, Artifacts: map[string]string{}}
 	if len(a.Files) > 0 {
 		e.PatchDigest = artifact.Digest(a.PatchContent())
 		e.TestArtifactDigest = testArtifactDigest
@@ -193,14 +196,14 @@ func (w *Worker) collect(ctx context.Context, state containerState, input, phase
 	for _, name := range names {
 		ref, err := w.put(ctx, files[name])
 		if err != nil {
-			return testgenflow.MavenResult{}, err
+			return testgenflow.ExecutionResult{}, err
 		}
 		e.Artifacts[name] = ref
 	}
 	validSource := strings.HasPrefix(string(files["source-identity"]), subject.commit+"\n") && len(files["source.tar.gz"]) > 0 && len(files["toolchain"]) > 0
 	actualCode, codeErr := strconv.Atoi(strings.TrimSpace(string(files["exit"])))
 	if !partial && (codeErr != nil || actualCode != code) {
-		return testgenflow.MavenResult{}, fmt.Errorf("worker exit record missing or inconsistent")
+		return testgenflow.ExecutionResult{}, fmt.Errorf("worker exit record missing or inconsistent")
 	}
 	e.Succeeded = !partial && code == 0 && validSource
 	if phase != "source" {
@@ -228,13 +231,13 @@ func (w *Worker) collect(ctx context.Context, state containerState, input, phase
 	}
 	content, marshalErr := json.Marshal(e)
 	if marshalErr != nil {
-		return testgenflow.MavenResult{}, marshalErr
+		return testgenflow.ExecutionResult{}, marshalErr
 	}
 	ref, err := w.put(ctx, content)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
-	return testgenflow.MavenResult{Succeeded: e.Succeeded, EvidenceRef: ref, Diagnostic: e.Diagnostic}, nil
+	return testgenflow.ExecutionResult{Succeeded: e.Succeeded, EvidenceRef: ref, Diagnostic: e.Diagnostic}, nil
 }
 
 func (w *Worker) seal(ctx context.Context, id, ref string, cancel bool) error {
@@ -314,15 +317,15 @@ func (w *Worker) receipt(ctx context.Context, state containerState, input string
 	return e, ref, nil
 }
 
-func (w *Worker) receiptResult(ctx context.Context, state containerState, input string) (testgenflow.MavenResult, error) {
+func (w *Worker) receiptResult(ctx context.Context, state containerState, input string) (testgenflow.ExecutionResult, error) {
 	e, ref, err := w.receipt(ctx, state, input)
 	if err != nil {
-		return testgenflow.MavenResult{}, unknown("completed worker evidence cannot be reconciled", err)
+		return testgenflow.ExecutionResult{}, unknown("completed worker evidence cannot be reconciled", err)
 	}
 	if e.Partial || e.ExitCode != state.State.ExitCode {
-		return testgenflow.MavenResult{}, unknown("worker was cancelled or exit identity conflicts", nil)
+		return testgenflow.ExecutionResult{}, unknown("worker was cancelled or exit identity conflicts", nil)
 	}
-	return testgenflow.MavenResult{Succeeded: e.Succeeded, EvidenceRef: ref, Diagnostic: e.Diagnostic}, nil
+	return testgenflow.ExecutionResult{Succeeded: e.Succeeded, EvidenceRef: ref, Diagnostic: e.Diagnostic}, nil
 }
 
 func (w *Worker) containers(ctx context.Context, runID string) ([]containerState, error) {

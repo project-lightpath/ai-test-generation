@@ -48,9 +48,11 @@ func TestGenerationBuildContextIncludesOnlyExplicitRegularInputs(t *testing.T) {
 		"services/generation-worker/requirements-pydantic.lock": true,
 		"workers/generation/Containerfile":                      true, "workers/generation/entrypoint.sh": true,
 	}
-	for _, name := range []string{"__init__.py", "__main__.py", "harnesses.py", "protocol.py", "worker.py"} {
+	for _, name := range []string{"__init__.py", "__main__.py", "adapter_registry.py", "harnesses.py", "output_adapter.py", "protocol.py", "worker.py"} {
 		wanted["services/generation-worker/src/atg_generation_worker/"+name] = true
 	}
+	wanted["services/generation-worker/src/atg_generation_worker/adapters/__init__.py"] = true
+	wanted["services/generation-worker/src/atg_generation_worker/adapters/java_junit_v1.py"] = true
 	if len(patterns) != len(wanted)+1 {
 		t.Fatalf("unexpected context rules: %v", patterns)
 	}

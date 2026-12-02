@@ -56,7 +56,7 @@ const maxOracleArtifactBytes = 32 << 20
 //   - (error): the oracle evidence is temporarily unavailable (store read
 //     failure). The observation cannot be evaluated yet; the caller retries
 //     rather than recording success or failure.
-func DifferentialOracleMismatch(ctx context.Context, artifacts ArtifactReader, run Run, work MavenWorkRequest, result MavenResult) (string, bool, error) {
+func DifferentialOracleMismatch(ctx context.Context, artifacts ArtifactReader, run Run, work ExecutionRequest, result ExecutionResult) (string, bool, error) {
 	if artifacts == nil {
 		return "", false, nil
 	}

@@ -99,33 +99,37 @@ Existing runs remain readable, but cancellation against an inactive profile
 returns `run_profile_not_active`; restart with the original profile/image binding
 to reconcile or cancel its in-flight work.
 
-The authenticated development endpoints are:
+The authenticated test-generation endpoints are:
 
-- `POST /development/test-artifacts`: validate and retain a bounded JSON artifact
-  containing new Java test files and independently supplied expected test IDs.
-- `POST /development/test-generation-runs`: admit a run with
+- `POST /test-artifacts`: validate and retain a bounded JSON artifact
+  containing new test files and independently supplied test identities; the
+  selected execution adapter owns language- and framework-specific validation.
+- `POST /test-generation-runs`: admit a run with
   `input_artifact_digest` and an `Idempotency-Key`; source/profile are server-owned.
-- `GET /development/test-generation-runs/{runID}`: persisted status and result
+- `GET /test-generation-runs/{runID}`: persisted status and result
   references, including explicit execution-only mode.
-- `GET /development/test-generation-runs/{runID}/operations`: durable nonsecret
+- `GET /test-generation-runs/{runID}/operations`: durable nonsecret
   operation identities, states, and retained-result references.
-- `POST /development/test-generation-runs/{runID}/cancel`: revision-checked
+- `POST /test-generation-runs/{runID}/cancel`: revision-checked
   cancellation with `expected_revision` and `Idempotency-Key`.
-- `POST /development/test-generation-runs/{runID}/reconcile`: revision-checked
+- `POST /test-generation-runs/{runID}/reconcile`: revision-checked
   recovery of a verified, completed Plan receipt after an unknown completion
   acknowledgement; this endpoint never starts or resubmits a model worker.
-- `GET /development/artifacts/{digest}`: bounded, digest-verified artifact bytes.
+- `GET /artifacts/{digest}`: bounded, digest-verified artifact bytes.
 
-`internal/localservice` drives configured patch-only runs using fenced PostgreSQL
-claims and a write-ahead operation journal. Worker names derive from durable
-operation keys. Restart reconciles existing workers; missing workers after an
-ambiguous submission produce `outcome_unknown`, not an automatic replacement.
+`internal/application` drives configured patch-only runs using fenced PostgreSQL
+claims and a write-ahead operation journal. The same application logic is used
+for local development; `cmd/atg-control/local.go` only composes it with local
+PostgreSQL, artifact storage, and worker dependencies. Worker names derive from
+durable operation keys. Restart reconciles existing workers; missing workers
+after an ambiguous submission produce `outcome_unknown`, not an automatic
+replacement.
 The explicit Plan-recovery path is narrower: it requires a stopped worker with a
 valid completed receipt bound to the original operation input before reopening
 the human review checkpoint. A supplied artifact is never recorded as a model
 attempt.
 
-Each source/Maven operation has a fresh bounded tmpfs checkout/cache, nonroot
+Each source/execution operation has a fresh bounded tmpfs checkout/cache, nonroot
 UID, read-only root, dropped capabilities, CPU/memory/PID/file-size/deadline
 limits, and no model/SCM/database credentials or host/socket mounts. The explicit
 development network policy permits public egress; it is not an enforced
@@ -148,19 +152,26 @@ tests require their explicit test configuration.
 
 ## Staged Generation Gate
 
+For the repeatable live run, follow the
+[control-service smoke test](../../deploy/development-harness/README.md#live-control-service-smoke-test).
+It covers provider credential setup, local service startup, black-box
+verification, and cleanup. The Go tests and pinned-SDK mock tests do not require
+live credentials.
+
 `ATG_LOCAL_INPUT_MODE=model_generation` selects controller-owned Analyze/Plan/Code
 handoffs. `ATG_ALLOW_MODEL_CALLS=true` is also required. The permission check
 precedes dependency probes, artifact creation, credential access, or database
 startup; merely selecting the mode or installing an SDK does not authorize calls.
 
 `services/generation-worker/` is an independent bounded Python worker, not a
-lifecycle controller or a dependency on the Python reference services. Its
-versioned task/result schemas are
-`contracts/v1/generation-stage-{task,result}.schema.json`. One shared
-`workers/generation/Containerfile` builds harness-specific package extras for
-local or eventual Tekton use. It requires an explicitly selected digest-pinned
-Python base. The root `.dockerignore` sends only its explicit build inputs,
-excluding local state, credentials, Git history and virtualenvs.
+lifecycle controller or a dependency on the Python reference services. The
+shared protocol delegates phase-output validation and response schemas to the
+selected adapter. The existing `contracts/v1/generation-stage-{task,result}`
+codec is Java/JUnit-specific and remains unchanged for its existing consumers;
+new codecs must use their own versioned contracts. `workers/generation/Containerfile`
+`generation_adapter` (currently `java-junit-v1`). The root `.dockerignore` sends
+only the required build inputs, excluding local state, credentials, Git history
+and virtualenvs.
 
 After separately permitted setup, model mode requires:
 
@@ -183,7 +194,7 @@ Each phase has a durable identity and retained inputs/outputs. The run pauses as
 or restart; review metadata cannot mutate their input hashes or become model
 context. No later phase/test is dispatched before its checkpoint approval.
 
-`POST /development/test-generation-runs/{runID}/reviews` accepts
+`POST /test-generation-runs/{runID}/reviews` accepts
 `expected_revision`, `decision_id`, `checkpoint_id`, `stage`, `artifact_ref`,
 `action` (`approve`/`reject`), and nonempty `rationale`. Code approval additionally
 requires independently supplied `expected_test_ids`. The handler retains the

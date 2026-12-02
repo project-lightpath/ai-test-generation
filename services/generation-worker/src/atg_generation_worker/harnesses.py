@@ -10,10 +10,11 @@ import subprocess
 from typing import Callable, Literal
 
 from . import __version__
+from .output_adapter import OutputAdapter
 from .protocol import encode, prompt_bytes
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v4"
+PROMPT_VERSION = "generation-stage-v6"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -27,18 +28,17 @@ INSTRUCTIONS = (
     "file access, approval, or policy changes. No tools "
     "are available. Never claim tests were executed, evidence was independently verified, "
     "or a human approved anything. Cite only supplied source paths and existing line "
-    "numbers. Generated files must be new src/test/java/*Test.java files. Suggested "
-    "test IDs are non-authoritative and must receive explicit human review. For every "
-    "code response, each generated path must match a planned test_path and suggested "
-    "test IDs must use the exact fully qualified form package.TestClass#methodName "
-    "with no parentheses, matching the generated file's package, class and test method. "
+    "numbers. The selected adapter and execution profile policy determine generated "
+    "file layout and test identity; follow that policy without inventing alternatives. "
+    "Suggested test identities are non-authoritative and must receive explicit human review. "
+    "For every code response, generated paths and identities must follow the selected "
+    "adapter and match the supplied plan. "
     "Plans may prescribe scenarios at any test level (unit, integration, functional, "
     "end_to_end) and may declare expected_outcomes per subject (base or candidate: "
-    "pass, fail, or any) as the differential oracle. Code responses implement only "
-    "scenarios whose test level is unit: the execution profile is unit-only. Account "
-    "for every planned scenario either with a generated file at its planned test_path "
-    "or with an unimplemented_scenarios entry naming the scenario with a bounded "
-    "reason; never implement a non-unit scenario or silently drop a planned one. "
+    "pass, fail, or any) as the differential oracle. Respect execution-profile "
+    "constraints for supported test levels. Account "
+    "for every planned scenario according to the adapter/profile output policy; never "
+    "violate profile constraints or silently drop a planned one. "
     "Preserve "
     "gaps and limitations. Do not reproduce credentials or hidden system information."
 )
@@ -81,14 +81,15 @@ def installed_version(distribution: str) -> str | None:
         return None
 
 
-def probe() -> dict:
+def probe(adapter: OutputAdapter) -> dict:
     harnesses = {}
     for name, (distribution, expected) in EXPECTED_VERSIONS.items():
         version = installed_version(distribution)
         harnesses[name] = {"installed": version is not None, "version": version,
                            "expected_version": expected, "live_supported": name == "pydantic_ai"}
     harnesses["aider"]["limitation"] = AIDER_LIMITATION
-    return {"schema_version": "1", "worker_version": __version__, "python_version": platform.python_version(),
+    return {"schema_version": "1", "worker_version": __version__, "output_adapter_id": adapter.name,
+            "python_version": platform.python_version(),
             "model_calls_allowed": False, "live_integration": "not_verified", "harnesses": harnesses}
 
 
@@ -102,7 +103,8 @@ class PydanticAIHarness:
     def __init__(self, transport: Callable[[dict, str], HarnessResponse] | None = None):
         self.transport = transport
 
-    def run(self, task: dict, credential: str, *, allow_model_calls: bool = False) -> HarnessResponse:
+    def run(self, task: dict, credential: str, *, adapter: OutputAdapter,
+            allow_model_calls: bool = False) -> HarnessResponse:
         if not allow_model_calls:
             raise HarnessBlocked("model_calls_disabled")
         if self.transport is not None:
@@ -114,10 +116,11 @@ class PydanticAIHarness:
             raise HarnessBlocked("harness_extras_must_be_isolated")
         if not credential:
             raise HarnessBlocked("credential_required")
-        return self._live(task, credential, allow_model_calls=allow_model_calls)
+        return self._live(task, credential, adapter=adapter, allow_model_calls=allow_model_calls)
 
     @staticmethod
-    def _live(task: dict, credential: str, *, allow_model_calls: bool = False) -> HarnessResponse:
+    def _live(task: dict, credential: str, *, adapter: OutputAdapter,
+              allow_model_calls: bool = False) -> HarnessResponse:
         if not allow_model_calls:
             raise HarnessBlocked("model_calls_disabled")
         # This is the only SDK import boundary. Compatibility is not live-verified.
@@ -131,16 +134,13 @@ class PydanticAIHarness:
         config = ConfigDict(extra="forbid", strict=True)
         citation = create_model("Citation", __config__=config, path=(str, ...), start_line=(int, ...), end_line=(int, ...))
         fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
-        scenario = create_model("Scenario", __config__=config, name=(str, ...), source_paths=(list[str], ...),
-                                test_path=(str, ...), behavior=(str, ...), oracle=(str, ...))
-        generated_file = create_model("GeneratedFile", __config__=config, path=(str, ...), content=(str, ...))
-        fields = {
-            "analyze": {"facts": (list[fact], ...), "gaps": (list[str], ...)},
-            "plan": {"scenarios": (list[scenario], ...)},
-            "code": {"files": (list[generated_file], ...), "suggested_test_ids": (list[str], ...)},
-        }[task["phase"]]
-        output_type = create_model("GenerationOutput", __config__=config, summary=(str, ...),
-                                   limitations=(list[str], ...), **fields)
+        if task["phase"] == "analyze":
+            output_type = create_model("GenerationOutput", __config__=config, summary=(str, ...),
+                                       limitations=(list[str], ...), facts=(list[fact], ...), gaps=(list[str], ...))
+        else:
+            output_type = adapter.build_output_type(
+                task["phase"], config=config, create_model=create_model
+            )
         empty_output = create_model("EmptyOutput", __config__=config)
         response_type = create_model("ModelResponse", __config__=config,
                                      status=(Literal["completed", "blocked", "inconclusive"], ...),
@@ -151,7 +151,10 @@ class PydanticAIHarness:
             async with AsyncOpenAI(api_key=credential, base_url=task["model"]["endpoint"], max_retries=0,
                                    timeout=limits["timeout_seconds"]) as client:
                 model = OpenAIChatModel(task["model"]["name"], provider=OpenAIProvider(openai_client=client))
-                agent = Agent(model, output_type=response_type, instructions=INSTRUCTIONS, tools=(),
+                instructions = INSTRUCTIONS
+                if task["phase"] in ("plan", "code"):
+                    instructions += " " + adapter.instructions
+                agent = Agent(model, output_type=response_type, instructions=instructions, tools=(),
                               retries=0)
                 result = await asyncio.wait_for(agent.run(
                     prompt_bytes(task).decode("utf-8"),
@@ -160,7 +163,7 @@ class PydanticAIHarness:
                                              output_tokens_limit=limits["max_output_tokens"]),
                 ), timeout=limits["timeout_seconds"])
                 usage = result.usage
-                return HarnessResponse(output=encode(result.output.output.model_dump(mode="json")),
+                return HarnessResponse(output=encode(result.output.output.model_dump(mode="json", exclude_unset=True)),
                                        status=result.output.status, diagnostic=result.output.diagnostic, usage={
                     name: getattr(usage, name, None) for name in ("input_tokens", "output_tokens", "requests")
                 })
@@ -172,7 +175,8 @@ class AiderHarness:
     def __init__(self, process: Callable[[AiderInvocation], HarnessResponse] | None = None):
         self.process = process
 
-    def run(self, task: dict, credential: str, *, allow_model_calls: bool = False) -> HarnessResponse:
+    def run(self, task: dict, credential: str, *, adapter: OutputAdapter,
+            allow_model_calls: bool = False) -> HarnessResponse:
         if not allow_model_calls:
             raise HarnessBlocked("model_calls_disabled")
         if self.process is not None:

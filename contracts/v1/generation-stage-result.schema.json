@@ -366,6 +366,16 @@
               "behavior",
               "oracle"
             ],
+            "dependentRequired": {
+              "test_ids": ["target_symbols", "expected_outcomes"],
+              "target_symbols": ["test_ids"]
+            },
+            "if": {"required": ["test_ids"]},
+            "then": {
+              "properties": {
+                "expected_outcomes": {"required": ["base", "candidate"]}
+              }
+            },
             "properties": {
               "name": {
                 "$ref": "#/$defs/text"
@@ -396,7 +406,32 @@
                   "end_to_end"
                 ]
               },
+              "test_ids": {
+                "description": "Proposed test identities. Each must belong to only one scenario in the plan; workers enforce this across scenarios.",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 128,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
+                }
+              },
+              "target_symbols": {
+                "description": "Fully qualified Java target methods exercised by the scenario, without signatures.",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 128,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+#[A-Za-z_$][A-Za-z0-9_$]*(?![\\s\\S])"
+                }
+              },
               "expected_outcomes": {
+                "description": "With an explicit mapping, each subject expectation applies uniformly and only to this scenario's test_ids. Without one, this is a legacy scenario-level oracle.",
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {

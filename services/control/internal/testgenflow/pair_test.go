@@ -39,8 +39,8 @@ func TestDifferentialOracleMismatchFailsNonDiscriminatingPair(t *testing.T) {
 	}, Succeeded: true}
 	pairRef := putPairArtifact(t, store, mustPairJSON(t, pair))
 	run := Run{RunID: "run-1", Request: Request{ProfileDigest: profileDigest, InputMode: InputModeModelGeneration}, ChangedTestPaths: []string{testPath}, Reviews: []GenerationReview{{Stage: "plan", Action: "approve", Attempt: 1, ArtifactRef: stageRef}}}
-	work := MavenWorkRequest{WorkRequest: WorkRequest{RunID: "run-1", Attempt: 1, TestArtifactDigest: artifactDigest}, Phase: MavenPhaseFocusedTests}
-	result := MavenResult{Succeeded: true, EvidenceRef: pairRef}
+	work := ExecutionRequest{WorkRequest: WorkRequest{RunID: "run-1", Attempt: 1, TestArtifactDigest: artifactDigest}, Phase: ExecutionPhaseFocusedTests}
+	result := ExecutionResult{Succeeded: true, EvidenceRef: pairRef}
 
 	diagnostic, mismatch, err := DifferentialOracleMismatch(context.Background(), store, run, work, result)
 	if err != nil || !mismatch || !strings.Contains(diagnostic, "subject base was declared to fail but passed") || !strings.Contains(diagnostic, "does not discriminate") {
@@ -48,7 +48,7 @@ func TestDifferentialOracleMismatchFailsNonDiscriminatingPair(t *testing.T) {
 	}
 
 	pair.Subjects[0].Succeeded = false
-	discriminating := MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
+	discriminating := ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
 	if _, mismatch, err = DifferentialOracleMismatch(context.Background(), store, run, work, discriminating); err != nil || mismatch {
 		t.Fatalf("discriminating pair was failed against its declared oracle: mismatch=%t err=%v", mismatch, err)
 	}
@@ -62,7 +62,7 @@ func TestDifferentialOracleMismatchFailsNonDiscriminatingPair(t *testing.T) {
 		t.Fatalf("pair without artifact access was failed: mismatch=%t err=%v", mismatch, err)
 	}
 
-	singleSubject := MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, []byte(`{"schema_version":"1","phase":"focused_tests","source_commit":"`+strings.Repeat("c", 40)+`"}`))}
+	singleSubject := ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, []byte(`{"schema_version":"1","phase":"focused_tests","source_commit":"`+strings.Repeat("c", 40)+`"}`))}
 	if _, mismatch, err = DifferentialOracleMismatch(context.Background(), store, run, work, singleSubject); err != nil || mismatch {
 		t.Fatalf("single-subject evidence treated as a conflicting pair: mismatch=%t err=%v", mismatch, err)
 	}
@@ -78,7 +78,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 	testPath := "src/test/java/example/GeneratedTest.java"
 	artifactDigest := digest([]byte("approved tests"))
 	run := Run{RunID: "run-1", Request: Request{ProfileDigest: profileDigest, InputMode: InputModeModelGeneration}, ChangedTestPaths: []string{testPath}}
-	work := MavenWorkRequest{WorkRequest: WorkRequest{RunID: "run-1", Attempt: 1, TestArtifactDigest: artifactDigest}, Phase: MavenPhaseFocusedTests}
+	work := ExecutionRequest{WorkRequest: WorkRequest{RunID: "run-1", Attempt: 1, TestArtifactDigest: artifactDigest}, Phase: ExecutionPhaseFocusedTests}
 
 	planOut := fmt.Sprintf(`{"output":{"scenarios":[{"test_path":%q,"expected_outcomes":{"base":"fail","candidate":"pass"}}]}}`, testPath)
 	planRef := putPairArtifact(t, store, []byte(planOut))
@@ -93,7 +93,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 		"pair wrong phase":       mustPairJSON(t, PairEvidence{Phase: "verify", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			result := MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, evidence)}
+			result := ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, evidence)}
 			diagnostic, mismatch, err := DifferentialOracleMismatch(context.Background(), store, run, work, result)
 			if err != nil || !mismatch || diagnostic == "" {
 				t.Fatalf("unusable pair evidence did not fail closed: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
@@ -142,7 +142,7 @@ func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 	})
 
 	t.Run("store failure is pending not failure", func(t *testing.T) {
-		result := MavenResult{Succeeded: true, EvidenceRef: "sha256:" + strings.Repeat("9", 64)}
+		result := ExecutionResult{Succeeded: true, EvidenceRef: "sha256:" + strings.Repeat("9", 64)}
 		_, mismatch, err := DifferentialOracleMismatch(context.Background(), store, run, work, result)
 		if err == nil || mismatch || !errors.Is(err, ErrWorkPending) {
 			t.Fatalf("missing store artifact must be a pending error, not a verdict: mismatch=%t err=%v", mismatch, err)
@@ -178,8 +178,8 @@ func TestCoordinatorFailsNonDiscriminatingFocusedPairAgainstDeclaredOracle(t *te
 	if _, _, err := repository.CreateRun(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	workers := &fakeTestGenerationWorkers{maven: []MavenResult{{Succeeded: true, EvidenceRef: pairRef}}}
-	coordinator := Coordinator{Repository: repository, Generation: workers, Maven: workers, Artifacts: store, Now: func() time.Time { return run.UpdatedAt }}
+	workers := &fakeTestGenerationWorkers{execution: []ExecutionResult{{Succeeded: true, EvidenceRef: pairRef}}}
+	coordinator := Coordinator{Repository: repository, Generation: workers, Execution: workers, Artifacts: store, Now: func() time.Time { return run.UpdatedAt }}
 	updated, err := coordinator.Advance(context.Background(), run.RunID)
 	if err != nil {
 		t.Fatal(err)
@@ -193,18 +193,18 @@ func TestCoordinatorFailsNonDiscriminatingFocusedPairAgainstDeclaredOracle(t *te
 	if _, _, err := unwired.CreateRun(context.Background(), recreated); err != nil {
 		t.Fatal(err)
 	}
-	workers = &fakeTestGenerationWorkers{maven: []MavenResult{{Succeeded: true, EvidenceRef: pairRef}}}
-	coordinator = Coordinator{Repository: unwired, Generation: workers, Maven: workers, Now: func() time.Time { return recreated.UpdatedAt }}
+	workers = &fakeTestGenerationWorkers{execution: []ExecutionResult{{Succeeded: true, EvidenceRef: pairRef}}}
+	coordinator = Coordinator{Repository: unwired, Generation: workers, Execution: workers, Now: func() time.Time { return recreated.UpdatedAt }}
 	updated, err = coordinator.Advance(context.Background(), recreated.RunID)
 	if err != nil || updated.Stage != StageFinalVerify || updated.Attempts[len(updated.Attempts)-1].Status != AttemptAccepted {
 		t.Fatalf("coordinator without artifact access must not enforce the oracle: stage=%s err=%v", updated.Stage, err)
 	}
 }
 
-func passingPairResult(t *testing.T, store *artifact.FileStore, runID, profileDigest, artifactDigest string) MavenResult {
+func passingPairResult(t *testing.T, store *artifact.FileStore, runID, profileDigest, artifactDigest string) ExecutionResult {
 	t.Helper()
 	pair := PairEvidence{Phase: "focused_tests", RunID: runID, ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []SubjectOutcome{{Subject: "base", Succeeded: true}, {Subject: "candidate", Succeeded: true}}}
-	return MavenResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
+	return ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
 }
 
 func mustPairJSON(t *testing.T, value any) []byte {

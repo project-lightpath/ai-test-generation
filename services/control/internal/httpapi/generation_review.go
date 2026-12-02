@@ -16,9 +16,8 @@ import (
 )
 
 var generationReviewIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$`)
-var generationReviewTestIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*$`)
 
-func ValidDevelopmentReviewer(config TestGenerationDevelopmentConfig) bool {
+func ValidReviewer(config TestGenerationConfig) bool {
 	for _, value := range []string{config.ReviewerID, config.ReviewerRole, config.ReviewAuthorizationRef} {
 		if value == "" || value != strings.TrimSpace(value) || len(value) > 2048 || strings.IndexFunc(value, unicode.IsControl) >= 0 || !utf8.ValidString(value) {
 			return false
@@ -33,9 +32,9 @@ func ValidDevelopmentReviewer(config TestGenerationDevelopmentConfig) bool {
 	return generationReviewIDPattern.MatchString(config.ReviewerID) && (config.ReviewerRole == "developer" || config.ReviewerRole == "reviewer")
 }
 
-func (a *TestGenerationDevelopmentAPI) reviewGeneration(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) reviewGeneration(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -57,41 +56,41 @@ func (a *TestGenerationDevelopmentAPI) reviewGeneration(w http.ResponseWriter, r
 		ExpectedTestIDs  []string `json:"expected_test_ids,omitempty"`
 	}
 	if decodeOneJSON(body, &input) != nil || input.ExpectedRevision == nil || *input.ExpectedRevision < 1 || !generationReviewIDPattern.MatchString(input.DecisionID) || (input.Stage != "plan" && input.Stage != "code") || (input.Action != "approve" && input.Action != "reject") || len(input.ExpectedTestIDs) > 1000 || strings.TrimSpace(input.Rationale) == "" || len(input.Rationale) > 2048 || strings.IndexFunc(input.Rationale, unicode.IsControl) >= 0 || !utf8.ValidString(input.Rationale) {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_generation_review")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_generation_review")
 		return
 	}
 	ids := slices.Clone(input.ExpectedTestIDs)
 	for _, id := range ids {
-		if len(id) > 1024 || !generationReviewTestIDPattern.MatchString(id) {
-			writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_expected_test_id")
+		if id == "" || len(id) > 1024 || strings.TrimSpace(id) != id || !utf8.ValidString(id) || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+			writeTestGenerationError(w, http.StatusBadRequest, "invalid_expected_test_id")
 			return
 		}
 	}
 	slices.Sort(ids)
 	if len(slices.Compact(slices.Clone(ids))) != len(ids) {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "duplicate_expected_test_id")
+		writeTestGenerationError(w, http.StatusBadRequest, "duplicate_expected_test_id")
 		return
 	}
 	if input.Stage != "code" || input.Action != "approve" {
 		if len(ids) != 0 {
-			writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "test_inventory_requires_code_approval")
+			writeTestGenerationError(w, http.StatusBadRequest, "test_inventory_requires_code_approval")
 			return
 		}
 	} else if len(ids) == 0 {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "independent_test_inventory_required")
+		writeTestGenerationError(w, http.StatusBadRequest, "independent_test_inventory_required")
 		return
 	}
 	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
 	if err != nil {
 		if errors.Is(err, testgenflow.ErrRunNotFound) {
-			writeTestGenerationDevelopmentError(w, http.StatusNotFound, "run_not_found")
+			writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
 		} else {
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		}
 		return
 	}
 	if run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.ProfileDigest != a.Config.ProfileDigest || run.Request.Generation.PolicyDigest != a.Config.GenerationPolicyDigest {
-		writeTestGenerationDevelopmentError(w, http.StatusConflict, "generation_policy_not_active")
+		writeTestGenerationError(w, http.StatusConflict, "generation_policy_not_active")
 		return
 	}
 	decision := testgenflow.GenerationReview{
@@ -111,23 +110,23 @@ func (a *TestGenerationDevelopmentAPI) reviewGeneration(w http.ResponseWriter, r
 		decision.DecidedAt = previous.DecidedAt
 		decision.ApprovedTestArtifactDigest = previous.ApprovedTestArtifactDigest
 		if decision.CheckpointID != previous.CheckpointID || decision.Stage != previous.Stage || decision.ArtifactRef != previous.ArtifactRef || decision.Action != previous.Action || decision.ReviewerID != previous.ReviewerID || decision.ReviewerRole != previous.ReviewerRole || decision.AuthorizationRef != previous.AuthorizationRef || decision.Rationale != previous.Rationale || !slices.Equal(decision.ExpectedTestIDs, previous.ExpectedTestIDs) {
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "review_decision_conflict")
+			writeTestGenerationError(w, http.StatusConflict, "review_decision_conflict")
 			return
 		}
 	} else {
 		if run.Checkpoint == nil || run.Status != testgenflow.StatusWaitingReview || run.Checkpoint.ID != input.CheckpointID || run.Checkpoint.Stage != input.Stage || run.Checkpoint.ArtifactRef != input.ArtifactRef {
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "checkpoint_not_current")
+			writeTestGenerationError(w, http.StatusConflict, "checkpoint_not_current")
 			return
 		}
 		decision.Attempt = run.Checkpoint.Attempt
 		if run.Revision != *input.ExpectedRevision || !decision.DecidedAt.Before(run.Checkpoint.ExpiresAt) {
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "review_conflict_or_expired")
+			writeTestGenerationError(w, http.StatusConflict, "review_conflict_or_expired")
 			return
 		}
 		if input.Stage == "code" && input.Action == "approve" {
 			decision.ApprovedTestArtifactDigest, err = a.ApproveGeneratedCode(r.Context(), input.ArtifactRef, ids)
 			if err != nil {
-				writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "code_candidate_or_test_inventory_invalid")
+				writeTestGenerationError(w, http.StatusBadRequest, "code_candidate_or_test_inventory_invalid")
 				return
 			}
 		}
@@ -139,18 +138,18 @@ func (a *TestGenerationDevelopmentAPI) reviewGeneration(w http.ResponseWriter, r
 	})
 	if err != nil {
 		if errors.Is(err, testgenflow.ErrRevisionConflict) || errors.Is(err, testgenflow.ErrEventConflict) || errors.Is(err, testgenflow.ErrInvalidEvent) || errors.Is(err, testgenflow.ErrInvalidTransition) {
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "review_conflict_or_expired")
+			writeTestGenerationError(w, http.StatusConflict, "review_conflict_or_expired")
 		} else {
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "review_persistence_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "review_persistence_unavailable")
 		}
 		return
 	}
-	writeTestGenerationDevelopmentResponse(w, http.StatusAccepted, updated)
+	writeTestGenerationResponse(w, http.StatusAccepted, updated)
 }
 
-func (a *TestGenerationDevelopmentAPI) reconcileGeneration(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) reconcileGeneration(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -165,7 +164,7 @@ func (a *TestGenerationDevelopmentAPI) reconcileGeneration(w http.ResponseWriter
 		ExpectedRevision *int64 `json:"expected_revision"`
 	}
 	if decodeOneJSON(body, &input) != nil || input.ExpectedRevision == nil || *input.ExpectedRevision < 1 {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_generation_reconciliation")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_generation_reconciliation")
 		return
 	}
 	updated, err := a.ReconcileGeneration(r.Context(), r.PathValue("runID"), *input.ExpectedRevision)
@@ -173,11 +172,11 @@ func (a *TestGenerationDevelopmentAPI) reconcileGeneration(w http.ResponseWriter
 		var failure *testgenflow.WorkerFailure
 		switch {
 		case errors.Is(err, testgenflow.ErrRevisionConflict), errors.Is(err, testgenflow.ErrFlowClaimLost):
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "generation_reconciliation_conflict")
+			writeTestGenerationError(w, http.StatusConflict, "generation_reconciliation_conflict")
 		case errors.Is(err, testgenflow.ErrInvalidTransition):
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "generation_reconciliation_not_applicable")
+			writeTestGenerationError(w, http.StatusConflict, "generation_reconciliation_not_applicable")
 		case errors.Is(err, testgenflow.ErrOperationConflict):
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "generation_reconciliation_operation_conflict")
+			writeTestGenerationError(w, http.StatusConflict, "generation_reconciliation_operation_conflict")
 		case errors.As(err, &failure) && failure.OutcomeUnknown:
 			code := "generation_reconciliation_worker_unconfirmed"
 			switch failure.Diagnostic {
@@ -190,11 +189,11 @@ func (a *TestGenerationDevelopmentAPI) reconcileGeneration(w http.ResponseWriter
 			case "completed generation receipt cannot be reconciled":
 				code = "generation_reconciliation_receipt_invalid"
 			}
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, code)
+			writeTestGenerationError(w, http.StatusConflict, code)
 		default:
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "generation_reconciliation_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "generation_reconciliation_unavailable")
 		}
 		return
 	}
-	writeTestGenerationDevelopmentResponse(w, http.StatusAccepted, updated)
+	writeTestGenerationResponse(w, http.StatusAccepted, updated)
 }

@@ -1,4 +1,4 @@
-package localservice
+package application
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -21,14 +22,66 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
-	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
-const generationFixturePath = "src/test/java/example/GeneratedTest.java"
+const generationFixturePath = "tests/generated/behavior.test"
+
+type generationTestFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+type generationTestArtifact struct {
+	SchemaVersion string               `json:"schema_version"`
+	Files         []generationTestFile `json:"files"`
+	TestIDs       []string             `json:"test_ids"`
+}
+
+func (a generationTestArtifact) PatchContent() []byte {
+	var patch strings.Builder
+	for _, file := range a.Files {
+		patch.WriteString(file.Path)
+		patch.WriteByte('\n')
+		patch.WriteString(file.Content)
+	}
+	return []byte(patch.String())
+}
+
+func decodeGenerationTestArtifact(raw []byte) (generationTestArtifact, error) {
+	var candidate generationTestArtifact
+	if err := json.Unmarshal(raw, &candidate); err != nil || candidate.SchemaVersion != "1" || len(candidate.Files) == 0 || len(candidate.TestIDs) == 0 {
+		return generationTestArtifact{}, errors.New("invalid generic generated-test artifact")
+	}
+	seenPaths, seenIDs := map[string]struct{}{}, map[string]struct{}{}
+	for _, file := range candidate.Files {
+		if file.Path == "" || path.IsAbs(file.Path) || path.Clean(file.Path) != file.Path || strings.Contains(file.Path, "\\") || strings.Contains(file.Path, "..") || file.Content == "" {
+			return generationTestArtifact{}, errors.New("invalid generic generated-test file")
+		}
+		if _, duplicate := seenPaths[file.Path]; duplicate {
+			return generationTestArtifact{}, errors.New("duplicate generated-test file")
+		}
+		seenPaths[file.Path] = struct{}{}
+	}
+	for _, id := range candidate.TestIDs {
+		if id == "" || len(id) > 1024 || strings.TrimSpace(id) != id || strings.IndexFunc(id, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return generationTestArtifact{}, errors.New("invalid generic test identity")
+		}
+		if _, duplicate := seenIDs[id]; duplicate {
+			return generationTestArtifact{}, errors.New("duplicate test identity")
+		}
+		seenIDs[id] = struct{}{}
+	}
+	return candidate, nil
+}
+
+func validateGenerationTestArtifact(raw []byte) error {
+	_, err := decodeGenerationTestArtifact(raw)
+	return err
+}
 
 // These tests use real domain transitions and CAS bytes, but no runtime workers,
-// database, HTTP listener, model SDK, source checkout, or Maven process.
+// database, HTTP listener, model SDK, source checkout, or execution process.
 func TestAutomaticReviewGateApprovesCheckpointsWithAttribution(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
 	h.config.API.ReviewGateMode = "automatic"
@@ -46,10 +99,10 @@ func TestAutomaticReviewGateApprovesCheckpointsWithAttribution(t *testing.T) {
 			t.Fatalf("automatic decision lost attribution or mode marker: %#v", review)
 		}
 	}
-	if !slices.Equal(completed.Reviews[1].ExpectedTestIDs, []string{"example.GeneratedTest#modelSuggested"}) || completed.Reviews[1].ApprovedTestArtifactDigest == "" {
+	if !slices.Equal(completed.Reviews[1].ExpectedTestIDs, []string{"test:generated/model-suggested"}) || completed.Reviews[1].ApprovedTestArtifactDigest == "" {
 		t.Fatalf("automatic code approval lost the model-suggested inventory or approved artifact: %#v", completed.Reviews[1])
 	}
-	if !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code"}) || !slices.Equal(h.worker.phases(), []testgenflow.MavenPhase{testgenflow.MavenPhasePackage, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFinalVerify}) {
+	if !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("automatic gate changed the staged phase order: model=%v worker=%v", h.model.phases(), h.worker.phases())
 	}
 }
@@ -58,8 +111,8 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	h := newGenerationServiceFixture(t, true)
 	initial := h.create(t)
 	plan := h.checkpoint(t, "plan")
-	if plan.AttemptCount() != 1 || plan.TestsAdded != 0 || !slices.Equal(h.model.phases(), []string{"analyze", "plan"}) || !slices.Equal(h.worker.phases(), []testgenflow.MavenPhase{testgenflow.MavenPhasePackage}) {
-		t.Fatalf("plan checkpoint executed unapproved work: run=%#v model=%v Maven=%v", plan, h.model.phases(), h.worker.phases())
+	if plan.AttemptCount() != 1 || plan.TestsAdded != 0 || !slices.Equal(h.model.phases(), []string{"analyze", "plan"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage}) {
+		t.Fatalf("plan checkpoint executed unapproved work: run=%#v model=%v execution=%v", plan, h.model.phases(), h.worker.phases())
 	}
 	if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil {
 		t.Fatalf("pending plan review should not advance: %t %v", worked, err)
@@ -67,8 +120,8 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	h.service = h.restart(t)
 	h.review(t, plan, "approve", nil)
 	code := h.checkpoint(t, "code")
-	if !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code"}) || len(h.worker.materialized) != 0 || len(h.worker.maven) != 1 {
-		t.Fatalf("restart reran phases or code preceded approval: phases=%v materialized=%v Maven=%v", h.model.phases(), h.worker.materialized, h.worker.phases())
+	if !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code"}) || len(h.worker.materialized) != 0 || len(h.worker.executions) != 1 {
+		t.Fatalf("restart reran phases or code preceded approval: phases=%v materialized=%v execution=%v", h.model.phases(), h.worker.materialized, h.worker.phases())
 	}
 	if code.Checkpoint.ID == plan.Checkpoint.ID || code.Checkpoint.ArtifactRef == plan.Checkpoint.ArtifactRef || code.TestsAdded != 0 {
 		t.Fatalf("code checkpoint lost independent scope: %#v", code)
@@ -90,17 +143,17 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	if response.Code != http.StatusBadRequest || len(h.worker.materialized) != 0 || h.run(t).Revision != code.Revision {
 		t.Fatalf("missing human inventory admitted candidate: %d %s", response.Code, response.Body.String())
 	}
-	if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || len(h.worker.maven) != 1 {
+	if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || len(h.worker.executions) != 1 {
 		t.Fatalf("unreviewed code dispatched focused tests: %t %v", worked, err)
 	}
-	ids := []string{"example.GeneratedTest#humanSelected"}
+	ids := []string{"test:generated/human-selected"}
 	approved := h.review(t, code, "approve", ids)
 	if len(approved.Reviews) != 2 || !slices.Equal(approved.Reviews[1].ExpectedTestIDs, ids) || approved.Reviews[1].ApprovedTestArtifactDigest == "" {
 		t.Fatalf("code review lacks independent retained inventory: %#v", approved.Reviews)
 	}
 	raw := h.get(t, approved.Reviews[1].ApprovedTestArtifactDigest)
-	candidate, err := localworker.DecodeTestArtifact(raw)
-	if err != nil || !slices.Equal(candidate.ExpectedTestIDs, ids) || len(candidate.Files) != 1 || candidate.Files[0].Path != generationFixturePath {
+	candidate, err := decodeGenerationTestArtifact(raw)
+	if err != nil || !slices.Equal(candidate.TestIDs, ids) || len(candidate.Files) != 1 || candidate.Files[0].Path != generationFixturePath {
 		t.Fatalf("review did not retain canonical human-approved artifact: %#v %v", candidate, err)
 	}
 	h.service = h.restart(t)
@@ -108,7 +161,7 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	if completed.RunID != initial.RunID || completed.Status != testgenflow.StatusCompleted || completed.Stage != testgenflow.StageDone || completed.TestsAdded != 1 || completed.PRURL != "" || completed.ResultArtifactRef == "" || completed.TestArtifactDigest != approved.Reviews[1].ApprovedTestArtifactDigest {
 		t.Fatalf("reviewed patch-only result = %#v", completed)
 	}
-	if !bytes.Equal(h.get(t, completed.PatchDigest), candidate.PatchContent()) || len(h.worker.materialized) != 1 || h.worker.sourceCalls != 1 || !slices.Equal(h.worker.phases(), []testgenflow.MavenPhase{testgenflow.MavenPhasePackage, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFinalVerify}) {
+	if !bytes.Equal(h.get(t, completed.PatchDigest), candidate.PatchContent()) || len(h.worker.materialized) != 1 || h.worker.sourceCalls != 1 || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("candidate, source, or execution bindings changed: worker=%#v", h.worker)
 	}
 	h.assertManifest(t, completed, 2, 1)
@@ -129,8 +182,8 @@ func TestGenerationServiceRejectsWithoutGeneratingOrExecutingLaterStages(t *test
 			if rejected.Status != testgenflow.StatusRejected || rejected.TestsAdded != 0 || rejected.ResultArtifactRef != "" {
 				t.Fatalf("rejection became a passing result: %#v", rejected)
 			}
-			if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || !slices.Equal(before, h.model.phases()) || len(h.worker.maven) != 1 || len(h.worker.materialized) != 0 {
-				t.Fatalf("rejected run dispatched work: %t %v model=%v Maven=%v", worked, err, h.model.phases(), h.worker.phases())
+			if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || !slices.Equal(before, h.model.phases()) || len(h.worker.executions) != 1 || len(h.worker.materialized) != 0 {
+				t.Fatalf("rejected run dispatched work: %t %v model=%v execution=%v", worked, err, h.model.phases(), h.worker.phases())
 			}
 			if stage == "plan" && !slices.Equal(before, []string{"analyze", "plan"}) {
 				t.Fatalf("code ran before rejected plan approval: %v", before)
@@ -139,7 +192,7 @@ func TestGenerationServiceRejectsWithoutGeneratingOrExecutingLaterStages(t *test
 	}
 }
 
-func TestGenerationServicePreservesStatedUncertaintyWithoutLaterModelOrMavenWork(t *testing.T) {
+func TestGenerationServicePreservesStatedUncertaintyWithoutLaterModelOrexecutionWork(t *testing.T) {
 	for _, phase := range []string{"analyze", "plan", "code"} {
 		for _, status := range []string{"blocked", "inconclusive"} {
 			t.Run(phase+"/"+status, func(t *testing.T) {
@@ -151,8 +204,8 @@ func TestGenerationServicePreservesStatedUncertaintyWithoutLaterModelOrMavenWork
 				}
 				run := h.terminal(t)
 				wantPhases := map[string][]string{"analyze": {"analyze"}, "plan": {"analyze", "plan"}, "code": {"analyze", "plan", "code"}}[phase]
-				if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != status || run.EvidenceRef == "" || run.LastError == "" || run.TestsAdded != 0 || run.ResultArtifactRef != "" || !slices.Equal(h.model.phases(), wantPhases) || len(h.worker.maven) != 1 || len(h.worker.materialized) != 0 {
-					t.Fatalf("uncertainty converted to usable tests: run=%#v phases=%v Maven=%v", run, h.model.phases(), h.worker.phases())
+				if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != status || run.EvidenceRef == "" || run.LastError == "" || run.TestsAdded != 0 || run.ResultArtifactRef != "" || !slices.Equal(h.model.phases(), wantPhases) || len(h.worker.executions) != 1 || len(h.worker.materialized) != 0 {
+					t.Fatalf("uncertainty converted to usable tests: run=%#v phases=%v execution=%v", run, h.model.phases(), h.worker.phases())
 				}
 				var evidence map[string]any
 				if err := json.Unmarshal(h.get(t, run.EvidenceRef), &evidence); err != nil || evidence["synthetic"] != true || evidence["status"] != status {
@@ -181,7 +234,7 @@ func TestGenerationServiceRetriesOnlyProtocolValidationFailureWithCitationFeedba
 	if analyze[0].Work.IdempotencyKey == analyze[1].Work.IdempotencyKey || !strings.Contains(analyze[1].Work.IdempotencyKey, ":protocol-retry:1") {
 		t.Fatalf("retry did not use a distinct deterministic operation key: %q %q", analyze[0].Work.IdempotencyKey, analyze[1].Work.IdempotencyKey)
 	}
-	for _, want := range []string{"invalid_citation", "src/main/java/example/Missing.java", "src/main/java/example/Service.java", "Retained evidence:"} {
+	for _, want := range []string{"invalid_citation", "src/services/Missing.source", "src/services/Service.source", "Retained evidence:"} {
 		if !strings.Contains(analyze[1].Work.RepairFeedback, want) {
 			t.Fatalf("retry feedback lost %q: %s", want, analyze[1].Work.RepairFeedback)
 		}
@@ -191,7 +244,7 @@ func TestGenerationServiceRetriesOnlyProtocolValidationFailureWithCitationFeedba
 	}
 	h.review(t, plan, "approve", nil)
 	code := h.checkpoint(t, "code")
-	h.review(t, code, "approve", []string{"example.GeneratedTest#humanSelected"})
+	h.review(t, code, "approve", []string{"test:generated/human-selected"})
 	completed := h.terminal(t)
 	if completed.Status != testgenflow.StatusCompleted || completed.TestsAdded != 1 {
 		t.Fatalf("run did not continue after protocol retry: %#v", completed)
@@ -226,7 +279,7 @@ func TestGenerationServiceDisabledGateMakesZeroReadinessOrStageCalls(t *testing.
 	if service, err := New(h.config); service != nil || !errors.Is(err, agentworker.ErrExternalOperationsDisabled) {
 		t.Fatalf("closed gate admitted a model service: %#v %v", service, err)
 	}
-	if h.model.readyCalls != 0 || len(h.model.calls) != 0 || h.worker.readyCalls != 0 || h.worker.sourceCalls != 0 || len(h.worker.maven) != 0 || h.repository.modelClaims != 0 || len(h.repository.runs) != 0 {
+	if h.model.readyCalls != 0 || len(h.model.calls) != 0 || h.worker.readyCalls != 0 || h.worker.sourceCalls != 0 || len(h.worker.executions) != 0 || h.repository.modelClaims != 0 || len(h.repository.runs) != 0 {
 		t.Fatalf("closed gate invoked a port or claimed work: model=%#v worker=%#v", h.model, h.worker)
 	}
 }
@@ -239,7 +292,7 @@ func TestGenerationServiceLongUncertaintyDiagnosticsKeepOutcomeAndEvidence(t *te
 				h.model.status["analyze"], h.model.diagnostic = status, diagnostic
 				h.create(t)
 				run := h.terminal(t)
-				if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != status || run.EvidenceRef == "" || len(run.LastError) > 1024 || !utf8.ValidString(run.LastError) || len(h.model.calls) != 1 || len(h.worker.maven) != 1 {
+				if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != status || run.EvidenceRef == "" || len(run.LastError) > 1024 || !utf8.ValidString(run.LastError) || len(h.model.calls) != 1 || len(h.worker.executions) != 1 {
 					t.Fatalf("long uncertainty lost meaning: %#v", run)
 				}
 				var retained map[string]any
@@ -367,12 +420,12 @@ func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission
 	if providerRequests() != 2 {
 		t.Fatalf("unexpected number of initial model requests: %#v", h.model.calls)
 	}
-	stale := h.request(http.MethodPost, "/development/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision - 1})
+	stale := h.request(http.MethodPost, "/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision - 1})
 	if stale.Code != http.StatusConflict || !reflect.DeepEqual(h.run(t), unknown) || providerRequests() != 2 {
 		t.Fatalf("stale recovery changed run or contacted model: %d %s", stale.Code, stale.Body.String())
 	}
-	response := h.request(http.MethodPost, "/development/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision})
-	var recovered httpapi.TestGenerationDevelopmentResponse
+	response := h.request(http.MethodPost, "/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision})
+	var recovered httpapi.TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &recovered); err != nil || response.Code != http.StatusAccepted {
 		t.Fatalf("reconcile completed Plan: %d %s %v", response.Code, response.Body.String(), err)
 	}
@@ -383,79 +436,12 @@ func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission
 	if operation := h.operation(t, key); operation.State != "completed" {
 		t.Fatalf("recovered operation was not durably completed: %#v", operation)
 	}
-	if providerRequests() != 2 || len(h.model.calls) != 3 || !h.model.calls[2].RecoveryOnly || !h.model.calls[2].Work.ReconcileOnly || len(h.worker.maven) != 1 {
-		t.Fatalf("recovery resubmitted generation or launched later execution: calls=%#v Maven=%v", h.model.calls, h.worker.phases())
+	if providerRequests() != 2 || len(h.model.calls) != 3 || !h.model.calls[2].RecoveryOnly || !h.model.calls[2].Work.ReconcileOnly || len(h.worker.executions) != 1 {
+		t.Fatalf("recovery resubmitted generation or launched later execution: calls=%#v execution=%v", h.model.calls, h.worker.phases())
 	}
 	approved := h.review(t, checkpoint, "approve", nil)
 	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 1 {
 		t.Fatalf("recovered Plan did not enter normal human review flow: %#v", approved)
-	}
-}
-
-func putRepairArtifact(t *testing.T, store *artifact.FileStore, data []byte) string {
-	t.Helper()
-	ref, err := store.Put(context.Background(), data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ref.Digest
-}
-
-func mustMarshal(t *testing.T, value any) []byte {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
-func differentialOperationsFixture(t *testing.T) (*operations, *generationMemoryRepository, *artifact.FileStore) {
-	t.Helper()
-	store, err := artifact.NewFileStore(t.TempDir(), 32<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	repo := &generationMemoryRepository{runs: map[string]testgenflow.Run{}, events: map[string]map[string]string{}, operations: map[string]map[string]testgenflow.Operation{}, claims: map[string]testgenflow.FlowClaim{}}
-	service := &Service{config: Config{Repository: repo, Artifacts: store, MaxTestArtifactBytes: 1 << 20}}
-	return &operations{service: service}, repo, store
-}
-
-func TestPairRepairFeedbackBindsSubjectsAndIncludesOutcomes(t *testing.T) {
-	o, repo, store := differentialOperationsFixture(t)
-	profileDigest := "sha256:" + strings.Repeat("a", 64)
-	baseCommit, candidateCommit := strings.Repeat("c", 40), strings.Repeat("d", 40)
-	candidateJSON := `{"schema_version":"1","files":[{"path":"src/test/java/example/CveTest.java","content":"package example;\nclass CveTest {}\n"}],"expected_test_ids":["example.CveTest#verifies"]}`
-	artifactDigest := putRepairArtifact(t, store, []byte(candidateJSON))
-	logRef := putRepairArtifact(t, store, []byte("base subject command log tail\n"))
-	baseEvidence := localworker.Evidence{SchemaVersion: "1", Subject: "base", SourceCommit: baseCommit, ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Phase: "focused_tests", Succeeded: true, Artifacts: map[string]string{"command.log": logRef}}
-	candidateEvidence := localworker.Evidence{SchemaVersion: "1", Subject: "candidate", SourceCommit: candidateCommit, ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Phase: "focused_tests", Succeeded: true}
-	baseRef := putRepairArtifact(t, store, mustMarshal(t, baseEvidence))
-	subjectRef := putRepairArtifact(t, store, mustMarshal(t, candidateEvidence))
-	pair := localworker.PairEvidence{SchemaVersion: "1", Phase: "focused_tests", RunID: "run-1", ProfileDigest: profileDigest, TestArtifactDigest: artifactDigest, Subjects: []localworker.SubjectOutcome{
-		{Subject: "base", Commit: baseCommit, Succeeded: true, EvidenceRef: baseRef},
-		{Subject: "candidate", Commit: candidateCommit, Succeeded: true, EvidenceRef: subjectRef},
-	}, Succeeded: true}
-	pairRef := putRepairArtifact(t, store, mustMarshal(t, pair))
-	run := testgenflow.Run{RunID: "run-1", Request: testgenflow.Request{ProfileDigest: profileDigest}, ResolvedCommit: baseCommit, MaxAttempts: 2, Attempts: []testgenflow.GenerationAttempt{{Number: 1, Status: testgenflow.AttemptFailed, TestArtifactDigest: artifactDigest, FocusedTestEvidenceRef: pairRef, LastError: "differential did not match the approved plan oracle"}}}
-	repo.runs["run-1"] = run
-	work := testgenflow.WorkRequest{RunID: "run-1", Attempt: 2}
-
-	feedback, err := o.repairFeedback(context.Background(), run, work)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"did not satisfy the approved oracle", "base@" + baseCommit + ": passed", "candidate@" + candidateCommit + ": passed", artifactDigest, pairRef, "base subject command log tail"} {
-		if !strings.Contains(feedback, want) {
-			t.Fatalf("pair repair feedback lost %q: %s", want, feedback)
-		}
-	}
-
-	tampered := pair
-	tampered.Subjects[0].Commit = candidateCommit
-	if _, err = o.pairRepairFeedback(context.Background(), run, run.Attempts[0], tampered, func(data []byte, n int, tail bool) string { return string(data) }); err == nil || !strings.Contains(err.Error(), "does not bind") {
-		t.Fatalf("tampered subject evidence accepted: %v", err)
 	}
 }
 
@@ -466,24 +452,24 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	firstPlan := h.checkpoint(t, "plan")
 	h.review(t, firstPlan, "approve", nil)
 	firstCode := h.checkpoint(t, "code")
-	h.review(t, firstCode, "approve", []string{"example.GeneratedTest#humanSelected"})
+	h.review(t, firstCode, "approve", []string{"test:generated/human-selected"})
 	secondPlan := h.checkpoint(t, "plan")
-	if secondPlan.Checkpoint.Attempt != 2 || secondPlan.Checkpoint.ID == firstPlan.Checkpoint.ID || secondPlan.Attempts[0].Status != testgenflow.AttemptFailed || len(h.worker.maven) != 2 || !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code", "analyze", "plan"}) {
-		t.Fatalf("repair bypassed fresh plan review or reran baseline: %#v phases=%v Maven=%v", secondPlan, h.model.phases(), h.worker.phases())
+	if secondPlan.Checkpoint.Attempt != 2 || secondPlan.Checkpoint.ID == firstPlan.Checkpoint.ID || secondPlan.Attempts[0].Status != testgenflow.AttemptFailed || len(h.worker.executions) != 2 || !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code", "analyze", "plan"}) {
+		t.Fatalf("repair bypassed fresh plan review or reran baseline: %#v phases=%v execution=%v", secondPlan, h.model.phases(), h.worker.phases())
 	}
 	for _, call := range h.model.calls {
-		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, "synthetic Maven diagnostic") || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
+		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, "synthetic execution diagnostic") || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
 			t.Fatalf("repair lost prior candidate or retained failure feedback: %#v", call)
 		}
 	}
 	h.review(t, secondPlan, "approve", nil)
 	secondCode := h.checkpoint(t, "code")
-	if secondCode.Checkpoint.Attempt != 2 || secondCode.Checkpoint.ID == firstCode.Checkpoint.ID || len(h.worker.maven) != 2 {
+	if secondCode.Checkpoint.Attempt != 2 || secondCode.Checkpoint.ID == firstCode.Checkpoint.ID || len(h.worker.executions) != 2 {
 		t.Fatalf("repair reused code review or dispatched unapproved focus: %#v", secondCode)
 	}
-	h.review(t, secondCode, "approve", []string{"example.GeneratedTest#humanSelected"})
+	h.review(t, secondCode, "approve", []string{"test:generated/human-selected"})
 	completed := h.terminal(t)
-	if completed.Status != testgenflow.StatusCompleted || completed.AttemptCount() != 2 || len(completed.Reviews) != 4 || !slices.Equal(h.worker.phases(), []testgenflow.MavenPhase{testgenflow.MavenPhasePackage, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFinalVerify}) {
+	if completed.Status != testgenflow.StatusCompleted || completed.AttemptCount() != 2 || len(completed.Reviews) != 4 || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("repair failed to complete reviewed attempt: %#v phases=%v", completed, h.worker.phases())
 	}
 	keys := map[string]bool{}
@@ -521,13 +507,13 @@ func TestGenerationServiceMissingPreparedModelJobMakesCancellationUnknown(t *tes
 	if err := h.repository.ReleaseTestGenerationClaim(t.Context(), *claim); err != nil {
 		t.Fatal(err)
 	}
-	response := h.request(http.MethodPost, "/development/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
+	response := h.request(http.MethodPost, "/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("cancel request: %d %s", response.Code, response.Body.String())
 	}
 	h.drive(t)
 	unknown := h.run(t)
-	if unknown.Status != testgenflow.StatusOutcomeUnknown || unknown.EvidenceRef == "" || h.model.cancelCalls != 0 || len(h.worker.maven) != 1 || len(h.model.calls) != 2 || !slices.Equal(h.model.confirmed, []string{key}) {
+	if unknown.Status != testgenflow.StatusOutcomeUnknown || unknown.EvidenceRef == "" || h.model.cancelCalls != 0 || len(h.worker.executions) != 1 || len(h.model.calls) != 2 || !slices.Equal(h.model.confirmed, []string{key}) {
 		t.Fatalf("missing model intent was falsely confirmed cancelled: run=%#v confirmed=%v", unknown, h.model.confirmed)
 	}
 	var partial map[string]any
@@ -598,14 +584,14 @@ func TestGenerationServiceCancellationRequiresBothComponentConfirmations(t *test
 			h.model.unconfirmedCancellation = unconfirmed
 			h.create(t)
 			run := h.checkpoint(t, "plan")
-			response := h.request(http.MethodPost, "/development/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
+			response := h.request(http.MethodPost, "/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
 			if response.Code != http.StatusAccepted {
 				t.Fatalf("cancellation request: %d %s", response.Code, response.Body.String())
 			}
 			h.drive(t)
 			result := h.run(t)
-			if len(h.model.calls) != 2 || len(h.worker.maven) != 1 || h.model.cancelCalls != 1 || h.worker.cancelCalls != 1 {
-				t.Fatalf("cancellation dispatched model/Maven or omitted a component: model=%v Maven=%v", h.model.phases(), h.worker.phases())
+			if len(h.model.calls) != 2 || len(h.worker.executions) != 1 || h.model.cancelCalls != 1 || h.worker.cancelCalls != 1 {
+				t.Fatalf("cancellation dispatched model/execution or omitted a component: model=%v execution=%v", h.model.phases(), h.worker.phases())
 			}
 			h.get(t, h.model.cancelRef)
 			h.get(t, h.worker.cancelRef)
@@ -653,7 +639,7 @@ func TestGenerationServiceCancelsModelDespiteExecutionCancellationErrors(t *test
 			} else {
 				h.worker.cancelError = errors.New("synthetic execution receipt unavailable")
 			}
-			response := h.request(http.MethodPost, "/development/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
+			response := h.request(http.MethodPost, "/test-generation-runs/"+run.RunID+"/cancel", map[string]any{"expected_revision": run.Revision})
 			if response.Code != http.StatusAccepted {
 				t.Fatalf("cancel request: %d %s", response.Code, response.Body.String())
 			}
@@ -692,10 +678,10 @@ func newGenerationServiceFixture(t *testing.T, allow bool) *generationServiceFix
 	model := &generationFakeModel{files: files, policy: artifact.Digest([]byte("synthetic generation policy")), status: map[string]string{}, jobs: map[string]agentworker.StageResult{}}
 	model.sourceEvidence = worker.RunEvidence
 	now := time.Date(2026, 11, 23, 18, 0, 0, 123456000, time.UTC)
-	config := Config{Repository: repo, Artifacts: files, Worker: worker, Generation: model, AllowModelCalls: allow,
+	config := Config{Repository: repo, Artifacts: files, Worker: worker, Generation: model, GenerationAdapter: model, AllowModelCalls: allow,
 		LeaseDuration: time.Minute, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ValidateTestArtifact: func(raw []byte) error { _, err := localworker.DecodeTestArtifact(raw); return err },
-		API:                  httpapi.TestGenerationDevelopmentConfig{BearerToken: strings.Repeat("synthetic-test-token", 2), RepositoryURL: "https://git.example.invalid/synthetic.git", PinnedRevision: strings.Repeat("a", 40), DefaultBaseBranch: "main", Subdirectory: "fixture", ProfileID: "synthetic-java-profile", ProfileVersion: "1.0.0", ProfileDigest: artifact.Digest([]byte("synthetic Java execution profile")), MaxAttempts: 2, InputMode: testgenflow.InputModeModelGeneration, CompletionMode: testgenflow.CompletionModePatchOnly, GenerationPolicyDigest: model.policy, GenerationContextPaths: []string{"pom.xml"}, ReviewerID: "human-fixture-reviewer", ReviewerRole: "reviewer", ReviewAuthorizationRef: "authz:synthetic-test", Now: func() time.Time { return now }}}
+		ValidateTestArtifact: validateGenerationTestArtifact,
+		API:                  httpapi.TestGenerationConfig{BearerToken: strings.Repeat("synthetic-test-token", 2), RepositoryURL: "https://git.example.invalid/synthetic.git", PinnedRevision: strings.Repeat("a", 40), DefaultBaseBranch: "main", Subdirectory: "fixture", ProfileID: "fixture-profile", ProfileVersion: "1.0.0", ProfileDigest: artifact.Digest([]byte("synthetic execution profile")), MaxAttempts: 2, InputMode: testgenflow.InputModeModelGeneration, CompletionMode: testgenflow.CompletionModePatchOnly, GenerationPolicyDigest: model.policy, GenerationContextPaths: []string{"project.config"}, ReviewerID: "human-fixture-reviewer", ReviewerRole: "reviewer", ReviewAuthorizationRef: "authz:synthetic-test", Now: func() time.Time { return now }}}
 	h := &generationServiceFixture{repository: repo, files: files, worker: worker, model: model, config: config}
 	if allow {
 		h.service = h.restart(t)
@@ -723,11 +709,11 @@ func (h *generationServiceFixture) request(method, route string, body any) *http
 }
 func (h *generationServiceFixture) create(t *testing.T) testgenflow.Run {
 	t.Helper()
-	response := h.request(http.MethodPost, "/development/test-generation-runs", map[string]any{"objective": "Synthetically test the stated behavior; do not run any external process."})
+	response := h.request(http.MethodPost, "/test-generation-runs", map[string]any{"objective": "Synthetically test the stated behavior; do not run any external process."})
 	if response.Code != http.StatusCreated {
 		t.Fatalf("create: %d %s", response.Code, response.Body.String())
 	}
-	var result httpapi.TestGenerationDevelopmentResponse
+	var result httpapi.TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +762,7 @@ func (h *generationServiceFixture) terminal(t *testing.T) testgenflow.Run {
 	return testgenflow.Run{}
 }
 func (h *generationServiceFixture) reviewPath(run testgenflow.Run) string {
-	return "/development/test-generation-runs/" + run.RunID + "/reviews"
+	return "/test-generation-runs/" + run.RunID + "/reviews"
 }
 func (h *generationServiceFixture) reviewBody(run testgenflow.Run, action string, ids []string) map[string]any {
 	return map[string]any{"expected_revision": run.Revision, "decision_id": fmt.Sprintf("human-%s-%d", run.Checkpoint.Stage, run.Checkpoint.Attempt), "checkpoint_id": run.Checkpoint.ID, "stage": run.Checkpoint.Stage, "artifact_ref": run.Checkpoint.ArtifactRef, "action": action, "rationale": "Independent synthetic human review, not a model authorization.", "expected_test_ids": ids}
@@ -833,7 +819,7 @@ func (h *generationServiceFixture) assertManifest(t *testing.T, run testgenflow.
 	phases := map[string]bool{}
 	for _, op := range manifest.Operations {
 		switch op.Kind {
-		case "source", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "maven:package", "maven:focused_tests", "maven:verify":
+		case "source", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "execution:package", "execution:focused_tests", "execution:verify":
 		default:
 			t.Fatalf("unexpected operation, including any SCM operation, in patch-only result: %#v", op)
 		}
@@ -848,8 +834,8 @@ func (h *generationServiceFixture) assertManifest(t *testing.T, run testgenflow.
 			}
 			h.get(t, phase.ArtifactRef)
 		}
-		if strings.HasPrefix(op.Kind, "maven:") {
-			var result testgenflow.MavenResult
+		if strings.HasPrefix(op.Kind, "execution:") {
+			var result testgenflow.ExecutionResult
 			if err := json.Unmarshal(op.Result, &result); err != nil {
 				t.Fatal(err)
 			}
@@ -857,12 +843,12 @@ func (h *generationServiceFixture) assertManifest(t *testing.T, run testgenflow.
 				Synthetic bool   `json:"synthetic"`
 				Component string `json:"component"`
 			}
-			if err := json.Unmarshal(h.get(t, result.EvidenceRef), &fake); err != nil || !fake.Synthetic || fake.Component != "fake_maven" {
-				t.Fatalf("Maven evidence is not retained explicit fake evidence: %#v %v", fake, err)
+			if err := json.Unmarshal(h.get(t, result.EvidenceRef), &fake); err != nil || !fake.Synthetic || fake.Component != "fake_execution" {
+				t.Fatalf("execution evidence is not retained explicit fake evidence: %#v %v", fake, err)
 			}
 		}
 	}
-	for _, kind := range []string{"source", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "maven:package", "maven:focused_tests", "maven:verify"} {
+	for _, kind := range []string{"source", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "execution:package", "execution:focused_tests", "execution:verify"} {
 		if !phases[kind] {
 			t.Fatalf("root manifest missing %s", kind)
 		}
@@ -1137,7 +1123,7 @@ type generationFakeExecution struct {
 	readyCalls, sourceCalls, focusedFailures int
 	sourceRunIDs                             []string
 	sourceEvidence                           string
-	maven                                    []testgenflow.MavenWorkRequest
+	executions                                    []testgenflow.ExecutionRequest
 	materialized                             []testgenflow.WorkRequest
 	cancelCalls, cleanupCalls                int
 	cancelRef                                string
@@ -1154,11 +1140,11 @@ func (w *generationFakeExecution) ResolveSource(ctx context.Context, work testge
 }
 func (w *generationFakeExecution) PrepareTestArtifact(ctx context.Context, work testgenflow.WorkRequest) (testgenflow.GenerationResult, error) {
 	w.materialized = append(w.materialized, generationClone(work))
-	raw, err := w.files.Get(ctx, work.TestArtifactDigest, localworker.MaxTestArtifactBytes)
+	raw, err := w.files.Get(ctx, work.TestArtifactDigest, 1<<20)
 	if err != nil {
 		return testgenflow.GenerationResult{}, err
 	}
-	candidate, err := localworker.DecodeTestArtifact(raw)
+	candidate, err := decodeGenerationTestArtifact(raw)
 	if err != nil {
 		return testgenflow.GenerationResult{}, err
 	}
@@ -1175,19 +1161,19 @@ func (w *generationFakeExecution) PrepareTestArtifact(ctx context.Context, work 
 	}
 	return testgenflow.GenerationResult{ChangedTestPaths: paths, TestArtifactDigest: work.TestArtifactDigest, PatchDigest: patch.Digest}, nil
 }
-func (w *generationFakeExecution) RunMaven(ctx context.Context, work testgenflow.MavenWorkRequest) (testgenflow.MavenResult, error) {
-	w.maven = append(w.maven, generationClone(work))
+func (w *generationFakeExecution) RunExecution(ctx context.Context, work testgenflow.ExecutionRequest) (testgenflow.ExecutionResult, error) {
+	w.executions = append(w.executions, generationClone(work))
 	succeeded := true
-	if work.Phase == testgenflow.MavenPhaseFocusedTests && w.focusedFailures > 0 {
+	if work.Phase == testgenflow.ExecutionPhaseFocusedTests && w.focusedFailures > 0 {
 		succeeded = false
 		w.focusedFailures--
 	}
-	log, err := w.files.Put(ctx, []byte("synthetic Maven diagnostic for an explicit in-memory fixture\n"))
+	log, err := w.files.Put(ctx, []byte("synthetic execution diagnostic for an explicit in-memory fixture\n"))
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	ref, err := generationPut(ctx, w.files, map[string]any{
-		"synthetic": true, "component": "fake_maven", "run_id": work.RunID, "phase": work.Phase, "attempt": work.Attempt, "succeeded": succeeded,
+		"synthetic": true, "component": "fake_execution", "run_id": work.RunID, "phase": work.Phase, "attempt": work.Attempt, "succeeded": succeeded,
 		"source_commit": work.ResolvedCommit, "profile_digest": work.Request.ProfileDigest, "test_artifact_digest": work.TestArtifactDigest,
 		"partial": false, "artifacts": map[string]string{"command.log": log.Digest},
 	})
@@ -1195,7 +1181,7 @@ func (w *generationFakeExecution) RunMaven(ctx context.Context, work testgenflow
 	if !succeeded {
 		diagnostic = "synthetic focused failure with retained fake evidence"
 	}
-	return testgenflow.MavenResult{Succeeded: succeeded, EvidenceRef: ref, Diagnostic: diagnostic}, err
+	return testgenflow.ExecutionResult{Succeeded: succeeded, EvidenceRef: ref, Diagnostic: diagnostic}, err
 }
 func (w *generationFakeExecution) RunEvidence(context.Context, string) ([]string, error) {
 	if w.sourceEvidence == "" {
@@ -1220,9 +1206,9 @@ func (w *generationFakeExecution) CancelRun(ctx context.Context, runID string) (
 	w.cancelRef = ref
 	return ref, err
 }
-func (w *generationFakeExecution) phases() []testgenflow.MavenPhase {
-	result := []testgenflow.MavenPhase{}
-	for _, call := range w.maven {
+func (w *generationFakeExecution) phases() []testgenflow.ExecutionPhase {
+	result := []testgenflow.ExecutionPhase{}
+	for _, call := range w.executions {
 		result = append(result, call.Phase)
 	}
 	return result
@@ -1274,8 +1260,8 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 		result := agentworker.StageResult{
 			Status: "inconclusive", Diagnostic: "invalid_citation", Retryable: true,
 			DiagnosticDetails: agentworker.DiagnosticDetails{
-				InvalidCitations:     []agentworker.CitationDiagnostic{{Path: "src/main/java/example/Missing.java", Reason: "not_in_context"}},
-				AvailableSourcePaths: []string{"src/main/java/example/Service.java", "pom.xml"},
+			InvalidCitations:     []agentworker.CitationDiagnostic{{Path: "src/services/Missing.source", Reason: "not_in_context"}},
+			AvailableSourcePaths: []string{"src/services/Service.source", "config/project.settings"},
 			},
 		}
 		ref, err := generationPut(ctx, w.files, map[string]any{"synthetic": true, "component": "fake_generation_protocol_retry", "phase": request.Phase, "status": result.Status, "diagnostic": result.Diagnostic})
@@ -1295,9 +1281,9 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 	if diagnostic == "" {
 		diagnostic = "synthetic generation fixture; not live model evidence"
 	}
-	content := map[string]any{"synthetic": true, "component": "fake_generation_phase", "run_id": request.Work.RunID, "attempt": request.Work.Attempt, "phase": request.Phase, "status": status, "diagnostic": diagnostic, "suggested_test_ids": []string{"example.GeneratedTest#modelSuggested"}}
+	content := map[string]any{"synthetic": true, "component": "fake_generation_phase", "run_id": request.Work.RunID, "attempt": request.Work.Attempt, "phase": request.Phase, "status": status, "diagnostic": diagnostic, "suggested_test_ids": []string{"test:generated/model-suggested"}}
 	if request.Phase == "code" {
-		outputRef, err := generationPut(ctx, w.files, map[string]any{"output": map[string]any{"suggested_test_ids": []string{"example.GeneratedTest#modelSuggested"}}})
+		outputRef, err := generationPut(ctx, w.files, map[string]any{"output": map[string]any{"suggested_test_ids": []string{"test:generated/model-suggested"}}})
 		if err != nil {
 			return agentworker.StageResult{}, err
 		}
@@ -1314,7 +1300,22 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 	}
 	return result, err
 }
-func (w *generationFakeModel) ReadCodeArtifact(ctx context.Context, ref string, ids []string) ([]byte, error) {
+func (w *generationFakeModel) OutputAdapterID() string { return "fixture-java-junit-v1" }
+func (w *generationFakeModel) AdapterID() string       { return "fixture-java-junit-v1" }
+func (w *generationFakeModel) ReadPhaseOutput(context.Context, string) (agentworker.RetainedPhaseOutput, error) {
+	return agentworker.RetainedPhaseOutput{}, errors.New("phase output reader is not used by the in-memory adapter")
+}
+func (w *generationFakeModel) SuggestedTestIDs(context.Context, agentworker.PhaseOutputReader, string) ([]string, error) {
+	return []string{"test:generated/model-suggested"}, nil
+}
+func (w *generationFakeModel) BuildRepairFeedback(_ context.Context, run testgenflow.Run, work testgenflow.WorkRequest, _ artifact.Store, _ int64) (string, error) {
+	if work.Attempt <= 1 || work.Attempt-2 >= len(run.Attempts) {
+		return "", errors.New("missing synthetic repair attempt")
+	}
+	previous := run.Attempts[work.Attempt-2]
+	return fmt.Sprintf("focused evidence %s candidate %s path %s synthetic execution diagnostic", previous.FocusedTestEvidenceRef, previous.TestArtifactDigest, generationFixturePath), nil
+}
+func (w *generationFakeModel) ReadCodeArtifact(ctx context.Context, _ agentworker.PhaseOutputReader, ref string, ids []string) ([]byte, error) {
 	if _, err := w.files.Get(ctx, ref, 32<<20); err != nil {
 		return nil, err
 	}
@@ -1329,16 +1330,15 @@ func (w *generationFakeModel) ReadCodeArtifact(ctx context.Context, ref string, 
 	}
 	// Only the explicit human-supplied inventory enters this artifact; the
 	// retained phase's modelSuggested ID is deliberately different.
-	candidate := localworker.TestArtifact{SchemaVersion: "1", Files: []localworker.TestFile{{Path: generationFixturePath, Content: "package example;\npublic class GeneratedTest { public void humanSelected() {} }\n"}}, ExpectedTestIDs: slices.Clone(ids)}
+	candidate := generationTestArtifact{SchemaVersion: "1", Files: []generationTestFile{{Path: generationFixturePath, Content: "generic generated-test fixture\n"}}, TestIDs: slices.Clone(ids)}
 	raw, err := json.Marshal(candidate)
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := localworker.DecodeTestArtifact(raw)
-	if err != nil {
+	if err := validateGenerationTestArtifact(raw); err != nil {
 		return nil, err
 	}
-	return json.Marshal(decoded)
+	return raw, nil
 }
 func (w *generationFakeModel) RunEvidence(context.Context, string) ([]string, error) {
 	refs := []string{}

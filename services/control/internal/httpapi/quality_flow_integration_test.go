@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/quality"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/store/postgres"
@@ -65,15 +68,19 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 		Role:     "execution-operator", AuthorizationRef: "quality-flow-authz",
 	}
 	audit := &fakeAuditRecorder{}
-	qualityResolver := &postgresQualityFlowResolver{runRevision: request.ExpectedRunRevision, fixture: fixture}
+	root := t.TempDir()
+	files, err := artifact.NewFileStore(root, MaxArtifactBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = files.Close() })
+	qualityResolver := &postgresQualityFlowResolver{runRevision: request.ExpectedRunRevision, fixture: fixture, files: files}
 	api := &ExecutionAPI{
 		Repository: store, QualityRepository: store,
 		Authenticator: &fakeAuthenticator{principal: principal}, Authorizer: &fakeAuthorizer{},
 		Resolver: postgresQualityFlowPairResolver{t: t, suffix: suffix, fixture: fixture}, QualityResolver: qualityResolver,
-		QualityAnalyzer: quality.JavaSourceAnalyzer{AnalyzerIdentity: execution.Identity{
-			Kind: "quality-analyzer", ID: "java-source", Version: "1.0.0", Digest: testDigest("d"),
-		}},
-		Audit: audit, Clock: fixedAPITime{now: now},
+		QualityAnalyzer: testQualityAnalyzer{},
+		Audit:           audit, Clock: fixedAPITime{now: now},
 	}
 	handler := NewHandler(Dependencies{Execution: api})
 
@@ -86,6 +93,12 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 		t.Fatalf("decode created pair: %v", err)
 	}
 	defer cleanupPostgresQualityFlow(t, db, pair.PairID)
+	for _, content := range [][]byte{fixture.plan.Bytes, fixture.generation.ManifestBytes, fixture.generation.TestsBytes,
+		fixture.generation.BaselineBytes, fixture.baseResult, fixture.candidateResult, fixture.baseReports[0].Bytes, fixture.candidateReports[0].Bytes} {
+		if _, err := files.Put(ctx, content); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// Seed finalized result references from the same complete evidence returned by the resolver.
 	for _, task := range []TaskResponse{pair.BaseTask, pair.CandidateTask} {
@@ -126,7 +139,7 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 	if err := json.Unmarshal(firstResponse.Body.Bytes(), &first); err != nil {
 		t.Fatalf("decode persisted quality result: %v", err)
 	}
-	if first.PairID != pair.PairID || first.GenerationID != request.GenerationID || first.Analyzer.ID != "java-source" ||
+	if first.PairID != pair.PairID || first.GenerationID != request.GenerationID || first.Analyzer.ID != "test-normalized" ||
 		first.EvaluatedRevision != request.ExpectedRunRevision || first.BaseTaskRevision != base.Revision ||
 		first.CandidateTaskRevision != candidate.Revision || first.DecisionRevision != 1 || first.Outcome != quality.OutcomeFixedBehavior {
 		t.Fatalf("quality flow did not persist the expected positive differential decision: %#v", first)
@@ -164,7 +177,24 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 	if staleResponse.Code != http.StatusConflict || qualityResolver.calls != 1 {
 		t.Fatalf("stale quality flow status=%d resolver calls=%d body=%s", staleResponse.Code, qualityResolver.calls, staleResponse.Body.String())
 	}
-	qualityResolver.missingPlan = true
+	freshKeyResponse := sendJSON(handler, http.MethodPost, qualityPath, marshalJSON(t, qualityRequest), "quality-flow-fresh-key-"+suffix)
+	if freshKeyResponse.Code != http.StatusOK || freshKeyResponse.Body.String() != firstResponse.Body.String() {
+		t.Fatalf("fresh-key replay status=%d body=%s", freshKeyResponse.Code, freshKeyResponse.Body.String())
+	}
+	qualityResolver.runRevision++
+	staleRunResponse := sendJSON(handler, http.MethodPost, qualityPath, marshalJSON(t, qualityRequest), "quality-flow-stale-run-"+suffix)
+	if staleRunResponse.Code != http.StatusConflict || qualityResolver.calls != 3 {
+		t.Fatalf("stale-run quality status=%d resolver calls=%d body=%s", staleRunResponse.Code, qualityResolver.calls, staleRunResponse.Body.String())
+	}
+	qualityResolver.runRevision--
+	removeContent := func(ref execution.Artifact) {
+		t.Helper()
+		hexDigest := strings.TrimPrefix(ref.Digest, "sha256:")
+		if err := os.Remove(filepath.Join(root, "sha256", hexDigest[:2], hexDigest[2:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeContent(fixture.plan.Artifact)
 	missingPlanResponse := sendJSON(handler, http.MethodPost, qualityPath, marshalJSON(t, qualityRequest), "quality-flow-missing-plan-"+suffix)
 	if missingPlanResponse.Code != http.StatusCreated {
 		t.Fatalf("missing-plan quality status=%d body=%s", missingPlanResponse.Code, missingPlanResponse.Body.String())
@@ -172,6 +202,16 @@ func TestPostgresQualityControlFlowThroughHTTP(t *testing.T) {
 	var missingPlan quality.Result
 	if err := json.Unmarshal(missingPlanResponse.Body.Bytes(), &missingPlan); err != nil || missingPlan.Outcome != quality.OutcomeInconclusive || missingPlan.PlanID != "" || missingPlan.PlanRevision != 0 {
 		t.Fatalf("missing-plan decision=%#v err=%v", missingPlan, err)
+	}
+	if _, err := files.Put(ctx, fixture.plan.Bytes); err != nil {
+		t.Fatal(err)
+	}
+	removeContent(fixture.baseReports[0].Reference)
+	missingReportResponse := sendJSON(handler, http.MethodPost, qualityPath, marshalJSON(t, qualityRequest), "quality-flow-missing-report-"+suffix)
+	var missingReport quality.Result
+	if missingReportResponse.Code != http.StatusCreated || json.Unmarshal(missingReportResponse.Body.Bytes(), &missingReport) != nil ||
+		missingReport.Outcome != quality.OutcomeInconclusive || missingReport.Checks[0].Name != "evidence-completeness" || missingReport.Checks[0].Status != quality.CheckInconclusive {
+		t.Fatalf("missing report status=%d body=%s", missingReportResponse.Code, missingReportResponse.Body.String())
 	}
 	if audit.calls < 4 {
 		t.Fatalf("authorization audit calls=%d, want create, evaluate, replay, and stale request", audit.calls)
@@ -266,26 +306,45 @@ func (r postgresQualityFlowPairResolver) ResolvePair(_ context.Context, _ Princi
 type postgresQualityFlowResolver struct {
 	runRevision int64
 	calls       int
-	missingPlan bool
 	fixture     *postgresQualityFlowFixture
+	files       *artifact.FileStore
 }
 
-func (r *postgresQualityFlowResolver) ResolveQualityEvidence(_ context.Context, _ Principal, pair execution.PairRecord, _, _ execution.TaskRecord) (quality.Evidence, error) {
+func (r *postgresQualityFlowResolver) ResolveQualityEvidence(ctx context.Context, _ Principal, _ execution.PairRecord, base, candidate execution.TaskRecord) (quality.Evidence, error) {
 	r.calls++
+	baseResult, candidateResult := r.fixture.baseResult, r.fixture.candidateResult
+	if base.SubjectRole != "base" || candidate.SubjectRole != "candidate" {
+		return quality.Evidence{}, fmt.Errorf("quality resolver received an invalid subject pair")
+	}
 	plan := r.fixture.plan
-	generation := r.fixture.generation
-	if r.missingPlan {
+	if _, err := r.files.Get(ctx, plan.Artifact.Digest, 1<<20); err != nil {
 		plan = quality.Plan{}
-		generation.PlanID = ""
-		generation.PlanRevision = 0
-		generation.PlanDigest = ""
+	}
+	loadReports := func(reports []quality.ReportArtifactEvidence) []quality.ReportArtifactEvidence {
+		loaded := make([]quality.ReportArtifactEvidence, 0, len(reports))
+		for _, report := range reports {
+			content, err := r.files.Get(ctx, report.Reference.Digest, report.Reference.SizeBytes)
+			if err == nil {
+				report.Bytes = content
+				loaded = append(loaded, report)
+			}
+		}
+		return loaded
+	}
+	baseReports, candidateReports := loadReports(r.fixture.baseReports), loadReports(r.fixture.candidateReports)
+	baseReportsStatus, baseReportsReason := (testQualityAnalyzer{}).NormalizeReports(baseResult, baseReports)
+	candidateReportsStatus, candidateReportsReason := (testQualityAnalyzer{}).NormalizeReports(candidateResult, candidateReports)
+	for i := range baseReports {
+		baseReports[i].ReconciliationStatus, baseReports[i].ReconciliationReason = baseReportsStatus, baseReportsReason
+	}
+	for i := range candidateReports {
+		candidateReports[i].ReconciliationStatus, candidateReports[i].ReconciliationReason = candidateReportsStatus, candidateReportsReason
 	}
 	return quality.Evidence{
-		CurrentRunRevision: r.runRevision,
-		Plan:               plan, Generation: generation,
-		BaseResultBytes: r.fixture.baseResult, CandidateResultBytes: r.fixture.candidateResult,
-		BaseReports: r.fixture.baseReports, CandidateReports: r.fixture.candidateReports,
-		PolicyID: "quality-flow-policy", PolicyDigest: testDigest("e"),
+		CurrentRunRevision: r.runRevision, Plan: plan, Generation: r.fixture.generation,
+		BaseResultBytes: baseResult, CandidateResultBytes: candidateResult,
+		BaseReports: baseReports, CandidateReports: candidateReports,
+		PolicyID: "quality-flow-policy", PolicyDigest: testDigest("quality-flow-policy"),
 	}, nil
 }
 

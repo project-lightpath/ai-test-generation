@@ -2,23 +2,28 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/adapters/javajunit"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/application"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
-	"github.com/project-lightpath/ai-test-generation/services/control/internal/localservice"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/store/postgres"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
 type localRuntime struct {
-	service   *localservice.Service
+	service   *application.Service
 	store     *postgres.Store
 	artifacts *artifact.FileStore
 }
@@ -64,7 +69,7 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 			return nil, errors.New("replace the example model endpoint before enabling external operations")
 		}
 	}
-	files, err := artifact.NewFileStore(getenv("ATG_ARTIFACT_ROOT"), httpapi.MaxDevelopmentArtifactBytes)
+	files, err := artifact.NewFileStore(getenv("ATG_ARTIFACT_ROOT"), httpapi.MaxArtifactBytes)
 	if err != nil {
 		return nil, fmt.Errorf("open local development artifacts: %w", err)
 	}
@@ -76,15 +81,23 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 		files.Close()
 		return nil, fmt.Errorf("local OCI worker is unavailable (build the shared worker image first): %w", err)
 	}
-	var generation localservice.GenerationWorker
-	apiConfig := httpapi.TestGenerationDevelopmentConfig{
+	var generation application.GenerationWorker
+	var generationAdapter application.GenerationOutputAdapter
+	var generationWorker *agentworker.Worker
+	var phaseAdapter javajunit.Adapter
+	apiConfig := httpapi.TestGenerationConfig{
 		BearerToken: token, RepositoryURL: profile.RepositoryURL, PinnedRevision: profile.Commit,
 		DefaultBaseBranch: "main", Subdirectory: profile.Subdirectory, ProfileID: profile.ID,
 		ProfileVersion: profile.Version, ProfileDigest: worker.ProfileDigest(), MaxAttempts: settings.attempts,
 		InputMode: settings.mode, CompletionMode: testgenflow.CompletionModePatchOnly,
 	}
 	if settings.enabled {
-		generator, err := agentworker.New(agentworker.Config{Engine: getenv("ATG_LOCAL_ENGINE"), Image: settings.image, Policy: generationPolicy, Artifacts: files, SourceEvidence: worker.RunEvidence, CredentialFile: settings.credentialFile, AllowModelCalls: true})
+		phaseAdapter = javajunit.Adapter{}
+		if profile.GenerationAdapter != phaseAdapter.AdapterID() {
+			files.Close()
+			return nil, errors.New("generation requires the adapter selected by the approved execution profile")
+		}
+		generator, err := agentworker.New(agentworker.Config{Engine: getenv("ATG_LOCAL_ENGINE"), Image: settings.image, OutputAdapterID: profile.GenerationAdapter, Policy: generationPolicy, PhaseOutput: phaseAdapter, Artifacts: files, SourceEvidence: worker.RunEvidence, CredentialFile: settings.credentialFile, AllowModelCalls: true})
 		if err == nil {
 			err = generator.Ready(ctx)
 		}
@@ -93,6 +106,8 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 			return nil, fmt.Errorf("generation worker is unavailable; external verification is required: %w", err)
 		}
 		generation = generator
+		generationWorker = generator
+		generationAdapter = phaseAdapter
 		apiConfig.GenerationPolicyDigest = generator.PolicyDigest()
 		apiConfig.GenerationContextMode = generationContextMode
 		apiConfig.GenerationContextPaths = generationContextPaths
@@ -106,11 +121,47 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 		files.Close()
 		return nil, errors.New("local PostgreSQL is unavailable; check ATG_DATABASE_URL and database migrations")
 	}
-	service, err := localservice.New(localservice.Config{
+	var qualityApproval *execution.ProfileApproval
+	if filename := getenv("ATG_LOCAL_QUALITY_PROFILE_APPROVAL"); filename != "" {
+		var admission execution.ProfileApproval
+		file, readErr := os.Open(filename)
+		if readErr == nil {
+			var raw []byte
+			raw, readErr = io.ReadAll(io.LimitReader(file, 8193))
+			_ = file.Close()
+			if readErr == nil && len(raw) <= 8192 {
+				readErr = json.Unmarshal(raw, &admission)
+			}
+		}
+		if readErr != nil || profile.ExecutionPair == nil || !settings.enabled || admission.ApprovedProfileDigest != worker.ProfileDigest() ||
+			admission.DecisionID == "" || admission.Reviewer.Identity.ID == "" || admission.Reviewer.Role == "" || admission.Reviewer.AuthorizationRef == "" {
+			store.Close()
+			files.Close()
+			return nil, errors.New("local quality projection requires an explicit approval of the exact differential profile and image binding")
+		}
+		qualityApproval = &admission
+	}
+	qualityAPI := newLocalQualityAPI(store, files, token)
+	var qualityFlow application.QualityFlowAdapter
+	if qualityApproval != nil {
+		flow, flowErr := javajunit.NewQualityFlow(javajunit.QualityFlowConfig{
+			Repository: store, Artifacts: files, Worker: worker, Profile: profile, Generation: generationWorker,
+			PlanDecoder: phaseAdapter, ProfileApproval: *qualityApproval, ExecutionAPI: qualityAPI,
+			MaxTestArtifactBytes: localworker.MaxTestArtifactBytes,
+		})
+		if flowErr != nil {
+			store.Close()
+			files.Close()
+			return nil, flowErr
+		}
+		qualityFlow = flow
+	}
+	service, err := application.New(application.Config{
 		Repository: store, Worker: worker, Artifacts: files, Logger: logger,
 		MaxTestArtifactBytes: localworker.MaxTestArtifactBytes,
-		ValidateTestArtifact: func(raw []byte) error { _, err := localworker.DecodeTestArtifact(raw); return err },
-		API:                  apiConfig, Generation: generation, AllowModelCalls: settings.enabled, ReviewTTL: settings.reviewTTL,
+		ValidateTestArtifact: javajunit.Adapter{}.ValidateTestArtifact,
+		API:                  apiConfig, Generation: generation, GenerationAdapter: generationAdapter, AllowModelCalls: settings.enabled, ReviewTTL: settings.reviewTTL,
+		QualityAPI: qualityAPI, QualityFlow: qualityFlow,
 	})
 	if err != nil {
 		store.Close()

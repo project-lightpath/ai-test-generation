@@ -1,4 +1,4 @@
-package localservice
+package application
 
 import (
 	"bytes"
@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/store/postgres"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
@@ -52,7 +53,7 @@ func TestServiceDriveOncePublishesRetainedPatchOnlyManifest(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.SchemaVersion != "local-execution-result/v1" || manifest.Mode != "artifact_input_patch_only" || manifest.RunID != run.RunID || manifest.Request != run.Request || manifest.ResolvedCommit != run.Request.Revision || manifest.TestArtifactDigest != h.worker.artifactDigest || manifest.PatchDigest != h.worker.patchDigest || !manifest.CleanupConfirmed || !reflect.DeepEqual(manifest.ChangedTestPaths, []string{serviceTestPath}) {
+	if manifest.SchemaVersion != "atg.execution_run_manifest/v1" || manifest.Mode != "artifact_input_patch_only" || manifest.RunID != run.RunID || manifest.Request != run.Request || manifest.ResolvedCommit != run.Request.Revision || manifest.TestArtifactDigest != h.worker.artifactDigest || manifest.PatchDigest != h.worker.patchDigest || !manifest.CleanupConfirmed || !reflect.DeepEqual(manifest.ChangedTestPaths, []string{serviceTestPath}) {
 		t.Fatalf("result manifest = %#v", manifest)
 	}
 	if !bytes.Equal(h.get(t, manifest.PatchDigest), []byte(serviceTestPatch)) || !bytes.Equal(h.get(t, manifest.TestArtifactDigest), h.input) {
@@ -62,7 +63,7 @@ func TestServiceDriveOncePublishesRetainedPatchOnlyManifest(t *testing.T) {
 		t.Fatalf("manifest lost source evidence: %v", manifest.WorkerEvidence)
 	}
 	h.get(t, manifest.WorkerEvidence[0])
-	wantPhases := []string{"artifact_input", "maven:focused_tests", "maven:package", "maven:verify", "source"}
+	wantPhases := []string{"artifact_input", "execution:focused_tests", "execution:package", "execution:verify", "source"}
 	if got := operationKinds(manifest.Operations); !reflect.DeepEqual(got, wantPhases) {
 		t.Fatalf("manifest operation kinds = %v, want %v", got, wantPhases)
 	}
@@ -70,12 +71,12 @@ func TestServiceDriveOncePublishesRetainedPatchOnlyManifest(t *testing.T) {
 		if op.State != "completed" || op.RunID != run.RunID || op.InputDigest == "" {
 			t.Fatalf("unbound manifest operation = %#v", op)
 		}
-		if strings.HasPrefix(op.Kind, "maven:") {
-			var result testgenflow.MavenResult
+		if strings.HasPrefix(op.Kind, "execution:") {
+			var result testgenflow.ExecutionResult
 			if err := json.Unmarshal(op.Result, &result); err != nil || !result.Succeeded || result.EvidenceRef == "" {
-				t.Fatalf("Maven operation result = %#v, err=%v", result, err)
+				t.Fatalf("execution operation result = %#v, err=%v", result, err)
 			}
-			h.verifyEvidence(t, result.EvidenceRef, strings.TrimPrefix(op.Kind, "maven:"), true)
+			h.verifyEvidence(t, result.EvidenceRef, strings.TrimPrefix(op.Kind, "execution:"), true)
 		}
 	}
 	ops := h.operations(t)
@@ -90,7 +91,7 @@ func TestServiceDriveOncePublishesRetainedPatchOnlyManifest(t *testing.T) {
 		}
 	}
 	calls, launches, cleanups, cancels := h.worker.snapshot()
-	if got := workerCallKinds(calls); !reflect.DeepEqual(got, []string{"source", "maven:package", "artifact_input", "maven:focused_tests", "maven:verify"}) || launches != 1 || cleanups != 1 || cancels != 0 {
+	if got := workerCallKinds(calls); !reflect.DeepEqual(got, []string{"source", "execution:package", "artifact_input", "execution:focused_tests", "execution:verify"}) || launches != 1 || cleanups != 1 || cancels != 0 {
 		t.Fatalf("worker calls=%v source launches=%d cleanup=%d cancellation=%d", got, launches, cleanups, cancels)
 	}
 	for _, call := range calls[3:] {
@@ -332,8 +333,8 @@ func TestServiceCancellationHeartbeatRetainsTerminationEvidenceBeforeCleanup(t *
 	}
 }
 
-func TestServiceFailedMavenRetainsEvidenceBeforeCleanup(t *testing.T) {
-	for _, phase := range []testgenflow.MavenPhase{testgenflow.MavenPhasePackage, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFinalVerify} {
+func TestServiceFailedExecutionRetainsEvidenceBeforeCleanup(t *testing.T) {
+	for _, phase := range []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify} {
 		t.Run(string(phase), func(t *testing.T) {
 			h := newServiceHarness(t)
 			h.worker.failedPhase = phase
@@ -344,30 +345,30 @@ func TestServiceFailedMavenRetainsEvidenceBeforeCleanup(t *testing.T) {
 					return err
 				}
 				for _, op := range ops {
-					if op.Kind != "maven:"+string(phase) {
+					if op.Kind != "execution:"+string(phase) {
 						continue
 					}
-					var result testgenflow.MavenResult
+					var result testgenflow.ExecutionResult
 					if err := json.Unmarshal(op.Result, &result); err != nil || op.State != "completed" || result.Succeeded || result.EvidenceRef == "" {
-						return errors.New("failed Maven observation was not journaled before cleanup")
+						return errors.New("failed execution observation was not journaled before cleanup")
 					}
 					_, err := h.files.Get(ctx, result.EvidenceRef, 1<<20)
 					cleanupObserved = err == nil
 					return err
 				}
-				return errors.New("cleanup before failed Maven evidence")
+				return errors.New("cleanup before failed execution evidence")
 			}
 			run := h.driveToTerminal(t, h.service)
 			if run.Status != testgenflow.StatusFailed || run.ResultArtifactRef != "" || run.PRURL != "" || !cleanupObserved {
-				t.Fatalf("failed Maven flow = %#v, evidence before cleanup=%t", run, cleanupObserved)
+				t.Fatalf("failed execution flow = %#v, evidence before cleanup=%t", run, cleanupObserved)
 			}
-			op := findServiceOperation(t, h.operations(t), "maven:"+string(phase))
-			var result testgenflow.MavenResult
-			if err := json.Unmarshal(op.Result, &result); err != nil || result.Succeeded || result.Diagnostic != "fake Maven assertion failed" {
+			op := findServiceOperation(t, h.operations(t), "execution:"+string(phase))
+			var result testgenflow.ExecutionResult
+			if err := json.Unmarshal(op.Result, &result); err != nil || result.Succeeded || result.Diagnostic != "fake execution assertion failed" {
 				t.Fatalf("retained failed result = %#v, err=%v", result, err)
 			}
 			h.verifyEvidence(t, result.EvidenceRef, string(phase), false)
-			if phase == testgenflow.MavenPhaseFocusedTests {
+			if phase == testgenflow.ExecutionPhaseFocusedTests {
 				if run.Candidate == nil || run.Candidate.FocusedTestEvidenceRef != result.EvidenceRef {
 					t.Fatalf("failed candidate lost focused evidence: %#v", run.Candidate)
 				}
@@ -523,20 +524,20 @@ func TestServiceReadinessRequiresRunningDriverAndHealthyDependencies(t *testing.
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 		var body struct {
-			Status          string `json:"status"`
-			Mode            string `json:"mode"`
-			LiveGeneration  bool   `json:"live_generation"`
-			ProductionReady bool   `json:"production_ready"`
+			Status string            `json:"status"`
+			Checks map[string]string `json:"checks"`
 		}
-		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != want || body.Mode != "local-development" || body.LiveGeneration || body.ProductionReady {
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != want {
 			t.Fatalf("readiness response = %d %s, err=%v", response.Code, response.Body.String(), err)
 		}
 		wantState := "unavailable"
+		wantApplication := "unconfigured"
 		if want == http.StatusOK {
 			wantState = "ready"
+			wantApplication = "ready"
 		}
-		if body.Status != wantState {
-			t.Fatalf("readiness state=%q, want %q", body.Status, wantState)
+		if body.Status != wantState || body.Checks["application"] != wantApplication {
+			t.Fatalf("readiness response=%#v, want state=%q and application=%q", body, wantState, wantApplication)
 		}
 	}
 	assertReady(http.StatusServiceUnavailable)
@@ -580,11 +581,11 @@ func TestServiceReadinessRequiresRunningDriverAndHealthyDependencies(t *testing.
 	assertReady(http.StatusServiceUnavailable)
 }
 
-const serviceTestPath = "src/test/java/example/AddedTest.java"
+const serviceTestPath = "tests/added.behavior"
 
-const serviceTestJava = "package example;\n\nclass AddedTest {\n    @org.junit.jupiter.api.Test\n    void verifies() { org.junit.jupiter.api.Assertions.assertEquals(4, 2 + 2); }\n}\n"
+const serviceTestContent = "behavior: verifies the added contract\n"
 
-const serviceTestPatch = "diff --git a/src/test/java/example/AddedTest.java b/src/test/java/example/AddedTest.java\nnew file mode 100644\n--- /dev/null\n+++ b/src/test/java/example/AddedTest.java\n@@ -0,0 +1,6 @@\n+package example;\n+\n+class AddedTest {\n+    @org.junit.jupiter.api.Test\n+    void verifies() { org.junit.jupiter.api.Assertions.assertEquals(4, 2 + 2); }\n+}\n"
+const serviceTestPatch = "diff --git a/tests/added.behavior b/tests/added.behavior\nnew file mode 100644\n--- /dev/null\n+++ b/tests/added.behavior\n@@ -0,0 +1 @@\n+behavior: verifies the added contract\n"
 
 type serviceHarness struct {
 	store     *postgres.Store
@@ -594,7 +595,7 @@ type serviceHarness struct {
 	service   *Service
 	initial   testgenflow.Run
 	input     []byte
-	api       httpapi.TestGenerationDevelopmentConfig
+	api       httpapi.TestGenerationConfig
 }
 
 func newServiceHarness(t *testing.T) *serviceHarness {
@@ -611,7 +612,7 @@ func newServiceHarness(t *testing.T) *serviceHarness {
 		SchemaVersion string              `json:"schema_version"`
 		Files         []map[string]string `json:"files"`
 		ExpectedIDs   []string            `json:"expected_test_ids"`
-	}{"1", []map[string]string{{"path": serviceTestPath, "content": serviceTestJava}}, []string{"example.AddedTest#verifies"}})
+	}{"1", []map[string]string{{"path": serviceTestPath, "content": serviceTestContent}}, []string{"behavior.added#verifies"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -632,9 +633,9 @@ func newServiceHarness(t *testing.T) *serviceHarness {
 		sourceEvidence: sourceRef.Digest,
 		jobs:           map[string]bool{}, sourceStarted: make(chan struct{}, 1), sourceInterrupted: make(chan struct{}, 1),
 	}
-	h.api = httpapi.TestGenerationDevelopmentConfig{
-		BearerToken: "local-service-test-bearer-token-0001", RepositoryURL: "https://git.example/group/spring.git", PinnedRevision: strings.Repeat("a", 40),
-		DefaultBaseBranch: "main", Subdirectory: ".", ProfileID: "fake-java17-profile", ProfileVersion: "1.0.0", ProfileDigest: artifact.Digest([]byte("fake isolated profile")),
+	h.api = httpapi.TestGenerationConfig{
+		BearerToken: "local-service-test-bearer-token-0001", RepositoryURL: "https://git.example/group/service.git", PinnedRevision: strings.Repeat("a", 40),
+		DefaultBaseBranch: "main", Subdirectory: ".", ProfileID: "fake-profile", ProfileVersion: "1.0.0", ProfileDigest: artifact.Digest([]byte("fake isolated profile")),
 		MaxAttempts: 1, InputMode: testgenflow.InputModeArtifactInput, CompletionMode: testgenflow.CompletionModePatchOnly,
 	}
 	request := testgenflow.Request{
@@ -701,6 +702,7 @@ func (h *serviceHarness) newService(t *testing.T, repository Repository) *Servic
 	t.Helper()
 	service, err := New(Config{
 		Repository: repository, Worker: h.worker, Artifacts: h.artifacts, API: h.api,
+		QualityFlow: fakeQualityFlowAdapter{},
 		ValidateTestArtifact: func(raw []byte) error {
 			if !bytes.Equal(raw, h.input) {
 				return errors.New("unexpected test artifact")
@@ -714,6 +716,16 @@ func (h *serviceHarness) newService(t *testing.T, repository Repository) *Servic
 		t.Fatal(err)
 	}
 	return service
+}
+
+type fakeQualityFlowAdapter struct{}
+
+func (fakeQualityFlowAdapter) RetainQualityMaterialization(context.Context, testgenflow.WorkRequest, []testgenflow.GenerationReview, string, testgenflow.GenerationResult) (string, error) {
+	return "", nil
+}
+
+func (fakeQualityFlowAdapter) ProjectCompletedQualityPair(context.Context, testgenflow.Run) (execution.PairRecord, error) {
+	return execution.PairRecord{}, execution.ErrResultNotReady
 }
 
 func (h *serviceHarness) drive(t *testing.T, service *Service) {
@@ -775,12 +787,18 @@ func (h *serviceHarness) verifyEvidence(t *testing.T, ref, phase string, succeed
 		t.Fatalf("worker evidence = %#v, err=%v", manifest, err)
 	}
 	report := h.get(t, manifest.ReportDigest)
-	testCase := `<testcase classname="example.AddedTest" name="verifies">`
+	testID := "behavior.added#verifies"
 	if phase == "package" {
-		testCase = `<testcase classname="example.BaselineTest" name="baseline">`
+		testID = "behavior.baseline#baseline"
 	}
-	if !bytes.Contains(report, []byte(testCase)) || bytes.Contains(report, []byte("<failure>")) == succeeded {
-		t.Fatalf("retained fake report contradicts phase result: %s", report)
+	var reportEvidence struct {
+		RunID     string `json:"run_id"`
+		Phase     string `json:"phase"`
+		TestID    string `json:"test_id"`
+		Succeeded bool   `json:"succeeded"`
+	}
+	if err := json.Unmarshal(report, &reportEvidence); err != nil || reportEvidence.RunID != h.initial.RunID || reportEvidence.Phase != phase || reportEvidence.TestID != testID || reportEvidence.Succeeded != succeeded {
+		t.Fatalf("retained fake report contradicts phase result: %#v, err=%v", reportEvidence, err)
 	}
 }
 
@@ -817,15 +835,15 @@ type faultServiceArtifacts struct {
 }
 
 func (s *faultServiceArtifacts) Put(ctx context.Context, content []byte) (artifact.Ref, error) {
-	if bytes.Contains(content, []byte(`"schema_version":"local-cancellation/v1"`)) && s.failCancelPut.CompareAndSwap(true, false) {
+	if bytes.Contains(content, []byte(`"schema_version":"atg.cancellation_evidence/v1"`)) && s.failCancelPut.CompareAndSwap(true, false) {
 		return artifact.Ref{}, errors.New("injected transient cancellation retention failure")
 	}
-	if s.failReadiness.Load() && bytes.Equal(content, []byte("atg-local-development-artifact-readiness-v1\n")) {
+	if s.failReadiness.Load() && bytes.Equal(content, []byte("atg-artifact-store-readiness-v1\n")) {
 		return artifact.Ref{}, errors.New("injected readiness storage failure")
 	}
 	var manifest serviceResultManifest
 	_ = json.Unmarshal(content, &manifest)
-	isManifest := manifest.SchemaVersion == "local-execution-result/v1"
+	isManifest := manifest.SchemaVersion == "atg.execution_run_manifest/v1"
 	if isManifest && s.failManifest.Load() {
 		return artifact.Ref{}, errors.New("injected result manifest retention failure")
 	}
@@ -899,7 +917,7 @@ type fakeServiceWorker struct {
 	missingJob, failReady            atomic.Bool
 	evidenceUnavailableAfterCleanup  atomic.Bool
 	sourceStarted, sourceInterrupted chan struct{}
-	failedPhase                      testgenflow.MavenPhase
+	failedPhase                      testgenflow.ExecutionPhase
 	cleanupError                     error
 	onCleanup                        func(context.Context) error
 }
@@ -988,29 +1006,32 @@ func (w *fakeServiceWorker) PrepareTestArtifact(ctx context.Context, work testge
 	return testgenflow.GenerationResult{ChangedTestPaths: []string{serviceTestPath}, PatchDigest: w.patchDigest, TestArtifactDigest: w.artifactDigest}, nil
 }
 
-func (w *fakeServiceWorker) RunMaven(ctx context.Context, work testgenflow.MavenWorkRequest) (testgenflow.MavenResult, error) {
-	w.record("maven:"+string(work.Phase), work.WorkRequest)
+func (w *fakeServiceWorker) RunExecution(ctx context.Context, work testgenflow.ExecutionRequest) (testgenflow.ExecutionResult, error) {
+	w.record("execution:"+string(work.Phase), work.WorkRequest)
 	succeeded := work.Phase != w.failedPhase
-	report := `<testsuite><testcase classname="example.AddedTest" name="verifies">`
-	if work.Phase == testgenflow.MavenPhasePackage {
-		report = `<testsuite><testcase classname="example.BaselineTest" name="baseline">`
+	testID := "behavior.added#verifies"
+	if work.Phase == testgenflow.ExecutionPhasePackage {
+		testID = "behavior.baseline#baseline"
 	}
-	if !succeeded {
-		report += `<failure>injected assertion failure</failure>`
-	}
-	report += `</testcase></testsuite>`
-	reportRef, err := w.store.Put(ctx, []byte(report))
+	report, _ := json.Marshal(struct {
+		SchemaVersion string                     `json:"schema_version"`
+		RunID         string                     `json:"run_id"`
+		Phase         testgenflow.ExecutionPhase `json:"phase"`
+		TestID        string                     `json:"test_id"`
+		Succeeded     bool                       `json:"succeeded"`
+	}{"fake-execution-report/v1", work.RunID, work.Phase, testID, succeeded})
+	reportRef, err := w.store.Put(ctx, report)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	content, _ := json.Marshal(map[string]any{"schema_version": "fake-worker-evidence/v1", "run_id": work.RunID, "phase": work.Phase, "succeeded": succeeded, "report_digest": reportRef.Digest})
 	evidenceRef, err := w.store.Put(ctx, content)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
-	result := testgenflow.MavenResult{Succeeded: succeeded, EvidenceRef: evidenceRef.Digest}
+	result := testgenflow.ExecutionResult{Succeeded: succeeded, EvidenceRef: evidenceRef.Digest}
 	if !succeeded {
-		result.Diagnostic = "fake Maven assertion failed"
+		result.Diagnostic = "fake execution assertion failed"
 	}
 	return result, nil
 }
@@ -1104,7 +1125,7 @@ func waitServiceResult(t *testing.T, result <-chan error) error {
 	case err := <-result:
 		return err
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for local driver")
-		return fmt.Errorf("local driver timed out")
+		t.Fatal("timed out waiting for control application driver")
+		return fmt.Errorf("control application driver timed out")
 	}
 }

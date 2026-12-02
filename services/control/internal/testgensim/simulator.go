@@ -83,7 +83,7 @@ func Run(ctx context.Context, scenario Scenario) (Report, error) {
 		Source:     workers,
 		Signature:  workers,
 		Generation: workers,
-		Maven:      workers,
+		Execution:      workers,
 		SCM:        workers,
 		Now: func() time.Time {
 			clock = clock.Add(time.Millisecond)
@@ -183,26 +183,26 @@ func (w *simulatedWorkers) GenerateTests(ctx context.Context, request testgenflo
 	}, nil
 }
 
-func (w *simulatedWorkers) RunMaven(ctx context.Context, request testgenflow.MavenWorkRequest) (testgenflow.MavenResult, error) {
+func (w *simulatedWorkers) RunExecution(ctx context.Context, request testgenflow.ExecutionRequest) (testgenflow.ExecutionResult, error) {
 	if err := ctx.Err(); err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
-	w.calls = append(w.calls, "maven:"+string(request.Phase))
+	w.calls = append(w.calls, "execution:"+string(request.Phase))
 	switch request.Phase {
-	case testgenflow.MavenPhasePackage:
-		return testgenflow.MavenResult{Succeeded: true}, nil
-	case testgenflow.MavenPhaseFocusedTests:
+	case testgenflow.ExecutionPhasePackage:
+		return testgenflow.ExecutionResult{Succeeded: true}, nil
+	case testgenflow.ExecutionPhaseFocusedTests:
 		if w.scenario == ScenarioRetry && request.Attempt == 1 {
-			return testgenflow.MavenResult{Diagnostic: "simulated assertion mismatch"}, nil
+			return testgenflow.ExecutionResult{Diagnostic: "simulated assertion mismatch"}, nil
 		}
-		return testgenflow.MavenResult{
+		return testgenflow.ExecutionResult{
 			Succeeded:   true,
 			EvidenceRef: fmt.Sprintf("artifact://offline-simulator/focused-attempt-%d", request.Attempt),
 		}, nil
-	case testgenflow.MavenPhaseFinalVerify:
-		return testgenflow.MavenResult{Succeeded: true, EvidenceRef: "artifact://offline-simulator/final-verify"}, nil
+	case testgenflow.ExecutionPhaseFinalVerify:
+		return testgenflow.ExecutionResult{Succeeded: true, EvidenceRef: "artifact://offline-simulator/final-verify"}, nil
 	default:
-		return testgenflow.MavenResult{}, fmt.Errorf("unsupported simulated Maven phase %q", request.Phase)
+		return testgenflow.ExecutionResult{}, fmt.Errorf("unsupported simulated Maven phase %q", request.Phase)
 	}
 }
 
@@ -314,6 +314,6 @@ var (
 	_ testgenflow.SourceProvider     = (*simulatedWorkers)(nil)
 	_ testgenflow.SignatureVerifier  = (*simulatedWorkers)(nil)
 	_ testgenflow.GenerationWorker   = (*simulatedWorkers)(nil)
-	_ testgenflow.MavenProfileRunner = (*simulatedWorkers)(nil)
+	_ testgenflow.ExecutionRunner = (*simulatedWorkers)(nil)
 	_ testgenflow.SCMWorker          = (*simulatedWorkers)(nil)
 )

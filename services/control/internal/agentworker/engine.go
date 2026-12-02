@@ -111,6 +111,7 @@ func (w *Worker) sandbox(name, runID, input, phase, network string, seconds int)
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=128", "--memory=1g", "--memory-swap=1g", "--cpus=1",
 		"--ulimit=nofile=256:256", "--ulimit=fsize=4194304:4194304", "--timeout=" + strconv.Itoa(seconds), "--stop-timeout=5", "--network=" + network,
 		"--http-proxy=false", "--unsetenv-all", "--env=PATH=/usr/local/bin:/usr/bin:/bin",
+		"--env=ATG_GENERATION_ADAPTER=" + w.outputAdapterID,
 		"--tmpfs=/work:rw,nosuid,nodev,noexec,size=64m,mode=1777", "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
 		"--log-driver=k8s-file", "--log-opt=max-size=1mb",
 		"--label=io.lightpath.atg.worker=" + workerLabel, "--label=io.lightpath.atg.run=" + runLabel(runID),
@@ -167,6 +168,7 @@ func (w *Worker) Ready(ctx context.Context) error {
 	var probe struct {
 		SchemaVersion     string `json:"schema_version"`
 		WorkerVersion     string `json:"worker_version"`
+		OutputAdapterID   string `json:"output_adapter_id"`
 		PythonVersion     string `json:"python_version"`
 		ModelCallsAllowed bool   `json:"model_calls_allowed"`
 		LiveIntegration   string `json:"live_integration"`
@@ -178,7 +180,7 @@ func (w *Worker) Ready(ctx context.Context) error {
 			Limitation      string  `json:"limitation,omitempty"`
 		} `json:"harnesses"`
 	}
-	if err := strictJSON(raw, &probe); err != nil || probe.SchemaVersion != "1" || probe.WorkerVersion != workerVersion || probe.PythonVersion == "" || probe.ModelCallsAllowed || probe.LiveIntegration != "not_verified" {
+	if err := strictJSON(raw, &probe); err != nil || probe.SchemaVersion != "1" || probe.WorkerVersion != workerVersion || probe.OutputAdapterID != w.outputAdapterID || probe.PythonVersion == "" || probe.ModelCallsAllowed || probe.LiveIntegration != "not_verified" {
 		return fmt.Errorf("generation worker protocol probe mismatch")
 	}
 	harness, ok := probe.Harnesses[w.policy.Harness]
@@ -207,7 +209,8 @@ func (w *Worker) Ready(ctx context.Context) error {
 		LocalImageID    string          `json:"local_image_id"`
 		PromptVersion   string          `json:"prompt_version"`
 		ProtocolVersion string          `json:"protocol_version"`
-	}{"1", w.policy.Digest, w.policy.raw, id, PromptVersion, ProtocolVersion})
+		OutputAdapterID string          `json:"output_adapter_id"`
+	}{"1", w.policy.Digest, w.policy.raw, id, PromptVersion, ProtocolVersion, w.outputAdapterID})
 	ref, err := w.put(ctx, bound)
 	if err != nil {
 		return err

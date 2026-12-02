@@ -6,18 +6,20 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgensim"
 )
 
-const maxTestGenerationDevelopmentRequestBytes = 80 * 1024
+const maxTestGenerationRequestBytes = 80 * 1024
 
-type TestGenerationDevelopmentConfig struct {
+type TestGenerationConfig struct {
 	BearerToken            string
 	RepositoryURL          string
 	PinnedRevision         string
@@ -39,9 +41,10 @@ type TestGenerationDevelopmentConfig struct {
 	Now                    func() time.Time
 }
 
-type TestGenerationDevelopmentAPI struct {
+type TestGenerationAPI struct {
+	ProjectQualityPair   func(context.Context, testgenflow.Run) (execution.PairRecord, error)
 	Repository           testgenflow.Repository
-	Config               TestGenerationDevelopmentConfig
+	Config               TestGenerationConfig
 	Artifacts            artifact.Store
 	ValidateTestArtifact func([]byte) error
 	MaxTestArtifactBytes int64
@@ -50,7 +53,7 @@ type TestGenerationDevelopmentAPI struct {
 	ReconcileGeneration  func(context.Context, string, int64) (testgenflow.Run, error)
 }
 
-type StartTestGenerationDevelopmentRequest struct {
+type StartTestGenerationRequest struct {
 	BaseBranch          string          `json:"base_branch,omitempty"`
 	IssueIID            string          `json:"issue_iid,omitempty"`
 	Subdirectory        string          `json:"subdirectory,omitempty"`
@@ -60,17 +63,17 @@ type StartTestGenerationDevelopmentRequest struct {
 	ContextInput        json.RawMessage `json:"context_input,omitempty"`
 }
 
-type TestGenerationDevelopmentResponse struct {
+type TestGenerationResponse struct {
 	Run                   testgenflow.Run                   `json:"run"`
 	PipelineResults       testgenflow.PipelineResults       `json:"pipeline_results"`
 	GenerationTaskResults testgenflow.GenerationTaskResults `json:"generation_task_results"`
 }
 
-func NewTestGenerationDevelopmentHandler(api *TestGenerationDevelopmentAPI) http.Handler {
+func NewTestGenerationHandler(api *TestGenerationAPI) http.Handler {
 	mux := http.NewServeMux()
 	if api == nil {
-		mux.HandleFunc("POST /development/test-generation-runs", unavailableTestGenerationDevelopment)
-		mux.HandleFunc("GET /development/test-generation-runs/{runID}", unavailableTestGenerationDevelopment)
+		mux.HandleFunc("POST /test-generation-runs", unavailableTestGeneration)
+		mux.HandleFunc("GET /test-generation-runs/{runID}", unavailableTestGeneration)
 		return mux
 	}
 	api.Register(mux)
@@ -93,12 +96,12 @@ func simulateTestGeneration(w http.ResponseWriter, r *http.Request) {
 		Scenario testgensim.Scenario `json:"scenario"`
 	}
 	if err := decodeOneJSON(body, &input); err != nil || !validTestGenerationScenario(input.Scenario) {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_simulation_request")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_simulation_request")
 		return
 	}
 	report, err := testgensim.Run(r.Context(), input.Scenario)
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusInternalServerError, "simulation_failed")
+		writeTestGenerationError(w, http.StatusInternalServerError, "simulation_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, report)
@@ -113,26 +116,29 @@ func validTestGenerationScenario(scenario testgensim.Scenario) bool {
 	}
 }
 
-func (a *TestGenerationDevelopmentAPI) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST /development/test-generation-runs", a.createRun)
-	mux.HandleFunc("GET /development/test-generation-runs/{runID}", a.getRun)
+func (a *TestGenerationAPI) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /test-generation-runs", a.createRun)
+	mux.HandleFunc("GET /test-generation-runs/{runID}", a.getRun)
+	if a.ProjectQualityPair != nil {
+		mux.HandleFunc("POST /test-generation-runs/{runID}/quality-pair", a.projectQualityPair)
+	}
 	if a.Artifacts != nil && a.ValidateTestArtifact != nil {
-		mux.HandleFunc("POST /development/test-generation-runs/{runID}/cancel", a.cancelRun)
-		mux.HandleFunc("POST /development/test-artifacts", a.uploadTestArtifact)
-		mux.HandleFunc("GET /development/artifacts/{digest}", a.getArtifact)
+		mux.HandleFunc("POST /test-generation-runs/{runID}/cancel", a.cancelRun)
+		mux.HandleFunc("POST /test-artifacts", a.uploadTestArtifact)
+		mux.HandleFunc("GET /artifacts/{digest}", a.getArtifact)
 		if a.Operations != nil {
-			mux.HandleFunc("GET /development/test-generation-runs/{runID}/operations", a.getOperations)
+			mux.HandleFunc("GET /test-generation-runs/{runID}/operations", a.getOperations)
 		}
 		if a.Config.InputMode == testgenflow.InputModeModelGeneration && a.ApproveGeneratedCode != nil {
-			mux.HandleFunc("POST /development/test-generation-runs/{runID}/reviews", a.reviewGeneration)
+			mux.HandleFunc("POST /test-generation-runs/{runID}/reviews", a.reviewGeneration)
 		}
 		if a.Config.InputMode == testgenflow.InputModeModelGeneration && a.ReconcileGeneration != nil {
-			mux.HandleFunc("POST /development/test-generation-runs/{runID}/reconcile", a.reconcileGeneration)
+			mux.HandleFunc("POST /test-generation-runs/{runID}/reconcile", a.reconcileGeneration)
 		}
 	}
 }
 
-func (a *TestGenerationDevelopmentAPI) Ready() bool {
+func (a *TestGenerationAPI) Ready() bool {
 	if a == nil || a.Repository == nil || len(a.Config.BearerToken) < 24 || strings.ContainsAny(a.Config.BearerToken, "\x00\r\n") || a.Config.MaxAttempts < 1 || a.Config.MaxAttempts > testgenflow.DefaultMaxGenerationAttempts {
 		return false
 	}
@@ -154,7 +160,7 @@ func (a *TestGenerationDevelopmentAPI) Ready() bool {
 		request.InputArtifactDigest = "sha256:" + strings.Repeat("0", 64)
 	}
 	if a.Config.InputMode == testgenflow.InputModeModelGeneration {
-		if a.Artifacts == nil || a.ValidateTestArtifact == nil || a.ApproveGeneratedCode == nil || !ValidDevelopmentReviewer(a.Config) {
+		if a.Artifacts == nil || a.ValidateTestArtifact == nil || a.ApproveGeneratedCode == nil || !ValidReviewer(a.Config) {
 			return false
 		}
 		request.Generation = &testgenflow.GenerationRequest{Objective: "configuration probe", ContextMode: a.Config.GenerationContextMode, ContextPaths: append([]string(nil), a.Config.GenerationContextPaths...), PolicyDigest: a.Config.GenerationPolicyDigest}
@@ -162,27 +168,27 @@ func (a *TestGenerationDevelopmentAPI) Ready() bool {
 	return request.Validate() == nil
 }
 
-func (a *TestGenerationDevelopmentAPI) createRun(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "development_flow_unconfigured")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "test_generation_unconfigured")
 		return
 	}
 	if !a.authenticate(w, r) {
 		return
 	}
-	body, err := decodeJSONBody(w, r, maxTestGenerationDevelopmentRequestBytes)
+	body, err := decodeJSONBody(w, r, maxTestGenerationRequestBytes)
 	if err != nil {
 		writeBodyError(w, err)
 		return
 	}
-	var input StartTestGenerationDevelopmentRequest
+	var input StartTestGenerationRequest
 	if err := decodeOneJSON(body, &input); err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_request")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
 	idempotencyKey, err := requiredIdempotencyKey(r)
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_idempotency_key")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_idempotency_key")
 		return
 	}
 	baseBranch := input.BaseBranch
@@ -209,56 +215,56 @@ func (a *TestGenerationDevelopmentAPI) createRun(w http.ResponseWriter, r *http.
 	}
 	if a.Config.InputMode == testgenflow.InputModeModelGeneration {
 		if input.InputArtifactDigest != "" || input.VerifyCommit || baseBranch != a.Config.DefaultBaseBranch || subdirectory != a.Config.Subdirectory {
-			writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "unsupported_model_generation_options")
+			writeTestGenerationError(w, http.StatusBadRequest, "unsupported_model_generation_options")
 			return
 		}
 		request.Generation = &testgenflow.GenerationRequest{Objective: input.Objective, ContextMode: a.Config.GenerationContextMode, ContextPaths: append([]string(nil), a.Config.GenerationContextPaths...), ContextInput: bytes.Clone(input.ContextInput), PolicyDigest: a.Config.GenerationPolicyDigest}
 	} else if input.Objective != "" || len(input.ContextInput) != 0 {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "objective_requires_model_generation_mode")
+		writeTestGenerationError(w, http.StatusBadRequest, "objective_requires_model_generation_mode")
 		return
 	}
 	if a.Config.InputMode == testgenflow.InputModeArtifactInput {
 		if input.VerifyCommit || baseBranch != a.Config.DefaultBaseBranch || subdirectory != a.Config.Subdirectory {
-			writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "unsupported_local_execution_options")
+			writeTestGenerationError(w, http.StatusBadRequest, "unsupported_execution_options")
 			return
 		}
 		data, err := a.Artifacts.Get(r.Context(), input.InputArtifactDigest, a.testArtifactLimit())
 		if err != nil || a.ValidateTestArtifact(data) != nil {
-			writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_input_artifact")
+			writeTestGenerationError(w, http.StatusBadRequest, "invalid_input_artifact")
 			return
 		}
 	}
 	runID, err := testgenflow.NewRunID()
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_id_unavailable")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_id_unavailable")
 		return
 	}
 	createdAt := a.now()
 	run, err := testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, createdAt)
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_request")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
 	stored, created, err := a.Repository.CreateRun(r.Context(), run)
 	if err != nil {
 		if errors.Is(err, testgenflow.ErrIdempotencyConflict) {
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "idempotency_conflict")
+			writeTestGenerationError(w, http.StatusConflict, "idempotency_conflict")
 			return
 		}
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		return
 	}
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
-		w.Header().Set("Location", "/development/test-generation-runs/"+stored.RunID)
+		w.Header().Set("Location", "/test-generation-runs/"+stored.RunID)
 	}
-	writeTestGenerationDevelopmentResponse(w, status, stored)
+	writeTestGenerationResponse(w, status, stored)
 }
 
-func (a *TestGenerationDevelopmentAPI) getRun(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) getRun(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "development_flow_unconfigured")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "test_generation_unconfigured")
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -266,50 +272,79 @@ func (a *TestGenerationDevelopmentAPI) getRun(w http.ResponseWriter, r *http.Req
 	}
 	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
 	if errors.Is(err, testgenflow.ErrRunNotFound) {
-		writeTestGenerationDevelopmentError(w, http.StatusNotFound, "run_not_found")
+		writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
 		return
 	}
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		return
 	}
-	writeTestGenerationDevelopmentResponse(w, http.StatusOK, run)
+	writeTestGenerationResponse(w, http.StatusOK, run)
 }
 
-func (a *TestGenerationDevelopmentAPI) authenticate(w http.ResponseWriter, r *http.Request) bool {
+func (a *TestGenerationAPI) projectQualityPair(w http.ResponseWriter, r *http.Request) {
+	if !a.authenticate(w, r) {
+		return
+	}
+	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
+	if errors.Is(err, testgenflow.ErrRunNotFound) {
+		writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
+		return
+	}
+	if err != nil {
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+		return
+	}
+	pair, err := a.ProjectQualityPair(r.Context(), run)
+	if errors.Is(err, execution.ErrResultNotReady) || errors.Is(err, testgenflow.ErrRevisionConflict) || errors.Is(err, execution.ErrIdempotencyConflict) {
+		writeTestGenerationError(w, http.StatusConflict, "quality_pair_not_ready")
+		return
+	}
+	if err != nil {
+		slog.Error("completed run quality projection failed", "run_id", run.RunID, "error", err)
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "quality_pair_unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		PairID      string `json:"pair_id"`
+		RunRevision int64  `json:"run_revision"`
+	}{pair.PairID, run.Revision})
+}
+
+func (a *TestGenerationAPI) authenticate(w http.ResponseWriter, r *http.Request) bool {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
-		writeTestGenerationDevelopmentError(w, http.StatusUnauthorized, "unauthorized")
+		writeTestGenerationError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
 	token := strings.TrimPrefix(values[0], "Bearer ")
 	if len(token) != len(a.Config.BearerToken) || subtle.ConstantTimeCompare([]byte(token), []byte(a.Config.BearerToken)) != 1 {
-		writeTestGenerationDevelopmentError(w, http.StatusUnauthorized, "unauthorized")
+		writeTestGenerationError(w, http.StatusUnauthorized, "unauthorized")
 		return false
 	}
 	return true
 }
 
-func (a *TestGenerationDevelopmentAPI) now() time.Time {
+func (a *TestGenerationAPI) now() time.Time {
 	if a.Config.Now != nil {
 		return a.Config.Now().UTC()
 	}
 	return time.Now().UTC()
 }
 
-func writeTestGenerationDevelopmentResponse(w http.ResponseWriter, status int, run testgenflow.Run) {
+func writeTestGenerationResponse(w http.ResponseWriter, status int, run testgenflow.Run) {
 	pipelineResults, generationTaskResults := run.CompatibilityResults()
-	writeJSON(w, status, TestGenerationDevelopmentResponse{
+	writeJSON(w, status, TestGenerationResponse{
 		Run:                   run,
 		PipelineResults:       pipelineResults,
 		GenerationTaskResults: generationTaskResults,
 	})
 }
 
-func writeTestGenerationDevelopmentError(w http.ResponseWriter, status int, code string) {
+func writeTestGenerationError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
 }
 
-func unavailableTestGenerationDevelopment(w http.ResponseWriter, _ *http.Request) {
-	writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "development_flow_unconfigured")
+func unavailableTestGeneration(w http.ResponseWriter, _ *http.Request) {
+	writeTestGenerationError(w, http.StatusServiceUnavailable, "test_generation_unconfigured")
 }

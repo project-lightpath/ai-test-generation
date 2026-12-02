@@ -12,11 +12,11 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
-const MaxDevelopmentArtifactBytes = 40 << 20
+const MaxArtifactBytes = 40 << 20
 
-func (a *TestGenerationDevelopmentAPI) cancelRun(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) cancelRun(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -24,7 +24,7 @@ func (a *TestGenerationDevelopmentAPI) cancelRun(w http.ResponseWriter, r *http.
 	}
 	key, err := requiredIdempotencyKey(r)
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_idempotency_key")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_idempotency_key")
 		return
 	}
 	body, err := decodeJSONBody(w, r, 1024)
@@ -36,24 +36,24 @@ func (a *TestGenerationDevelopmentAPI) cancelRun(w http.ResponseWriter, r *http.
 		ExpectedRevision *int64 `json:"expected_revision"`
 	}
 	if err := decodeOneJSON(body, &input); err != nil || input.ExpectedRevision == nil || *input.ExpectedRevision < 1 {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "expected_revision_required")
+		writeTestGenerationError(w, http.StatusBadRequest, "expected_revision_required")
 		return
 	}
 	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
 	if err != nil {
 		if errors.Is(err, testgenflow.ErrRunNotFound) {
-			writeTestGenerationDevelopmentError(w, http.StatusNotFound, "run_not_found")
+			writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
 		} else {
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		}
 		return
 	}
 	if run.Request.ProfileDigest != a.Config.ProfileDigest {
-		writeTestGenerationDevelopmentError(w, http.StatusConflict, "run_profile_not_active")
+		writeTestGenerationError(w, http.StatusConflict, "run_profile_not_active")
 		return
 	}
 	if run.Request.InputMode != a.Config.InputMode || (run.Request.InputMode == testgenflow.InputModeModelGeneration && (run.Request.Generation == nil || run.Request.Generation.PolicyDigest != a.Config.GenerationPolicyDigest)) {
-		writeTestGenerationDevelopmentError(w, http.StatusConflict, "run_policy_not_active")
+		writeTestGenerationError(w, http.StatusConflict, "run_policy_not_active")
 		return
 	}
 	occurredAt := a.now().Truncate(time.Microsecond)
@@ -68,27 +68,27 @@ func (a *TestGenerationDevelopmentAPI) cancelRun(w http.ResponseWriter, r *http.
 	if err != nil {
 		switch {
 		case errors.Is(err, testgenflow.ErrRunNotFound):
-			writeTestGenerationDevelopmentError(w, http.StatusNotFound, "run_not_found")
+			writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
 		case errors.Is(err, testgenflow.ErrRevisionConflict), errors.Is(err, testgenflow.ErrInvalidTransition), errors.Is(err, testgenflow.ErrEventConflict):
-			writeTestGenerationDevelopmentError(w, http.StatusConflict, "run_changed_or_not_cancellable")
+			writeTestGenerationError(w, http.StatusConflict, "run_changed_or_not_cancellable")
 		default:
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		}
 		return
 	}
-	writeTestGenerationDevelopmentResponse(w, http.StatusAccepted, run)
+	writeTestGenerationResponse(w, http.StatusAccepted, run)
 }
 
-func (a *TestGenerationDevelopmentAPI) testArtifactLimit() int64 {
+func (a *TestGenerationAPI) testArtifactLimit() int64 {
 	if a.MaxTestArtifactBytes > 0 && a.MaxTestArtifactBytes <= 1<<20 {
 		return a.MaxTestArtifactBytes
 	}
 	return 256 << 10
 }
 
-func (a *TestGenerationDevelopmentAPI) uploadTestArtifact(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) uploadTestArtifact(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -100,7 +100,7 @@ func (a *TestGenerationDevelopmentAPI) uploadTestArtifact(w http.ResponseWriter,
 		return
 	}
 	if err := a.ValidateTestArtifact(body); err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusBadRequest, "invalid_test_artifact")
+		writeTestGenerationError(w, http.StatusBadRequest, "invalid_test_artifact")
 		return
 	}
 	ref, err := a.Artifacts.Put(r.Context(), body)
@@ -108,27 +108,27 @@ func (a *TestGenerationDevelopmentAPI) uploadTestArtifact(w http.ResponseWriter,
 		_, err = a.Artifacts.Get(r.Context(), ref.Digest, a.testArtifactLimit())
 	}
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "artifact_retention_failed")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "artifact_retention_failed")
 		return
 	}
-	w.Header().Set("Location", "/development/artifacts/"+ref.Digest)
+	w.Header().Set("Location", "/artifacts/"+ref.Digest)
 	writeJSON(w, http.StatusCreated, map[string]string{"digest": ref.Digest, "mode": "artifact_input"})
 }
 
-func (a *TestGenerationDevelopmentAPI) getArtifact(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) getArtifact(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
 		return
 	}
-	data, err := a.Artifacts.Get(r.Context(), r.PathValue("digest"), MaxDevelopmentArtifactBytes)
+	data, err := a.Artifacts.Get(r.Context(), r.PathValue("digest"), MaxArtifactBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, artifact.ErrInvalidDigest) {
-			writeTestGenerationDevelopmentError(w, http.StatusNotFound, "artifact_not_found")
+			writeTestGenerationError(w, http.StatusNotFound, "artifact_not_found")
 		} else {
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "artifact_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "artifact_unavailable")
 		}
 		return
 	}
@@ -140,9 +140,9 @@ func (a *TestGenerationDevelopmentAPI) getArtifact(w http.ResponseWriter, r *htt
 	_, _ = w.Write(data)
 }
 
-func (a *TestGenerationDevelopmentAPI) getOperations(w http.ResponseWriter, r *http.Request) {
+func (a *TestGenerationAPI) getOperations(w http.ResponseWriter, r *http.Request) {
 	if !a.Ready() {
-		unavailableTestGenerationDevelopment(w, r)
+		unavailableTestGeneration(w, r)
 		return
 	}
 	if !a.authenticate(w, r) {
@@ -151,15 +151,15 @@ func (a *TestGenerationDevelopmentAPI) getOperations(w http.ResponseWriter, r *h
 	runID := r.PathValue("runID")
 	if _, err := a.Repository.GetRun(r.Context(), runID); err != nil {
 		if errors.Is(err, testgenflow.ErrRunNotFound) {
-			writeTestGenerationDevelopmentError(w, http.StatusNotFound, "run_not_found")
+			writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
 		} else {
-			writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
 		}
 		return
 	}
 	ops, err := a.Operations(r.Context(), runID)
 	if err != nil {
-		writeTestGenerationDevelopmentError(w, http.StatusServiceUnavailable, "operation_store_unavailable")
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "operation_store_unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"run_id": runID, "operations": ops})

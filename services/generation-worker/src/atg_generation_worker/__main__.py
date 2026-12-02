@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 
+from .adapter_registry import AdapterConfigurationError, resolve_adapter
 from .harnesses import probe
 from .protocol import MAX_TASK_BYTES, ProtocolError, decode, encode, validate_task
 from .worker import run_task
@@ -66,8 +67,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--allow-model-calls", action="store_true")
     args = parser.parse_args(argv)
     try:
+        adapter = resolve_adapter(os.environ.get("ATG_GENERATION_ADAPTER"))
         if args.command == "probe":
-            sys.stdout.buffer.write(encode(probe()) + b"\n")
+            sys.stdout.buffer.write(encode(probe(adapter)) + b"\n")
             return 0
         if args.task_file:
             with args.task_file.open("rb") as stream:
@@ -82,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.allow_model_calls:
             credential = credential_from_file(args.credential_file) if args.credential_file else os.environ.get("OPENAI_API_KEY", "")
         result = run_task(raw, expected_digest=args.request_digest, credential=credential,
-                          allow_model_calls=args.allow_model_calls)
+                          allow_model_calls=args.allow_model_calls, adapter=adapter)
         output = encode(result) + b"\n"
         if len(output) > decode(raw, MAX_TASK_BYTES)["limits"]["max_output_bytes"]:
             raise ProtocolError("result_size")
@@ -92,6 +94,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.buffer.write(output)
         return 0
     except ProtocolError as error:
+        sys.stderr.write("invalid_input: " + str(error) + "\n")
+        return 2
+    except AdapterConfigurationError as error:
         sys.stderr.write("invalid_input: " + str(error) + "\n")
         return 2
     except Exception:

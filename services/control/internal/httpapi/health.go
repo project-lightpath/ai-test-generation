@@ -1,22 +1,26 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 )
 
 type Dependencies struct {
-	Postgres      bool
-	ArtifactStore bool
-	Provider      bool
-	Execution     *ExecutionAPI
+	Postgres          bool
+	ArtifactStore     bool
+	Provider          bool
+	Execution         *ExecutionAPI
+	ExecutionOptional bool
+	TestGeneration    *TestGenerationAPI
+	ApplicationReady  func(context.Context) error
 }
 
 func NewHandler(dependencies Dependencies) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health/live", live)
-	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, _ *http.Request) {
-		ready(w, dependencies)
+	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
+		ready(w, r.Context(), dependencies)
 	})
 	if dependencies.Execution != nil {
 		dependencies.Execution.Register(mux)
@@ -27,6 +31,9 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		mux.HandleFunc("GET /execution-pairs/{pairID}/quality/{qualityID}", unavailable)
 		mux.HandleFunc("GET /executions/{taskID}", unavailable)
 		mux.HandleFunc("POST /execution-pairs/{pairID}/cancel", unavailable)
+	}
+	if dependencies.TestGeneration != nil {
+		dependencies.TestGeneration.Register(mux)
 	}
 	return mux
 }
@@ -39,13 +46,21 @@ func live(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "alive"})
 }
 
-func ready(w http.ResponseWriter, dependencies Dependencies) {
+func ready(w http.ResponseWriter, ctx context.Context, dependencies Dependencies) {
 	checks := map[string]string{
 		"postgres":       dependencyStatus(dependencies.Postgres),
 		"artifact_store": dependencyStatus(dependencies.ArtifactStore),
 		"provider":       dependencyStatus(dependencies.Provider),
-		"execution_api":  dependencyStatus(dependencies.Execution.Ready()),
-		"quality_api":    dependencyStatus(dependencies.Execution.QualityReady()),
+	}
+	if dependencies.Execution != nil {
+		checks["execution_api"] = dependencyStatus(dependencies.Execution.Ready())
+		checks["quality_api"] = dependencyStatus(dependencies.Execution.QualityReady())
+	} else if !dependencies.ExecutionOptional {
+		checks["execution_api"] = "unconfigured"
+		checks["quality_api"] = "unconfigured"
+	}
+	if dependencies.ApplicationReady != nil {
+		checks["application"] = dependencyStatus(dependencies.ApplicationReady(ctx) == nil)
 	}
 	status := http.StatusOK
 	state := "ready"

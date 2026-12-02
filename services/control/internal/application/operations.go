@@ -1,4 +1,4 @@
-package localservice
+package application
 
 import (
 	"context"
@@ -18,6 +18,20 @@ import (
 type operations struct {
 	service *Service
 	claim   testgenflow.FlowClaim
+}
+
+func isExecutionOperationKind(kind string) bool {
+	return strings.HasPrefix(kind, "execution:") || strings.HasPrefix(kind, "maven:")
+}
+
+func executionOperationPhase(kind string) (string, bool) {
+	if strings.HasPrefix(kind, "execution:") {
+		return strings.TrimPrefix(kind, "execution:"), true
+	}
+	if strings.HasPrefix(kind, "maven:") {
+		return strings.TrimPrefix(kind, "maven:"), true
+	}
+	return "", false
 }
 
 func (o *operations) execute(ctx context.Context, key, kind string, input any, call func(bool) (any, error), output any) error {
@@ -52,7 +66,7 @@ func (o *operations) execute(ctx context.Context, key, kind string, input any, c
 		if errors.As(err, &failure) && failure.OutcomeUnknown {
 			state = "unknown"
 		}
-		diagnostic := "local worker operation failed; inspect retained worker evidence"
+		diagnostic := "execution worker operation failed; inspect retained evidence"
 		if errors.As(err, &failure) {
 			diagnostic = singleLine(failure.Diagnostic)
 		}
@@ -84,7 +98,7 @@ func (o *operations) recordedFailure(ctx context.Context, kind, state, diagnosti
 	if json.Unmarshal(result, &retained) != nil || retained.EvidenceRef == "" {
 		return failure
 	}
-	if _, err := o.service.config.Artifacts.Get(ctx, retained.EvidenceRef, httpapi.MaxDevelopmentArtifactBytes); err != nil {
+	if _, err := o.service.config.Artifacts.Get(ctx, retained.EvidenceRef, httpapi.MaxArtifactBytes); err != nil {
 		return &testgenflow.WorkerFailure{Diagnostic: "recorded worker failure evidence is unavailable", OutcomeUnknown: true, Cause: err}
 	}
 	if kind == "source" && state == "failed" {
@@ -101,7 +115,7 @@ func singleLine(value string) string {
 		value = value[:512]
 	}
 	if value == "" {
-		return "local worker operation failed"
+		return "execution worker operation failed"
 	}
 	return value
 }
@@ -124,11 +138,11 @@ func (o *operations) PrepareTestArtifact(ctx context.Context, work testgenflow.W
 	return result, err
 }
 
-func (o *operations) RunMaven(ctx context.Context, work testgenflow.MavenWorkRequest) (testgenflow.MavenResult, error) {
-	var result testgenflow.MavenResult
-	err := o.execute(ctx, work.IdempotencyKey, "maven:"+string(work.Phase), work, func(reconcile bool) (any, error) {
+func (o *operations) RunExecution(ctx context.Context, work testgenflow.ExecutionRequest) (testgenflow.ExecutionResult, error) {
+	var result testgenflow.ExecutionResult
+	err := o.execute(ctx, work.IdempotencyKey, "execution:"+string(work.Phase), work, func(reconcile bool) (any, error) {
 		work.ReconcileOnly = work.ReconcileOnly || reconcile
-		return o.service.config.Worker.RunMaven(ctx, work)
+		return o.service.config.Worker.RunExecution(ctx, work)
 	}, &result)
 	if err == nil && !result.Succeeded {
 		run, readErr := o.service.config.Repository.GetRun(ctx, work.RunID)
@@ -138,7 +152,7 @@ func (o *operations) RunMaven(ctx context.Context, work testgenflow.MavenWorkReq
 		if run.Status == testgenflow.StatusCancelRequested {
 			return result, testgenflow.ErrWorkPending
 		}
-		if work.Request.InputMode == testgenflow.InputModeModelGeneration && work.Phase == testgenflow.MavenPhaseFocusedTests && work.Attempt < run.MaxAttempts {
+		if work.Request.InputMode == testgenflow.InputModeModelGeneration && work.Phase == testgenflow.ExecutionPhaseFocusedTests && work.Attempt < run.MaxAttempts {
 			// Source receipts remain the authority for the next attempt's context.
 			// Completed containers are sealed; run-wide cleanup belongs to the
 			// terminal/publishing path, not a retryable focused observation.
@@ -171,7 +185,7 @@ func (o *operations) cancel(ctx context.Context, run testgenflow.Run) error {
 		var prepared, modelPrepared []string
 		external, modelExternal := 0, 0
 		for _, op := range ops {
-			if op.Kind == "source" || strings.HasPrefix(op.Kind, "maven:") {
+			if op.Kind == "source" || isExecutionOperationKind(op.Kind) {
 				external++
 				if op.State == "prepared" || op.State == "unknown" {
 					prepared = append(prepared, op.Key)
@@ -185,7 +199,7 @@ func (o *operations) cancel(ctx context.Context, run testgenflow.Run) error {
 			}
 		}
 		if external == 0 && modelExternal == 0 {
-			data, _ := json.Marshal(map[string]any{"schema_version": "local-cancellation/v1", "run_id": run.RunID, "termination_confirmed": true, "external_operations_dispatched": false})
+			data, _ := json.Marshal(map[string]any{"schema_version": "atg.cancellation_evidence/v1", "run_id": run.RunID, "termination_confirmed": true, "external_operations_dispatched": false})
 			ref, err := o.service.config.Artifacts.Put(ctx, data)
 			if err == nil {
 				_, err = o.service.config.Artifacts.Get(ctx, ref.Digest, 4096)
@@ -224,7 +238,7 @@ func (o *operations) cancel(ctx context.Context, run testgenflow.Run) error {
 			}
 		}
 		for _, ref := range refs {
-			raw, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxDevelopmentArtifactBytes)
+			raw, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxArtifactBytes)
 			if err != nil {
 				return nil, fmt.Errorf("%w: cancellation manifest readback is unavailable", testgenflow.ErrWorkPending)
 			}
@@ -240,10 +254,10 @@ func (o *operations) cancel(ctx context.Context, run testgenflow.Run) error {
 			if len(refs) == 0 {
 				return nil, failure
 			}
-			data, _ := json.Marshal(map[string]any{"schema_version": "local-generation-cancellation/v1", "run_id": run.RunID, "termination_confirmed": false, "component_manifest_refs": refs})
+			data, _ := json.Marshal(map[string]any{"schema_version": "atg.cancellation_evidence/v1", "run_id": run.RunID, "termination_confirmed": false, "component_manifest_refs": refs})
 			ref, err := o.service.config.Artifacts.Put(ctx, data)
 			if err == nil {
-				_, err = o.service.config.Artifacts.Get(ctx, ref.Digest, httpapi.MaxDevelopmentArtifactBytes)
+				_, err = o.service.config.Artifacts.Get(ctx, ref.Digest, httpapi.MaxArtifactBytes)
 			}
 			if err != nil {
 				return nil, fmt.Errorf("%w: partial cancellation evidence unavailable", testgenflow.ErrWorkPending)
@@ -253,10 +267,10 @@ func (o *operations) cancel(ctx context.Context, run testgenflow.Run) error {
 		if modelExternal == 0 {
 			return refs[0], nil
 		}
-		data, _ := json.Marshal(map[string]any{"schema_version": "local-generation-cancellation/v1", "run_id": run.RunID, "termination_confirmed": true, "component_manifest_refs": refs})
+		data, _ := json.Marshal(map[string]any{"schema_version": "atg.cancellation_evidence/v1", "run_id": run.RunID, "termination_confirmed": true, "component_manifest_refs": refs})
 		ref, err := o.service.config.Artifacts.Put(ctx, data)
 		if err == nil {
-			_, err = o.service.config.Artifacts.Get(ctx, ref.Digest, httpapi.MaxDevelopmentArtifactBytes)
+			_, err = o.service.config.Artifacts.Get(ctx, ref.Digest, httpapi.MaxArtifactBytes)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: cancellation manifest retention is unavailable", testgenflow.ErrWorkPending)
@@ -338,6 +352,7 @@ func (o *operations) retainResult(ctx context.Context, work testgenflow.WorkRequ
 	}
 	retained := []testgenflow.Operation{}
 	phases := map[string]bool{}
+	var focusedRef, qualityMaterializationRef string
 	for _, op := range ops {
 		if op.Kind == "publish_patch" || op.Kind == "publication_evidence" {
 			continue
@@ -345,41 +360,55 @@ func (o *operations) retainResult(ctx context.Context, work testgenflow.WorkRequ
 		if op.State != "completed" {
 			return "", errors.New("cannot finalize a run with unresolved operations")
 		}
-		if strings.HasPrefix(op.Kind, "maven:") {
-			var result testgenflow.MavenResult
+		phase, executionOperation := executionOperationPhase(op.Kind)
+		if executionOperation {
+			var result testgenflow.ExecutionResult
 			if json.Unmarshal(op.Result, &result) != nil || result.EvidenceRef == "" {
-				return "", errors.New("Maven phase lacks successful retained evidence")
+				return "", errors.New("execution phase lacks successful retained evidence")
 			}
 			if _, err := o.service.config.Artifacts.Get(ctx, result.EvidenceRef, 32<<20); err != nil {
 				return "", err
 			}
-			phase := strings.TrimPrefix(op.Kind, "maven:")
 			attempt := work.Attempt
-			if phase == string(testgenflow.MavenPhasePackage) {
+			if phase == string(testgenflow.ExecutionPhasePackage) {
 				attempt = 0
 			}
 			selected := op.Key == testgenflow.WorkKey(work.RunID, phase, attempt)
 			if selected && !result.Succeeded {
-				return "", errors.New("selected Maven phase did not pass")
+				return "", errors.New("selected execution phase did not pass")
 			}
 			if !selected {
-				if op.Kind != "maven:focused_tests" || work.Request.InputMode != testgenflow.InputModeModelGeneration {
-					return "", errors.New("unexpected historical Maven operation")
+				if phase != string(testgenflow.ExecutionPhaseFocusedTests) || work.Request.InputMode != testgenflow.InputModeModelGeneration {
+					return "", errors.New("unexpected historical execution operation")
 				}
 				retained = append(retained, op)
 				continue
+			}
+			if phase == string(testgenflow.ExecutionPhaseFocusedTests) {
+				focusedRef = result.EvidenceRef
 			}
 		}
 		if strings.HasPrefix(op.Kind, "generation:") && op.Key != testgenflow.WorkKey(work.RunID, "generate", work.Attempt)+":"+strings.TrimPrefix(op.Kind, "generation:") {
 			retained = append(retained, op)
 			continue
 		}
-		phases[op.Kind] = true
+		if op.Kind == "generation:materialize" {
+			var materialized testgenflow.GenerationResult
+			if err := json.Unmarshal(op.Result, &materialized); err != nil {
+				return "", err
+			}
+			qualityMaterializationRef = materialized.QualityMaterializationRef
+		}
+		if phase, ok := executionOperationPhase(op.Kind); ok {
+			phases["execution:"+phase] = true
+		} else {
+			phases[op.Kind] = true
+		}
 		retained = append(retained, op)
 	}
-	required := []string{"source", "artifact_input", "maven:package", "maven:focused_tests", "maven:verify"}
+	required := []string{"source", "artifact_input", "execution:package", "execution:focused_tests", "execution:verify"}
 	if work.Request.InputMode == testgenflow.InputModeModelGeneration {
-		required = []string{"source", "maven:package", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "maven:focused_tests", "maven:verify"}
+		required = []string{"source", "execution:package", "generation:analyze", "generation:plan", "generation:code", "generation:materialize", "execution:focused_tests", "execution:verify"}
 	}
 	for _, kind := range required {
 		if !phases[kind] {
@@ -391,31 +420,38 @@ func (o *operations) retainResult(ctx context.Context, work testgenflow.WorkRequ
 		return "", err
 	}
 	for _, ref := range evidence {
-		if _, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxDevelopmentArtifactBytes); err != nil {
+		if _, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxArtifactBytes); err != nil {
 			return "", err
 		}
 	}
 	manifest := struct {
-		SchemaVersion      string                         `json:"schema_version"`
-		Mode               string                         `json:"mode"`
-		RunID              string                         `json:"run_id"`
-		Request            testgenflow.Request            `json:"request"`
-		ResolvedCommit     string                         `json:"resolved_commit"`
-		TestArtifactDigest string                         `json:"test_artifact_digest"`
-		PatchDigest        string                         `json:"patch_digest"`
-		ChangedTestPaths   []string                       `json:"changed_test_paths"`
-		Operations         []testgenflow.Operation        `json:"operations"`
-		WorkerEvidence     []string                       `json:"worker_evidence"`
-		CleanupConfirmed   bool                           `json:"cleanup_confirmed"`
-		Reviews            []testgenflow.GenerationReview `json:"reviews,omitempty"`
-		AcceptedAttempt    int                            `json:"accepted_attempt,omitempty"`
-	}{"local-execution-result/v1", work.Request.InputMode + "_patch_only", work.RunID, work.Request, work.ResolvedCommit, work.TestArtifactDigest, work.PatchDigest, work.ChangedTestPaths, retained, evidence, false, nil, work.Attempt}
+		SchemaVersion         string                         `json:"schema_version"`
+		Mode                  string                         `json:"mode"`
+		RunID                 string                         `json:"run_id"`
+		Request               testgenflow.Request            `json:"request"`
+		ResolvedCommit        string                         `json:"resolved_commit"`
+		TestArtifactDigest    string                         `json:"test_artifact_digest"`
+		PatchDigest           string                         `json:"patch_digest"`
+		ChangedTestPaths      []string                       `json:"changed_test_paths"`
+		Operations            []testgenflow.Operation        `json:"operations"`
+		WorkerEvidence        []string                       `json:"worker_evidence"`
+		CleanupConfirmed      bool                           `json:"cleanup_confirmed"`
+		Reviews               []testgenflow.GenerationReview `json:"reviews,omitempty"`
+		AcceptedAttempt       int                            `json:"accepted_attempt,omitempty"`
+		QualityObservationRef string                         `json:"quality_observation_ref,omitempty"`
+	}{"atg.execution_run_manifest/v1", work.Request.InputMode + "_patch_only", work.RunID, work.Request, work.ResolvedCommit, work.TestArtifactDigest, work.PatchDigest, work.ChangedTestPaths, retained, evidence, false, nil, work.Attempt, ""}
 	if work.Request.InputMode == testgenflow.InputModeModelGeneration {
 		run, err := o.service.config.Repository.GetRun(ctx, work.RunID)
 		if err != nil {
 			return "", err
 		}
 		manifest.Reviews = run.Reviews
+	}
+	if qualityMaterializationRef != "" {
+		manifest.QualityObservationRef, err = o.service.retainFocusedQualityEvidence(ctx, work, qualityMaterializationRef, focusedRef)
+		if err != nil {
+			return "", err
+		}
 	}
 	put := func() (string, error) {
 		data, err := json.Marshal(manifest)

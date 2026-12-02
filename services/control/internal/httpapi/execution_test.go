@@ -250,7 +250,7 @@ func TestQualityDecisionIsAuthorizedRevisionBoundAndIdempotent(t *testing.T) {
 	if err := json.Unmarshal(first.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Contract != "atg.quality" || result.Analyzer.ID != "java-source" || result.Outcome != quality.OutcomeInconclusive || result.EvaluatedRevision != 3 || result.DecisionRevision != 1 {
+	if result.Contract != "atg.quality" || result.Analyzer.ID != "test-normalized" || result.Outcome != quality.OutcomeInconclusive || result.EvaluatedRevision != 3 || result.DecisionRevision != 1 {
 		t.Fatalf("quality result = %#v", result)
 	}
 	if authorizer.permission != PermissionEvaluateQuality || authorizer.resource != "pair-1" || audit.last.Permission != PermissionEvaluateQuality || audit.last.IdempotencyKey != "quality-1" || audit.last.RequestDigest != digestBytes(body) {
@@ -345,7 +345,7 @@ func newExecutionHandler() (http.Handler, *fakeExecutionRepository, *fakeAuthent
 	api := &ExecutionAPI{
 		Repository: repository, Authenticator: authenticator, Authorizer: authorizer,
 		QualityRepository: repository, QualityResolver: qualityResolver,
-		QualityAnalyzer: quality.JavaSourceAnalyzer{AnalyzerIdentity: execution.Identity{Kind: "quality-analyzer", ID: "java-source", Version: "1.0.0", Digest: testDigest("d")}},
+		QualityAnalyzer: testQualityAnalyzer{},
 		Resolver:        resolver, Audit: audit, Clock: fixedAPITime{now},
 	}
 	return NewHandler(Dependencies{Execution: api}), repository, authenticator, authorizer, resolver, audit, now
@@ -356,9 +356,47 @@ func readyExecutionAPI() *ExecutionAPI {
 	return &ExecutionAPI{
 		Repository: repository, Authenticator: authenticator, Authorizer: authorizer,
 		QualityRepository: repository, QualityResolver: &fakeQualityInputResolver{currentRunRevision: 3},
-		QualityAnalyzer: quality.JavaSourceAnalyzer{AnalyzerIdentity: execution.Identity{Kind: "quality-analyzer", ID: "java-source", Version: "1.0.0", Digest: testDigest("d")}},
+		QualityAnalyzer: testQualityAnalyzer{},
 		Resolver:        resolver, Audit: audit, Clock: fixedAPITime{now},
 	}
+}
+
+type testQualityAnalyzer struct{}
+
+func (testQualityAnalyzer) Identity() execution.Identity {
+	return execution.Identity{Kind: "quality-analyzer", ID: "test-normalized", Version: quality.GateVersion, Digest: testDigest("a")}
+}
+
+func (a testQualityAnalyzer) Analyze(testsBytes, baselineBytes []byte, testsDigest, baselineDigest string) quality.Analysis {
+	return quality.Analysis{
+		Identity: a.Identity(), InputDigest: quality.AnalysisInputDigest(testsDigest, baselineDigest),
+		Tests: []quality.TestFact{{
+			ID: "sample.GeneratedTest#detectsTarget", Path: "test-source", Fingerprint: testDigest("b"),
+			AssertionCount: 1, StrongAssertions: 1, AssertionAnalysisComplete: true,
+			Assertions:  []quality.AssertionFact{{API: "assertion", TargetCalls: []string{"com.example.Target#handle"}, ExpressionDigest: testDigest("c"), ContextDigest: testDigest("d")}},
+			TargetCalls: []string{"com.example.Target#handle"}, TargetAnalysisComplete: true,
+		}},
+	}
+}
+
+func (testQualityAnalyzer) NormalizeReports(resultBytes []byte, reports []quality.ReportArtifactEvidence) (quality.CheckStatus, string) {
+	var result execution.ExecutionResult
+	if json.Unmarshal(resultBytes, &result) != nil || result.Validate() != nil || len(reports) != len(result.Tests.ReportArtifacts) || len(reports) == 0 {
+		return quality.CheckInconclusive, "test reports do not bind the execution summary"
+	}
+	for _, ref := range result.Tests.ReportArtifacts {
+		matched := false
+		for _, report := range reports {
+			if report.Reference == ref && report.Reference.Digest == digestBytes(report.Bytes) && report.Reference.SizeBytes == int64(len(report.Bytes)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return quality.CheckInconclusive, "test report bytes do not match their artifact references"
+		}
+	}
+	return quality.CheckPass, ""
 }
 
 func validCreateRequest() CreatePairRequest {

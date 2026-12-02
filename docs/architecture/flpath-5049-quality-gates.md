@@ -84,3 +84,22 @@ Failure-register tests cover missing, stale, ambiguous, unsupported, and
 conflicting evidence; duplicate and weakened tests; incomplete collection;
 unexpected pair identities; and each differential expectation mismatch.
 Synthetic replay fixtures are the required proof before live integration.
+
+## Benign Differential Smoke
+
+`scripts/validate_local_quality.py` exercises the authenticated control API
+without a live model. Give it the ID of an already persisted canonical pair
+for an ordinary behavior regression and the expected authoritative run revision.
+The same approved test must fail on the immutable base and pass on the immutable
+candidate. The script reads the pair's task revisions and result references,
+posts the quality request, requires `fixed_behavior` and all six checks to pass,
+and verifies that GET, same-key replay, and fresh-key replay return the same
+decision and `decision_revision`. A non-passing decision is not a smoke pass.
+
+This is an API and persistence smoke test, not an execution-evidence producer.
+It does not submit or execute tests, create canonical evidence, or convert
+single-subject development results into canonical pairs. The operator must
+obtain the pair and attributable evidence through a canonical producer or an
+authorized canonical import path. If neither is available, the smoke is blocked;
+do not manufacture a fixture or seed forged evidence to make it pass. See the
+[development harness invocation](../../deploy/development-harness/README.md#benign-differential-quality-smoke).

@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const DefaultMaxGenerationAttempts = 6
@@ -329,7 +331,7 @@ func (r Run) Apply(event Event) (Run, error) {
 			return Run{}, fmt.Errorf("%w: baseline result is not expected at this stage", ErrInvalidTransition)
 		}
 		if !event.Succeeded {
-			return failedRun(r, event, "baseline Maven package failed")
+			return failedRun(r, event, "baseline execution failed")
 		}
 		if r.Request.InputMode == InputModeArtifactInput {
 			next.Stage = StageArtifactInput
@@ -462,7 +464,7 @@ func (r Run) Apply(event Event) (Run, error) {
 			return Run{}, fmt.Errorf("%w: final verification is not expected at this stage", ErrInvalidTransition)
 		}
 		if !event.Succeeded {
-			return failedRun(r, event, "final Maven verify failed")
+			return failedRun(r, event, "final verification failed")
 		}
 		evidenceRef, err := boundedValue(event.EvidenceRef, 2048, "verification evidence reference")
 		if err != nil || evidenceRef == "" {
@@ -793,19 +795,8 @@ func validateTestPaths(values []string) ([]string, error) {
 	paths := append([]string(nil), values...)
 	seen := make(map[string]struct{}, len(paths))
 	for _, value := range paths {
-		if value == "" || strings.ContainsAny(value, "\\\x00") || path.IsAbs(value) || path.Clean(value) != value || len(value) > 1024 || strings.HasPrefix(value, "../") {
+		if value == "" || value == "." || value == ".." || strings.HasPrefix(value, "../") || strings.ContainsAny(value, "\\:\x00") || path.IsAbs(value) || path.Clean(value) != value || len(value) > 1024 || strings.IndexFunc(value, unicode.IsControl) >= 0 || !utf8.ValidString(value) {
 			return nil, fmt.Errorf("%w: changed test path is not normalized and relative", ErrInvalidEvent)
-		}
-		parts := strings.Split(value, "/")
-		underTest := false
-		for i := 0; i+2 < len(parts); i++ {
-			if parts[i] == "src" && parts[i+1] == "test" {
-				underTest = true
-				break
-			}
-		}
-		if !underTest || !strings.HasSuffix(value, ".java") {
-			return nil, fmt.Errorf("%w: only Java files under a src/test tree are accepted", ErrInvalidEvent)
 		}
 		if _, exists := seen[value]; exists {
 			return nil, fmt.Errorf("%w: changed test paths must be unique", ErrInvalidEvent)

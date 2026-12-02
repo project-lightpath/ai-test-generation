@@ -18,14 +18,14 @@ import (
 const testGenerationRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func TestDevelopmentAPIStartsPinnedRunAndProjectsLegacyFields(t *testing.T) {
-	api, repository := newTestGenerationDevelopmentAPI()
-	server := NewTestGenerationDevelopmentHandler(api)
+	api, repository := newTestGenerationAPI()
+	server := NewTestGenerationHandler(api)
 	requestBody := `{"issue_iid":"42"}`
-	response := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", requestBody, "trigger:42", api.Config.BearerToken)
+	response := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", requestBody, "trigger:42", api.Config.BearerToken)
 	if response.Code != http.StatusCreated {
 		t.Fatalf("start status = %d, body %s", response.Code, response.Body.String())
 	}
-	var body TestGenerationDevelopmentResponse
+	var body TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode start response: %v", err)
 	}
@@ -42,15 +42,15 @@ func TestDevelopmentAPIStartsPinnedRunAndProjectsLegacyFields(t *testing.T) {
 	if body.GenerationTaskResults.Attempts != "0" || body.GenerationTaskResults.LastError != "" {
 		t.Fatalf("initial generation task results = %#v", body.GenerationTaskResults)
 	}
-	if response.Header().Get("Location") != "/development/test-generation-runs/"+body.Run.RunID {
+	if response.Header().Get("Location") != "/test-generation-runs/"+body.Run.RunID {
 		t.Fatalf("Location = %q", response.Header().Get("Location"))
 	}
 
-	replayed := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", requestBody, "trigger:42", api.Config.BearerToken)
+	replayed := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", requestBody, "trigger:42", api.Config.BearerToken)
 	if replayed.Code != http.StatusOK {
 		t.Fatalf("idempotent start status = %d, body %s", replayed.Code, replayed.Body.String())
 	}
-	var replayedBody TestGenerationDevelopmentResponse
+	var replayedBody TestGenerationResponse
 	if err := json.Unmarshal(replayed.Body.Bytes(), &replayedBody); err != nil || replayedBody.Run.RunID != body.Run.RunID {
 		t.Fatalf("idempotent response = %#v, err %v", replayedBody, err)
 	}
@@ -60,55 +60,55 @@ func TestDevelopmentAPIStartsPinnedRunAndProjectsLegacyFields(t *testing.T) {
 }
 
 func TestDevelopmentAPIRejectsChangedIdempotencyAndUnconfiguredSource(t *testing.T) {
-	api, _ := newTestGenerationDevelopmentAPI()
-	server := NewTestGenerationDevelopmentHandler(api)
-	started := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", `{"issue_iid":"42"}`, "trigger:42", api.Config.BearerToken)
+	api, _ := newTestGenerationAPI()
+	server := NewTestGenerationHandler(api)
+	started := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", `{"issue_iid":"42"}`, "trigger:42", api.Config.BearerToken)
 	if started.Code != http.StatusCreated {
 		t.Fatalf("start status = %d, body %s", started.Code, started.Body.String())
 	}
-	changed := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", `{"issue_iid":"42","base_branch":"release"}`, "trigger:42", api.Config.BearerToken)
+	changed := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", `{"issue_iid":"42","base_branch":"release"}`, "trigger:42", api.Config.BearerToken)
 	if changed.Code != http.StatusConflict {
 		t.Fatalf("changed idempotent request status = %d, body %s", changed.Code, changed.Body.String())
 	}
-	unknownSource := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", `{"repository_url":"https://attacker.example/repo.git","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`, "other-trigger", api.Config.BearerToken)
+	unknownSource := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", `{"repository_url":"https://attacker.example/repo.git","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`, "other-trigger", api.Config.BearerToken)
 	if unknownSource.Code != http.StatusBadRequest {
 		t.Fatalf("unconfigured source fields status = %d, body %s", unknownSource.Code, unknownSource.Body.String())
 	}
 }
 
 func TestDevelopmentAPIRequiresDevelopmentBearerToken(t *testing.T) {
-	api, _ := newTestGenerationDevelopmentAPI()
-	server := NewTestGenerationDevelopmentHandler(api)
+	api, _ := newTestGenerationAPI()
+	server := NewTestGenerationHandler(api)
 	for _, token := range []string{"", "wrong-token"} {
-		response := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", `{}`, "trigger:42", token)
+		response := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", `{}`, "trigger:42", token)
 		if response.Code != http.StatusUnauthorized {
 			t.Errorf("token %q status = %d, want 401", token, response.Code)
 		}
 	}
 	unconfigured := httptest.NewRecorder()
-	NewTestGenerationDevelopmentHandler(nil).ServeHTTP(unconfigured, httptest.NewRequest(http.MethodPost, "/development/test-generation-runs", nil))
+	NewTestGenerationHandler(nil).ServeHTTP(unconfigured, httptest.NewRequest(http.MethodPost, "/test-generation-runs", nil))
 	if unconfigured.Code != http.StatusServiceUnavailable {
 		t.Fatalf("disabled development API status = %d, want 503", unconfigured.Code)
 	}
 }
 
 func TestDevelopmentAPIDoesNotLetWorkerCallerMutateRunState(t *testing.T) {
-	api, _ := newTestGenerationDevelopmentAPI()
-	server := NewTestGenerationDevelopmentHandler(api)
-	started := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", `{"issue_iid":"42"}`, "trigger:42", api.Config.BearerToken)
-	var body TestGenerationDevelopmentResponse
+	api, _ := newTestGenerationAPI()
+	server := NewTestGenerationHandler(api)
+	started := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", `{"issue_iid":"42"}`, "trigger:42", api.Config.BearerToken)
+	var body TestGenerationResponse
 	if err := json.Unmarshal(started.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	workerMutation := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs/"+body.Run.RunID+"/events", `{}`, "", api.Config.BearerToken)
+	workerMutation := testGenerationRequest(server, http.MethodPost, "/test-generation-runs/"+body.Run.RunID+"/events", `{}`, "", api.Config.BearerToken)
 	if workerMutation.Code != http.StatusNotFound {
 		t.Fatalf("unexposed worker mutation status = %d, want 404", workerMutation.Code)
 	}
-	get := testGenerationRequest(server, http.MethodGet, "/development/test-generation-runs/"+body.Run.RunID, "", "", api.Config.BearerToken)
+	get := testGenerationRequest(server, http.MethodGet, "/test-generation-runs/"+body.Run.RunID, "", "", api.Config.BearerToken)
 	if get.Code != http.StatusOK {
 		t.Fatalf("get run status = %d, body %s", get.Code, get.Body.String())
 	}
-	var unchanged TestGenerationDevelopmentResponse
+	var unchanged TestGenerationResponse
 	if err := json.Unmarshal(get.Body.Bytes(), &unchanged); err != nil {
 		t.Fatal(err)
 	}
@@ -118,15 +118,15 @@ func TestDevelopmentAPIDoesNotLetWorkerCallerMutateRunState(t *testing.T) {
 }
 
 func TestDevelopmentAPIRejectsWeakConfiguration(t *testing.T) {
-	api, _ := newTestGenerationDevelopmentAPI()
+	api, _ := newTestGenerationAPI()
 	api.Config.BearerToken = "short"
-	response := testGenerationRequest(NewTestGenerationDevelopmentHandler(api), http.MethodPost, "/development/test-generation-runs", `{}`, "trigger:42", "short")
+	response := testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs", `{}`, "trigger:42", "short")
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("weak configuration status = %d, want 503", response.Code)
 	}
-	api, _ = newTestGenerationDevelopmentAPI()
+	api, _ = newTestGenerationAPI()
 	api.Config.ProfileDigest = ""
-	response = testGenerationRequest(NewTestGenerationDevelopmentHandler(api), http.MethodPost, "/development/test-generation-runs", `{}`, "trigger:42", api.Config.BearerToken)
+	response = testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs", `{}`, "trigger:42", api.Config.BearerToken)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing Maven profile identity status = %d, want 503", response.Code)
 	}
@@ -147,12 +147,12 @@ func TestOfflineSimulationEndpointRejectsUnknownFieldsAndScenarios(t *testing.T)
 	}
 }
 
-func newTestGenerationDevelopmentAPI() (*TestGenerationDevelopmentAPI, *memoryTestGenerationRepository) {
+func newTestGenerationAPI() (*TestGenerationAPI, *memoryTestGenerationRepository) {
 	now := time.Date(2026, 11, 18, 20, 0, 0, 0, time.UTC)
 	repository := &memoryTestGenerationRepository{runs: make(map[string]testgenflow.Run), keys: make(map[string]string), events: make(map[string]map[string]string)}
-	return &TestGenerationDevelopmentAPI{
+	return &TestGenerationAPI{
 		Repository: repository,
-		Config: TestGenerationDevelopmentConfig{
+		Config: TestGenerationConfig{
 			BearerToken:       strings.Repeat("d", 32),
 			RepositoryURL:     "https://gitlab.example/group/spring-demo.git",
 			PinnedRevision:    testGenerationRevision,

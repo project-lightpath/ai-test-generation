@@ -17,7 +17,7 @@ type generationSettings struct {
 	policyFile     string
 	image          string
 	credentialFile string
-	reviewer       httpapi.TestGenerationDevelopmentConfig
+	reviewer       httpapi.TestGenerationConfig
 	attempts       int
 	reviewTTL      time.Duration
 }
@@ -52,7 +52,7 @@ func loadGenerationSettings(getenv func(string) string) (generationSettings, err
 	s.reviewer.ReviewAuthorizationRef = getenv("ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF")
 	s.reviewer.ReviewGateMode = getenv("ATG_GENERATION_REVIEW_GATE_MODE")
 	s.reviewer.InputMode = s.mode
-	if !httpapi.ValidDevelopmentReviewer(s.reviewer) {
+	if !httpapi.ValidReviewer(s.reviewer) {
 		return s, fmt.Errorf("model mode requires a configured reviewer identity, developer/reviewer role, authorization reference, and a manual or automatic review gate mode")
 	}
 	s.attempts = 2

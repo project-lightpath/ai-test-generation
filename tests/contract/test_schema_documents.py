@@ -108,6 +108,36 @@ class ContractSchemaTests(unittest.TestCase):
             with self.subTest(phase=phase, output=output), self.assertRaises(ValidationError):
                 validator.validate({**original, "phase": phase, "output": output})
 
+    def test_generation_stage_result_schema_validates_explicit_plan_quality_mapping(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        scenario = {"name": "initial balance", "source_paths": ["src/main/java/example/Account.java"],
+                    "test_path": "src/test/java/example/AccountTest.java", "behavior": "Initial balance",
+                    "oracle": "Assert zero"}
+        ids = ["example.AccountTest#zero", "example.AccountTest#empty"]
+        symbols = ["example.Account#balance"]
+        mapped = {"test_ids": ids, "target_symbols": symbols,
+                  "expected_outcomes": {"base": "fail", "candidate": "pass"}}
+
+        def document(fields):
+            return {**original, "phase": "plan", "output": {"summary": "Test initial balance",
+                    "limitations": [], "scenarios": [{**scenario, **fields}]}}
+
+        for fields in ({}, {"expected_outcomes": {"base": "any"}}, mapped):
+            validator.validate(document(fields))
+        for fields in ({"test_ids": ids}, {"target_symbols": symbols},
+                       {**mapped, "expected_outcomes": {"candidate": "pass"}},
+                       {**mapped, "test_ids": []}, {**mapped, "target_symbols": None},
+                       {**mapped, "test_ids": ids * 2}, {**mapped, "target_symbols": symbols * 2},
+                       {**mapped, "test_ids": ["AccountTest#zero"]},
+                       {**mapped, "target_symbols": ["example.Account#balance\n"]},
+                       {**mapped, "target_symbols": ["Account#balance"]},
+                       {**mapped, "target_symbols": ["example.Account#balance()"]},
+                       {**mapped, "test_ids": [f"example.AccountTest#test{i}" for i in range(129)]},
+                       {**mapped, "target_symbols": ["example.Account#" + "a" * 513]}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                validator.validate(document(fields))
+
     def test_every_contract_has_discriminator_and_version(self):
         for name in EXPECTED:
             with self.subTest(name=name):

@@ -17,21 +17,21 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
-func TestValidDevelopmentReviewerBindsReviewGateMode(t *testing.T) {
-	valid := func() TestGenerationDevelopmentConfig {
-		return TestGenerationDevelopmentConfig{InputMode: testgenflow.InputModeModelGeneration, ReviewerID: "unit-reviewer", ReviewerRole: "reviewer", ReviewAuthorizationRef: "authz://unit"}
+func TestValidReviewerBindsReviewGateMode(t *testing.T) {
+	valid := func() TestGenerationConfig {
+		return TestGenerationConfig{InputMode: testgenflow.InputModeModelGeneration, ReviewerID: "unit-reviewer", ReviewerRole: "reviewer", ReviewAuthorizationRef: "authz://unit"}
 	}
 	for mode, ok := range map[string]bool{"": true, "manual": true, "automatic": true, "sometimes": false, "AUTO": false} {
 		config := valid()
 		config.ReviewGateMode = mode
-		if ValidDevelopmentReviewer(config) != ok {
+		if ValidReviewer(config) != ok {
 			t.Fatalf("gate mode %q validity = %t", mode, !ok)
 		}
 	}
 	artifact := valid()
 	artifact.InputMode = testgenflow.InputModeArtifactInput
 	artifact.ReviewGateMode = "automatic"
-	if ValidDevelopmentReviewer(artifact) {
+	if ValidReviewer(artifact) {
 		t.Fatal("automatic gate accepted outside model generation mode")
 	}
 }
@@ -39,7 +39,7 @@ func TestValidDevelopmentReviewerBindsReviewGateMode(t *testing.T) {
 func TestGenerationReviewCreateUsesServerPolicyAndRequiresAuthentication(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	for _, token := range []string{"", "incorrect-token"} {
-		response := testGenerationRequest(f.handler, http.MethodPost, "/development/test-generation-runs", `{"objective":"Verify the specified behavior"}`, "model-create", token)
+		response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", `{"objective":"Verify the specified behavior"}`, "model-create", token)
 		if response.Code != http.StatusUnauthorized || len(f.repository.runs) != 0 || f.approvalCalls != 0 {
 			t.Fatalf("unauthenticated model create reached admission: %d %s", response.Code, response.Body.String())
 		}
@@ -54,7 +54,7 @@ func TestGenerationReviewCreateUsesServerPolicyAndRequiresAuthentication(t *test
 		`{"context_input":{"references":["user/path"]}}`,
 		`{"objective":"Verify behavior","input_artifact_digest":"sha256:` + strings.Repeat("a", 64) + `"}`,
 	} {
-		response := testGenerationRequest(f.handler, http.MethodPost, "/development/test-generation-runs", body, "invalid-model-create", f.api.Config.BearerToken)
+		response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "invalid-model-create", f.api.Config.BearerToken)
 		if response.Code != http.StatusBadRequest || len(f.repository.runs) != 0 || f.approvalCalls != 0 {
 			t.Fatalf("invalid model create reached admission: %d %s", response.Code, response.Body.String())
 		}
@@ -69,8 +69,8 @@ func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing
 	f := newGenerationReviewTestAPI(t)
 	f.api.Config.GenerationContextMode = testgenflow.ContextModeProfileDiscovery
 	f.api.Config.GenerationContextPaths = nil
-	response := testGenerationRequest(f.handler, http.MethodPost, "/development/test-generation-runs", `{"objective":"Verify behavior","context_input":{"references":[{"path":"src/example/Service.java"}],"origin":"user"}}`, "context-discovery-objective", f.api.Config.BearerToken)
-	var body TestGenerationDevelopmentResponse
+	response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", `{"objective":"Verify behavior","context_input":{"references":[{"path":"src/example/Service.java"}],"origin":"user"}}`, "context-discovery-objective", f.api.Config.BearerToken)
+	var body TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusCreated {
 		t.Fatalf("create discovered-context run: %d %s %v", response.Code, response.Body.String(), err)
 	}
@@ -168,8 +168,8 @@ func TestGenerationCodeReviewValidatesIndependentInventoryAndRationaleBeforeRete
 		{"duplicate IDs", func(body map[string]any) {
 			body["expected_test_ids"] = []string{"example.GeneratedTest#alpha", "example.GeneratedTest#alpha"}
 		}},
-		{"wildcard ID", func(body map[string]any) { body["expected_test_ids"] = []string{"example.GeneratedTest#*"} }},
-		{"invalid ID", func(body map[string]any) { body["expected_test_ids"] = []string{"not-a-class-method"} }},
+		{"control ID", func(body map[string]any) { body["expected_test_ids"] = []string{"generated\ncase"} }},
+		{"blank ID", func(body map[string]any) { body["expected_test_ids"] = []string{" "} }},
 		{"missing rationale", func(body map[string]any) { delete(body, "rationale") }},
 		{"blank rationale", func(body map[string]any) { body["rationale"] = " " }},
 		{"control rationale", func(body map[string]any) { body["rationale"] = "Reviewed\nforged authorization" }},
@@ -196,10 +196,10 @@ func TestGenerationCodeApprovalRetainsCanonicalArtifactWithHumanInventory(t *tes
 	run := f.planCheckpoint(t)
 	run = f.review(t, run, generationReviewBody(run, "approve", nil))
 	run = f.checkpoint(t, run, "code")
-	ids := []string{"example.GeneratedTest#beta", "example.GeneratedTest#alpha"}
+	ids := []string{"test:generated/beta", "test:generated/alpha"}
 	body := generationReviewBody(run, "approve", ids)
 	approved := f.review(t, run, body)
-	wantIDs := []string{"example.GeneratedTest#alpha", "example.GeneratedTest#beta"}
+	wantIDs := []string{"test:generated/alpha", "test:generated/beta"}
 	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || approved.Stage != testgenflow.StageGenerate || len(approved.Reviews) != 2 || f.approvalCalls != 1 || !reflect.DeepEqual(f.receivedIDs, [][]string{wantIDs}) || !slices.Equal(f.receivedRefs, []string{run.Checkpoint.ArtifactRef}) {
 		t.Fatalf("code approval did not bind independent inventory/current artifact: run=%#v calls=%d ids=%v refs=%v", approved, f.approvalCalls, f.receivedIDs, f.receivedRefs)
 	}
@@ -213,7 +213,7 @@ func TestGenerationCodeApprovalRetainsCanonicalArtifactWithHumanInventory(t *tes
 	if err != nil || !bytes.Equal(retained, wantBytes) {
 		t.Fatalf("code approval digest is not a retained canonical artifact: %q %v", retained, err)
 	}
-	response := testGenerationRequest(f.handler, http.MethodGet, "/development/artifacts/"+wantDigest, "", "", f.api.Config.BearerToken)
+	response := testGenerationRequest(f.handler, http.MethodGet, "/artifacts/"+wantDigest, "", "", f.api.Config.BearerToken)
 	if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), wantBytes) {
 		t.Fatalf("approved artifact not retrievable: %d %q", response.Code, response.Body.Bytes())
 	}
@@ -374,17 +374,17 @@ func TestGenerationReviewDecisionIdentityBindsPayloadRevisionAndServerActor(t *t
 func TestGenerationWaitingReviewCancellationReplaysWithoutGrantingApproval(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	run := f.planCheckpoint(t)
-	path := "/development/test-generation-runs/" + run.RunID + "/cancel"
+	path := "/test-generation-runs/" + run.RunID + "/cancel"
 	body := fmt.Sprintf(`{"expected_revision":%d}`, run.Revision)
 	beforeEvents := len(f.repository.events[run.RunID])
 	response := testGenerationRequest(f.handler, http.MethodPost, path, body, "cancel-waiting-model", f.api.Config.BearerToken)
-	var pending TestGenerationDevelopmentResponse
+	var pending TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil || response.Code != http.StatusAccepted || pending.Run.Status != testgenflow.StatusCancelRequested || pending.Run.Checkpoint != nil || pending.Run.CancelRequestedAt == nil || !pending.Run.CancelRequestedAt.Equal(f.now.Truncate(time.Microsecond)) || len(pending.Run.Reviews) != 0 || f.approvalCalls != 0 || len(f.repository.events[run.RunID]) != beforeEvents+1 {
 		t.Fatalf("waiting model cancellation fabricated review/termination: %d %s %v", response.Code, response.Body.String(), err)
 	}
 	f.now = f.now.Add(48 * time.Hour)
 	response = testGenerationRequest(f.handler, http.MethodPost, path, body, "cancel-waiting-model", f.api.Config.BearerToken)
-	var replayed TestGenerationDevelopmentResponse
+	var replayed TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &replayed); err != nil || response.Code != http.StatusAccepted || !reflect.DeepEqual(replayed.Run, pending.Run) || len(f.repository.events[run.RunID]) != beforeEvents+1 {
 		t.Fatalf("model cancel replay changed timestamp/state: %d %s %v", response.Code, response.Body.String(), err)
 	}
@@ -410,7 +410,7 @@ func TestGenerationReviewAndCancellationRejectInactiveProfilePolicyAndModes(t *t
 				f.api.Config.GenerationPolicyDigest = artifact.Digest([]byte("new generation policy"))
 			case "artifact server":
 				f.api.Config.InputMode = testgenflow.InputModeArtifactInput
-				f.handler = NewTestGenerationDevelopmentHandler(f.api)
+				f.handler = NewTestGenerationHandler(f.api)
 				reviewStatus = http.StatusNotFound
 			case "artifact run", "legacy run":
 				request := run.Request
@@ -431,7 +431,7 @@ func TestGenerationReviewAndCancellationRejectInactiveProfilePolicyAndModes(t *t
 			}
 			f.assertRejected(t, run, body, reviewStatus)
 			beforeEvents := len(f.repository.events[run.RunID])
-			response := testGenerationRequest(f.handler, http.MethodPost, "/development/test-generation-runs/"+run.RunID+"/cancel", fmt.Sprintf(`{"expected_revision":%d}`, run.Revision), "inactive-cancel", f.api.Config.BearerToken)
+			response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs/"+run.RunID+"/cancel", fmt.Sprintf(`{"expected_revision":%d}`, run.Revision), "inactive-cancel", f.api.Config.BearerToken)
 			stored, err := f.repository.GetRun(t.Context(), run.RunID)
 			if response.Code != http.StatusConflict || err != nil || !reflect.DeepEqual(stored, run) || len(f.repository.events[run.RunID]) != beforeEvents || f.approvalCalls != 0 {
 				t.Fatalf("inactive %s cancellation changed state: %d %s stored=%#v err=%v", scope, response.Code, response.Body.String(), stored, err)
@@ -441,7 +441,7 @@ func TestGenerationReviewAndCancellationRejectInactiveProfilePolicyAndModes(t *t
 }
 
 type generationReviewTestAPI struct {
-	api           *TestGenerationDevelopmentAPI
+	api           *TestGenerationAPI
 	repository    *memoryTestGenerationRepository
 	store         *artifact.FileStore
 	handler       http.Handler
@@ -474,7 +474,7 @@ func newGenerationReviewTestAPI(t *testing.T) *generationReviewTestAPI {
 		}
 		return retained.Digest, nil
 	}
-	f.handler = NewTestGenerationDevelopmentHandler(api)
+	f.handler = NewTestGenerationHandler(api)
 	if !api.Ready() {
 		t.Fatal("model review fixture is unconfigured")
 	}
@@ -483,8 +483,8 @@ func newGenerationReviewTestAPI(t *testing.T) *generationReviewTestAPI {
 
 func (f *generationReviewTestAPI) createRun(t *testing.T) testgenflow.Run {
 	t.Helper()
-	response := testGenerationRequest(f.handler, http.MethodPost, "/development/test-generation-runs", `{"objective":"Verify the specified behavior"}`, "model-objective", f.api.Config.BearerToken)
-	var body TestGenerationDevelopmentResponse
+	response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", `{"objective":"Verify the specified behavior"}`, "model-objective", f.api.Config.BearerToken)
+	var body TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusCreated {
 		t.Fatalf("create model run: %d %s %v", response.Code, response.Body.String(), err)
 	}
@@ -529,7 +529,7 @@ func (f *generationReviewTestAPI) apply(t *testing.T, run testgenflow.Run, event
 func (f *generationReviewTestAPI) review(t *testing.T, run testgenflow.Run, input map[string]any) testgenflow.Run {
 	t.Helper()
 	response := testGenerationRequest(f.handler, http.MethodPost, generationReviewPath(run), generationReviewJSON(t, input), "", f.api.Config.BearerToken)
-	var body TestGenerationDevelopmentResponse
+	var body TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusAccepted {
 		t.Fatalf("review: %d %s %v", response.Code, response.Body.String(), err)
 	}
@@ -559,7 +559,7 @@ func generationReviewBody(run testgenflow.Run, action string, ids []string) map[
 }
 
 func generationReviewPath(run testgenflow.Run) string {
-	return "/development/test-generation-runs/" + run.RunID + "/reviews"
+	return "/test-generation-runs/" + run.RunID + "/reviews"
 }
 
 func generationReviewJSON(t *testing.T, value any) string {

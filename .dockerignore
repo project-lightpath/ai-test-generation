@@ -6,8 +6,12 @@
 !services/generation-worker/requirements-pydantic.lock
 !services/generation-worker/src/atg_generation_worker/__init__.py
 !services/generation-worker/src/atg_generation_worker/__main__.py
+!services/generation-worker/src/atg_generation_worker/adapter_registry.py
 !services/generation-worker/src/atg_generation_worker/harnesses.py
+!services/generation-worker/src/atg_generation_worker/output_adapter.py
 !services/generation-worker/src/atg_generation_worker/protocol.py
 !services/generation-worker/src/atg_generation_worker/worker.py
+!services/generation-worker/src/atg_generation_worker/adapters/__init__.py
+!services/generation-worker/src/atg_generation_worker/adapters/java_junit_v1.py
 !workers/generation/Containerfile
 !workers/generation/entrypoint.sh

@@ -6,6 +6,7 @@ from unittest.mock import patch
 from test_worker import task_for
 
 from atg_generation_worker.harnesses import PydanticAIHarness
+from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1
 
 
 HAS_PINNED_SDK = (
@@ -38,6 +39,15 @@ class PydanticSDKTests(unittest.TestCase):
                     "name": "zero balance",
                     "source_paths": ["src/main/java/example/Account.java"],
                     "test_path": "src/test/java/example/AccountTest.java",
+                    "behavior": "Initial account balance is zero.",
+                    "oracle": "Assert the returned balance is zero.",
+                    "test_ids": ["example.AccountTest#zero"],
+                    "target_symbols": ["example.Account#balance"],
+                    "expected_outcomes": {"base": "fail", "candidate": "pass"},
+                }, {
+                    "name": "legacy balance scenario",
+                    "source_paths": ["src/main/java/example/Account.java"],
+                    "test_path": "src/test/java/example/LegacyAccountTest.java",
                     "behavior": "Initial account balance is zero.",
                     "oracle": "Assert the returned balance is zero.",
                 }],
@@ -74,10 +84,11 @@ class PydanticSDKTests(unittest.TestCase):
 
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
                     result = PydanticAIHarness().run(
-                        task_for(phase), "synthetic-only", allow_model_calls=True
+                        task_for(phase), "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True
                     )
 
                 self.assertEqual(result.status, "completed")
+                self.assertEqual(json.loads(result.output), output)
                 self.assertEqual(result.usage, {"input_tokens": 100, "output_tokens": 40, "requests": 1})
                 self.assertEqual(len(requests), 1)
                 path, payload = requests[0]

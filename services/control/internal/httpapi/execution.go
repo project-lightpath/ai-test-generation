@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -172,11 +173,16 @@ type apiError struct {
 
 func (a *ExecutionAPI) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /execution-pairs", a.createPair)
-	mux.HandleFunc("GET /execution-pairs/{pairID}", a.getPair)
 	mux.HandleFunc("POST /execution-pairs/{pairID}/cancel", a.cancelPair)
+	mux.HandleFunc("GET /executions/{taskID}", a.getTask)
+	a.RegisterQuality(mux)
+}
+
+// RegisterQuality exposes evaluation and readback for already provisioned pairs.
+func (a *ExecutionAPI) RegisterQuality(mux *http.ServeMux) {
+	mux.HandleFunc("GET /execution-pairs/{pairID}", a.getPair)
 	mux.HandleFunc("POST /execution-pairs/{pairID}/quality", a.evaluateQuality)
 	mux.HandleFunc("GET /execution-pairs/{pairID}/quality/{qualityID}", a.getQuality)
-	mux.HandleFunc("GET /executions/{taskID}", a.getTask)
 }
 
 func (a *ExecutionAPI) Ready() bool {
@@ -432,6 +438,7 @@ func (a *ExecutionAPI) evaluateQuality(w http.ResponseWriter, r *http.Request) {
 	}
 	evidence, err := a.QualityResolver.ResolveQualityEvidence(r.Context(), principal, pair, base, candidate)
 	if err != nil {
+		slog.Error("resolve quality evaluation evidence", "pair_id", pairID, "error", err)
 		a.writeOperationError(w, err)
 		return
 	}
@@ -470,6 +477,7 @@ func (a *ExecutionAPI) evaluateQuality(w http.ResponseWriter, r *http.Request) {
 	result := quality.Evaluate(input)
 	persisted, created, err := a.QualityRepository.PersistQualityDecision(r.Context(), pairID, idempotencyKey, base.Revision, candidate.Revision, result, now)
 	if err != nil {
+		slog.Error("persist quality decision", "pair_id", pairID, "error", err)
 		a.writeOperationError(w, err)
 		return
 	}

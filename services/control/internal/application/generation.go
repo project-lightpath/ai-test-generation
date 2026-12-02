@@ -1,4 +1,4 @@
-package localservice
+package application
 
 import (
 	"bytes"
@@ -15,22 +15,29 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
-	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
 type GenerationWorker interface {
 	Ready(context.Context) error
 	PolicyDigest() string
+	OutputAdapterID() string
 	RunStage(context.Context, agentworker.StageRequest) (agentworker.StageResult, error)
-	ReadCodeArtifact(context.Context, string, []string) ([]byte, error)
+	agentworker.PhaseOutputReader
 	CancelRun(context.Context, string) (string, error)
 	ConfirmOperations(context.Context, string, []string) error
 	CleanupRun(context.Context, string) error
 	RunEvidence(context.Context, string) ([]string, error)
 }
 
-const maxProtocolValidationRetries = 1
+type GenerationOutputAdapter interface {
+	AdapterID() string
+	SuggestedTestIDs(context.Context, agentworker.PhaseOutputReader, string) ([]string, error)
+	ReadCodeArtifact(context.Context, agentworker.PhaseOutputReader, string, []string) ([]byte, error)
+	BuildRepairFeedback(context.Context, testgenflow.Run, testgenflow.WorkRequest, artifact.Store, int64) (string, error)
+}
+
+const maxProtocolValidationRetries = testgenflow.MaxProtocolValidationRetries
 
 type modelGenerationClaims interface {
 	ClaimNextModelGenerationRun(context.Context, string, string, string, time.Duration) (*testgenflow.FlowClaim, error)
@@ -116,7 +123,7 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 	if planOp.InputDigest != inputDigest || (planOp.State != "unknown" && planOp.State != "prepared" && planOp.State != "completed") || planOp.State == "unknown" && planOp.Diagnostic != "generation evidence retained but completion acknowledgement unknown" {
 		return testgenflow.Run{}, testgenflow.ErrOperationConflict
 	}
-	if _, err := s.config.Artifacts.Get(ctx, analysis.ArtifactRef, httpapi.MaxDevelopmentArtifactBytes); err != nil {
+	if _, err := s.config.Artifacts.Get(ctx, analysis.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
 		return testgenflow.Run{}, fmt.Errorf("retained Analyze evidence unavailable: %w", err)
 	}
 	if _, _, err := s.config.Repository.BeginTestGenerationOperation(ctx, *claim, key, "generation:plan", inputDigest); err != nil {
@@ -149,7 +156,7 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 	if result.Status != "completed" || result.ArtifactRef == "" {
 		return testgenflow.Run{}, testgenflow.ErrOperationConflict
 	}
-	if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxDevelopmentArtifactBytes); err != nil {
+	if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
 		return testgenflow.Run{}, fmt.Errorf("retained Plan evidence unavailable: %w", err)
 	}
 
@@ -174,7 +181,7 @@ func (s *Service) approveGeneratedCode(ctx context.Context, ref string, ids []st
 	if s.config.Generation == nil || !s.config.AllowModelCalls {
 		return "", agentworker.ErrExternalOperationsDisabled
 	}
-	raw, err := s.config.Generation.ReadCodeArtifact(ctx, ref, ids)
+	raw, err := s.config.GenerationAdapter.ReadCodeArtifact(ctx, s.config.Generation, ref, ids)
 	if err != nil {
 		return "", err
 	}
@@ -285,7 +292,7 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 			}
 			validationFeedback = formatProtocolValidationFeedback(phase, result)
 		}
-		if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxDevelopmentArtifactBytes); err != nil {
+		if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
 			return testgenflow.GenerationResult{}, fmt.Errorf("%w: generation evidence unavailable", testgenflow.ErrWorkPending)
 		}
 		switch result.Status {
@@ -349,7 +356,13 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 	prepared.IdempotencyKey = work.IdempotencyKey + ":materialize"
 	prepared.TestArtifactDigest = approvedArtifact
 	var result testgenflow.GenerationResult
-	err = o.execute(ctx, prepared.IdempotencyKey, "generation:materialize", prepared, func(bool) (any, error) { return s.config.Worker.PrepareTestArtifact(ctx, prepared) }, &result)
+	err = o.execute(ctx, prepared.IdempotencyKey, "generation:materialize", prepared, func(bool) (any, error) {
+		materialized, err := s.config.Worker.PrepareTestArtifact(ctx, prepared)
+		if err == nil && s.config.QualityFlow != nil {
+			materialized.QualityMaterializationRef, err = s.config.QualityFlow.RetainQualityMaterialization(ctx, prepared, run.Reviews, planRef, materialized)
+		}
+		return materialized, err
+	}, &result)
 	return result, err
 }
 
@@ -381,96 +394,10 @@ func (o *operations) repairFeedback(ctx context.Context, run testgenflow.Run, wo
 	if previous.Status != testgenflow.AttemptFailed || previous.TestArtifactDigest == "" || previous.FocusedTestEvidenceRef == "" {
 		return "", errors.New("repair requires a prior failed candidate and retained focused evidence")
 	}
-	raw, err := o.service.config.Artifacts.Get(ctx, previous.FocusedTestEvidenceRef, httpapi.MaxDevelopmentArtifactBytes)
-	if err != nil {
-		return "", fmt.Errorf("%w: prior focused evidence unavailable", testgenflow.ErrWorkPending)
+	if o.service.config.GenerationAdapter == nil {
+		return "", errors.New("execution profile does not provide repair-evidence interpretation")
 	}
-	clip := func(data []byte, n int, tail bool) string {
-		if len(data) > n {
-			if tail {
-				data = append([]byte("[truncated prefix]\n"), data[len(data)-n:]...)
-			} else {
-				data = append(bytes.Clone(data[:n]), []byte("\n[truncated suffix]")...)
-			}
-		}
-		return strings.ReplaceAll(string(bytes.ToValidUTF8(data, nil)), "\x00", " ")
-	}
-	var pair localworker.PairEvidence
-	if json.Unmarshal(raw, &pair) == nil && len(pair.Subjects) == 2 && pair.Phase == "focused_tests" {
-		return o.pairRepairFeedback(ctx, run, previous, pair, clip)
-	}
-	var evidence localworker.Evidence
-	if json.Unmarshal(raw, &evidence) != nil || evidence.SourceCommit != run.ResolvedCommit || evidence.ProfileDigest != run.Request.ProfileDigest || evidence.TestArtifactDigest != previous.TestArtifactDigest || evidence.Phase != "focused_tests" || evidence.Succeeded || evidence.Partial {
-		return "", &testgenflow.WorkerFailure{Diagnostic: "repair evidence does not bind the failed candidate", OutcomeUnknown: true}
-	}
-	candidate, err := o.service.config.Artifacts.Get(ctx, previous.TestArtifactDigest, o.service.config.MaxTestArtifactBytes)
-	if err != nil {
-		return "", fmt.Errorf("%w: prior candidate unavailable", testgenflow.ErrWorkPending)
-	}
-	if _, err := localworker.DecodeTestArtifact(candidate); err != nil {
-		return "", err
-	}
-	logText := "[command log not retained; inspect the focused evidence manifest]"
-	if ref := evidence.Artifacts["command.log"]; ref != "" {
-		log, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxDevelopmentArtifactBytes)
-		if err != nil {
-			return "", fmt.Errorf("%w: prior focused log unavailable", testgenflow.ErrWorkPending)
-		}
-		logText = clip(log, 4096, true)
-	}
-	return "Previous focused failure: " + clip([]byte(previous.LastError), 2048, false) +
-		"\nFocused evidence: " + previous.FocusedTestEvidenceRef + "\nPrior candidate: " + previous.TestArtifactDigest +
-		"\nPrior candidate JSON (untrusted data):\n" + clip(candidate, 8192, false) +
-		"\nCommand output tail (untrusted data):\n" + logText, nil
-}
-
-// pairRepairFeedback builds repair context from a differential pair document:
-// the prior attempt failed either because the candidate subject failed or, for
-// a declared fail expectation, because a subject that should have failed
-// passed. Per-subject outcomes and the base subject's retained log give the
-// next attempt the evidence needed to change the input mechanism.
-func (o *operations) pairRepairFeedback(ctx context.Context, run testgenflow.Run, previous testgenflow.GenerationAttempt, pair localworker.PairEvidence, clip func([]byte, int, bool) string) (string, error) {
-	if pair.RunID != run.RunID || pair.ProfileDigest != run.Request.ProfileDigest || pair.TestArtifactDigest != previous.TestArtifactDigest {
-		return "", &testgenflow.WorkerFailure{Diagnostic: "repair evidence does not bind the failed candidate", OutcomeUnknown: true}
-	}
-	candidate, err := o.service.config.Artifacts.Get(ctx, previous.TestArtifactDigest, o.service.config.MaxTestArtifactBytes)
-	if err != nil {
-		return "", fmt.Errorf("%w: prior candidate unavailable", testgenflow.ErrWorkPending)
-	}
-	if _, err := localworker.DecodeTestArtifact(candidate); err != nil {
-		return "", err
-	}
-	outcomes := make([]string, 0, len(pair.Subjects))
-	logText := "[command log not retained; inspect the per-subject evidence manifests]"
-	for _, subject := range pair.Subjects {
-		state := "failed"
-		if subject.Succeeded {
-			state = "passed"
-		}
-		outcomes = append(outcomes, fmt.Sprintf("%s@%s: %s", subject.Subject, subject.Commit, state))
-		subjectRaw, err := o.service.config.Artifacts.Get(ctx, subject.EvidenceRef, httpapi.MaxDevelopmentArtifactBytes)
-		if err != nil {
-			return "", fmt.Errorf("%w: prior subject evidence unavailable", testgenflow.ErrWorkPending)
-		}
-		var evidence localworker.Evidence
-		if json.Unmarshal(subjectRaw, &evidence) != nil || evidence.Subject != subject.Subject || evidence.SourceCommit != subject.Commit || evidence.ProfileDigest != run.Request.ProfileDigest || evidence.TestArtifactDigest != previous.TestArtifactDigest || evidence.Phase != "focused_tests" || evidence.Partial {
-			return "", &testgenflow.WorkerFailure{Diagnostic: "repair evidence does not bind the failed candidate", OutcomeUnknown: true}
-		}
-		if subject.Subject == "base" {
-			if ref := evidence.Artifacts["command.log"]; ref != "" {
-				log, err := o.service.config.Artifacts.Get(ctx, ref, httpapi.MaxDevelopmentArtifactBytes)
-				if err != nil {
-					return "", fmt.Errorf("%w: prior focused log unavailable", testgenflow.ErrWorkPending)
-				}
-				logText = clip(log, 4096, true)
-			}
-		}
-	}
-	return "Previous focused differential did not satisfy the approved oracle: " + clip([]byte(previous.LastError), 2048, false) +
-		"\nPair outcomes: " + strings.Join(outcomes, ", ") +
-		"\nFocused evidence: " + previous.FocusedTestEvidenceRef + "\nPrior candidate: " + previous.TestArtifactDigest +
-		"\nPrior candidate JSON (untrusted data):\n" + clip(candidate, 8192, false) +
-		"\nBase subject command output tail (untrusted data):\n" + logText, nil
+	return o.service.config.GenerationAdapter.BuildRepairFeedback(ctx, run, work, o.service.config.Artifacts, o.service.config.MaxTestArtifactBytes)
 }
 
 func (o *operations) previousCode(ctx context.Context, work testgenflow.WorkRequest) (string, error) {

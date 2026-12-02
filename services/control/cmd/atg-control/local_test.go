@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -16,6 +19,39 @@ func TestLocalDevelopmentConfigurationIsLoopbackOnly(t *testing.T) {
 	for _, address := range []string{":8081", "0.0.0.0:8081", "localhost:8081", "127.0.0.1:0"} {
 		if _, _, err := serverConfiguration("local-development", address); err == nil {
 			t.Fatalf("accepted %q", address)
+		}
+	}
+}
+
+func TestLocalRuntimeRegistersProtectedQualityRoutes(t *testing.T) {
+	databaseURL := os.Getenv("ATG_TEST_DATABASE_URL")
+	profile := os.Getenv("ATG_TEST_LOCALWORKER_PROFILE")
+	if databaseURL == "" || profile == "" || os.Getenv("ATG_TEST_LOCALWORKER_OCI") != "1" {
+		t.Skip("requires the PostgreSQL, workload profile, and OCI opt-ins")
+	}
+	const token = "local-runtime-quality-test-only"
+	settings := map[string]string{
+		"ATG_DATABASE_URL": databaseURL, "ATG_ARTIFACT_ROOT": t.TempDir(), "ATG_LOCAL_PROFILE": profile,
+		"ATG_DEVELOPMENT_BEARER_TOKEN": token, "ATG_LOCAL_ENGINE": "podman",
+		"ATG_LOCAL_IMAGE": "localhost/atg-java17-maven-v3:local", "ATG_LOCAL_INPUT_MODE": "artifact_input",
+	}
+	runtime, err := newLocalRuntime(t.Context(), func(key string) string { return settings[key] }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runtime.Close)
+	handler := runtime.service.Handler()
+	const path = "/execution-pairs/missing-runtime-test-pair/quality/missing-runtime-test-decision"
+	for _, test := range []struct {
+		credential string
+		want       int
+	}{{"", http.StatusUnauthorized}, {"Bearer incorrect", http.StatusUnauthorized}, {"Bearer " + token, http.StatusNotFound}} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", test.credential)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != test.want {
+			t.Fatalf("quality read status %d, want %d: %s", w.Code, test.want, w.Body)
 		}
 	}
 }

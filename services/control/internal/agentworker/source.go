@@ -177,14 +177,23 @@ func discoveredContextFiles(raw []byte, discovery *localworker.ContextDiscovery,
 	return files, err
 }
 
-func (w *Worker) newTestFiles(ctx context.Context, t Task, files []localworker.TestFile) error {
+func (w *Worker) validateGeneratedPaths(ctx context.Context, t Task, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if len(paths) > 128 {
+		return fmt.Errorf("generated artifact path inventory exceeds bounds")
+	}
+	seen := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		if !safePath(name) || seen[name] {
+			return fmt.Errorf("invalid or duplicate generated artifact path")
+		}
+		seen[name] = true
+	}
 	raw, err := w.get(ctx, t.Source.ArtifactRef, maxArchiveBytes)
 	if err != nil {
 		return err
-	}
-	var paths []string
-	for _, f := range files {
-		paths = append(paths, f.Path)
 	}
 	_, err = inspectArchive(raw, paths, 0, true)
 	return err

@@ -152,7 +152,7 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 		e.ExitCode = code
 		resultRaw := files["result.json"]
 		redacted := w.redact(resultRaw)
-		r, resultErr := validateResult(resultRaw, taskRaw, t)
+		r, resultErr := validateResult(resultRaw, taskRaw, t, w.phaseOutput)
 		if w.containsSecret(resultRaw) {
 			resultErr = fmt.Errorf("credential contamination")
 			redacted = []byte(`{"redacted":"credential contamination"}`)
@@ -163,10 +163,8 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 		if len(redacted) > w.policy.Limits.MaxOutputBytes {
 			redacted = []byte(`{"error":"generation result exceeded policy limit"}`)
 		}
-		if resultErr == nil && t.Phase == "code" && r.Status == "completed" {
-			var c Code
-			_ = strictJSON(r.Output, &c)
-			resultErr = w.newTestFiles(ctx, t, c.Files)
+		if resultErr == nil && r.Status == "completed" {
+			resultErr = w.validateGeneratedPaths(ctx, t, r.generatedPaths)
 		}
 		if resultErr != nil || (code != 0 && r.Status == "completed") {
 			e.InvalidResult = true
@@ -190,6 +188,33 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 
 func (w *Worker) loadEvidence(ctx context.Context, ref string) (Evidence, Task, Result, error) {
 	return w.loadEvidenceDepth(ctx, ref, 0)
+}
+
+// ReadPhaseOutput returns independently revalidated retained phase evidence.
+// Profile adapters interpret Result.Output; it is never an approval by itself.
+func (w *Worker) ReadPhaseOutput(ctx context.Context, ref string) (RetainedPhaseOutput, error) {
+	var retained RetainedPhaseOutput
+	if err := w.allowed(); err != nil {
+		return retained, err
+	}
+	e, t, r, err := w.loadEvidence(ctx, ref)
+	if err != nil {
+		return retained, err
+	}
+	if e.Partial || e.InvalidResult || r.Status != "completed" {
+		return retained, fmt.Errorf("completed valid phase output is required")
+	}
+	key, err := w.credential()
+	if err != nil {
+		return retained, err
+	}
+	clear(key)
+	if w.containsSecret(r.Output) {
+		return retained, fmt.Errorf("credential contamination in retained phase output")
+	}
+	r.Output = append(json.RawMessage(nil), r.Output...)
+	retained = RetainedPhaseOutput{Evidence: e, Task: t, Result: r}
+	return retained, nil
 }
 
 func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (Evidence, Task, Result, error) {
@@ -250,7 +275,7 @@ func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (
 	if err != nil {
 		return e, t, r, err
 	}
-	r, err = validateResult(resultRaw, taskRaw, t)
+	r, err = validateResult(resultRaw, taskRaw, t, w.phaseOutput)
 	if e.InvalidResult {
 		if e.Status != "failed" || e.Diagnostic != "generation result failed independent validation" {
 			return e, t, r, fmt.Errorf("invalid retained validation failure")
@@ -260,10 +285,8 @@ func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (
 	if err != nil || r.Status != e.Status || (e.ExitCode != 0 && e.Status == "completed") {
 		return e, t, r, fmt.Errorf("retained generation result no longer validates")
 	}
-	if t.Phase == "code" && r.Status == "completed" {
-		var c Code
-		_ = strictJSON(r.Output, &c)
-		if err = w.newTestFiles(ctx, t, c.Files); err != nil {
+	if r.Status == "completed" {
+		if err = w.validateGeneratedPaths(ctx, t, r.generatedPaths); err != nil {
 			return e, t, r, err
 		}
 	}
@@ -313,16 +336,11 @@ func (w *Worker) validateTaskPriors(ctx context.Context, t Task, depth int) erro
 }
 
 func samePriorOutput(phase string, embedded, referenced []byte) bool {
-	switch phase {
-	case "analyze":
-		var embeddedOutput, referencedOutput Analysis
-		return strictJSON(embedded, &embeddedOutput) == nil && strictJSON(referenced, &referencedOutput) == nil && reflect.DeepEqual(embeddedOutput, referencedOutput)
-	case "plan":
-		var embeddedOutput, referencedOutput Plan
-		return strictJSON(embedded, &embeddedOutput) == nil && strictJSON(referenced, &referencedOutput) == nil && reflect.DeepEqual(embeddedOutput, referencedOutput)
-	default:
+	if phase != "analyze" && phase != "plan" {
 		return false
 	}
+	var embeddedOutput, referencedOutput any
+	return strictJSON(embedded, &embeddedOutput) == nil && strictJSON(referenced, &referencedOutput) == nil && reflect.DeepEqual(embeddedOutput, referencedOutput)
 }
 
 func (w *Worker) validateTaskSource(ctx context.Context, t Task) error {
