@@ -8,7 +8,7 @@ import io
 import logging
 import time
 
-from .harnesses import AiderHarness, HarnessBlocked, PydanticAIHarness, versions
+from .harnesses import AiderHarness, HarnessBlocked, HarnessFailure, PydanticAIHarness, versions
 from .output_adapter import OutputAdapter
 from .protocol import (
     MAX_DIAGNOSTIC_BYTES, ProtocolError, decode, encode,
@@ -110,6 +110,9 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
             result.update(status="inconclusive", output={}, diagnostic="stage_timeout")
         except ProtocolError as error:
             result.update(status="inconclusive", output={}, diagnostic=sanitize(str(error), (credential,)))
+        except HarnessFailure as error:
+            result.update(status="failed", output={}, retryable=False,
+                          diagnostic=f"harness_failed:{error.category}; live_integration_not_verified")
         except Exception as error:
             status_code = getattr(error, "status_code", None)
             http_status = f":http_{status_code}" if type(status_code) is int and 400 <= status_code <= 599 else ""

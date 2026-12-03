@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from atg_generation_worker import __main__ as cli
 from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1, REVIEW_LIMITATION
 from atg_generation_worker.harnesses import (
-    AIDER_LIMITATION, INSTRUCTIONS, AiderHarness, HarnessResponse, PydanticAIHarness,
+    AIDER_LIMITATION, INSTRUCTIONS, PROMPT_VERSION, AiderHarness, HarnessFailure, HarnessResponse, PydanticAIHarness,
 )
 from atg_generation_worker.protocol import (
     MAX_TASK_BYTES, ProtocolError, digest, encode,
@@ -246,6 +246,11 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("adapter and execution profile policy determine", INSTRUCTIONS)
         self.assertNotIn("src/test/java", INSTRUCTIONS)
         self.assertNotIn("package.TestClass", INSTRUCTIONS)
+        self.assertNotIn("No tools are available", INSTRUCTIONS)
+        self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
+        self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
+        self.assertNotIn("final_result", INSTRUCTIONS)
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v7")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 
@@ -307,9 +312,17 @@ class WorkerTests(unittest.TestCase):
             captured.setdefault("types", {})[model_name] = kwargs
             return type(model_name, (), {})
         modules = {
-            "openai": SimpleNamespace(AsyncOpenAI=FakeClient),
-            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, create_model=create_model),
+            "openai": SimpleNamespace(AsyncOpenAI=FakeClient, APIResponseValidationError=type("ProviderError", (Exception,), {})),
+            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, create_model=create_model,
+                                        ValidationError=type("ValidationError", (Exception,), {})),
             "pydantic_ai": SimpleNamespace(Agent=FakeAgent),
+            "pydantic_ai.exceptions": SimpleNamespace(**{
+                name: type(name, (Exception,), {}) for name in (
+                    "ContentFilterError", "IncompleteToolCall", "OutputTokenLimitExceeded",
+                    "ToolRetryError", "UnexpectedModelBehavior",
+                )
+            }),
+            "pydantic_ai.tool_manager": SimpleNamespace(_UnknownTool=type("_UnknownTool", (Exception,), {})),
             "pydantic_ai.models.openai": SimpleNamespace(OpenAIChatModel=lambda *args, **kwargs: (args, kwargs)),
             "pydantic_ai.providers.openai": SimpleNamespace(OpenAIProvider=lambda **kwargs: kwargs),
             "pydantic_ai.usage": SimpleNamespace(UsageLimits=lambda **kwargs: kwargs),
@@ -615,6 +628,26 @@ class WorkerTests(unittest.TestCase):
             result = run_task(encode(task_for()), allow_model_calls=True, credential="synthetic-key",
                               harness=PydanticAIHarness(transport))
         self.assertEqual((result["status"], stdout.getvalue(), stderr.getvalue()), ("completed", "", ""))
+
+    def test_fixed_harness_categories_are_failed_nonretryable_and_sdk_neutral(self):
+        for category in HarnessFailure.CATEGORIES:
+            with self.subTest(category=category):
+                failure = HarnessFailure(category)
+                failure.__cause__ = RuntimeError("synthetic-key raw-provider-text hidden-CoT")
+                injected = Mock(side_effect=failure)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                    result = run_task(encode(task_for("code")), allow_model_calls=True,
+                                      credential="synthetic-key", harness=PydanticAIHarness(injected))
+                self.assertEqual((result["status"], result["retryable"], result["output"], result["diagnostic_details"]),
+                                 ("failed", False, {}, {}))
+                self.assertEqual(result["diagnostic"], f"harness_failed:{category}; live_integration_not_verified")
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+                injected.assert_called_once()
+                for forbidden in ("synthetic-key", "raw-provider-text", "hidden-CoT"):
+                    self.assertNotIn(forbidden, encode(result).decode())
+        with self.assertRaisesRegex(ValueError, "^invalid_harness_failure_category$"):
+            HarnessFailure("raw-provider-text")
 
     def test_output_budget_usage_budget_and_timeout_never_produce_completed(self):
         task = task_for()
