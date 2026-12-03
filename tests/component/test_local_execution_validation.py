@@ -1,10 +1,13 @@
 """Conservative checks in the opt-in local HTTP validation client."""
 
 import copy
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,6 +91,21 @@ class LocalExecutionValidationTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 MODULE.verify_reports(self.client(raw), self.evidence, {self.identity})
 
+    def test_explicit_null_failure_inventory_requires_passing_raw_xml(self):
+        evidence = copy.deepcopy(self.evidence)
+        evidence["summary"]["failed_test_ids"] = None
+        MODULE.verify_reports(self.client(), evidence, {self.identity})
+        failed_xml = self.xml.replace(b"/>", b"><failure/></testcase>")
+        with self.assertRaises(ValueError):
+            MODULE.verify_reports(self.client(failed_xml), evidence, {self.identity})
+        failed_evidence = copy.deepcopy(evidence)
+        failed_evidence.update(succeeded=False, exit_code=1)
+        with self.assertRaisesRegex(ValueError, "approved oracle"):
+            MODULE.verify_reports(self.client(failed_xml), failed_evidence, {self.identity}, {self.identity})
+        del evidence["summary"]["failed_test_ids"]
+        with self.assertRaisesRegex(ValueError, "missing failure inventory"):
+            MODULE.verify_reports(self.client(), evidence, {self.identity})
+
     def test_client_rejects_nonlocal_or_credential_bearing_urls(self):
         for url in ("http://example.com", "http://127.0.0.1.evil.example", "http://user@127.0.0.1", "https://127.0.0.1", "http://127.0.0.1/other"):
             with self.subTest(url=url), self.assertRaises(ValueError):
@@ -118,6 +136,77 @@ class LocalExecutionValidationTests(unittest.TestCase):
         evidence["partial"] = False
         with self.assertRaisesRegex(ValueError, "no active worker"):
             MODULE.verify_cancellation(FixtureClient(dict(data, partial=json.dumps(evidence).encode())), run, {"commit": "a" * 40})
+
+    def test_result_checks_current_and_persisted_execution_operation_names(self):
+        baseline = "example.BaselineTest#baseline"
+        source_commit = "a" * 40
+        supplied = {"files": [{"path": "src/test/java/example/SampleTest.java", "content": "class SampleTest {}\n"}],
+                    "expected_test_ids": [self.identity]}
+        patch_bytes = ("diff --git a/src/test/java/example/SampleTest.java b/src/test/java/example/SampleTest.java\n"
+                       "new file mode 100644\n--- /dev/null\n+++ b/src/test/java/example/SampleTest.java\n"
+                       "@@ -0,0 +1,1 @@\n+class SampleTest {}\n").encode()
+        run = {"run_id": "run", "status": "completed", "stage": "done", "pr_url": "", "generation_attempts": [],
+               "request": {"input_mode": "artifact_input", "completion_mode": "patch_only", "profile_digest": "profile"},
+               "resolved_commit": source_commit, "changed_test_paths": [supplied["files"][0]["path"]], "tests_added": 1,
+               "result_artifact_ref": "manifest", "patch_digest": "patch"}
+        manifest = {"run_id": "run", "cleanup_confirmed": True, "request": run["request"], "patch_digest": "patch",
+                    "provisional_ref": "provisional", "test_artifact_digest": "tests", "worker_evidence": ["source"],
+                    "operations": []}
+        artifacts = {"patch": patch_bytes, "provisional": b"{}", "tests": json.dumps(supplied).encode(),
+                     "profile": b"{}", "source": json.dumps({"phase": "source", "source_commit": source_commit,
+                     "succeeded": True, "artifacts": {}}).encode()}
+        counts = {"package": [baseline], "focused_tests": [self.identity], "verify": [baseline, self.identity]}
+        for phase, ids in counts.items():
+            report_ref = phase + "-xml"
+            evidence = copy.deepcopy(self.evidence)
+            evidence.update(phase=phase, source_commit=source_commit, run_id="run", profile_digest="profile",
+                            worker_id=phase + "-worker", image_id="image")
+            for key in ("reported_test_ids", "executed_test_ids"):
+                evidence["summary"][key] = ids
+            evidence["artifacts"] = {"reports/TEST-example.xml": report_ref}
+            cases = []
+            for identity in ids:
+                classname, name = identity.split("#")
+                cases.append(f'<testcase classname="{classname}" name="{name}"/>')
+            artifacts[report_ref] = ("<testsuite>" + "".join(cases) + "</testsuite>").encode()
+            artifacts[phase] = json.dumps(evidence).encode()
+
+        class FixtureClient:
+            cache = artifacts
+            total_bytes = sum(len(raw) for raw in artifacts.values())
+
+            def artifact(self, ref):
+                return self.cache[ref]
+
+        profile = {"commit": source_commit, "baseline_tests": {"example.BaselineTest": ["baseline"]}}
+        for prefix in ("execution:", "maven:"):
+            manifest["operations"] = [{"kind": prefix + phase, "state": "completed",
+                                       "result": {"Succeeded": True, "EvidenceRef": phase}} for phase in counts]
+            artifacts["manifest"] = json.dumps(manifest).encode()
+            with self.subTest(prefix=prefix):
+                result = MODULE.verify_result(FixtureClient(), run, supplied, profile)
+                self.assertEqual(result["test_counts"], {"package": 1, "focused_tests": 1, "verify": 2})
+                self.assertEqual(result["image_id"], "image")
+            manifest["operations"].pop()
+            artifacts["manifest"] = json.dumps(manifest).encode()
+            with self.subTest(missing_phase=prefix), self.assertRaisesRegex(ValueError, "missing phases"):
+                MODULE.verify_result(FixtureClient(), run, supplied, profile)
+
+    def test_live_submission_accepts_shared_readiness_and_leaves_mode_validation_to_admission(self):
+        client = Mock()
+        client.json.side_effect = [{"status": "ready", "checks": {"application": "ready"}},
+                                  {"run": {"run_id": "run"}},
+                                  {"run": {"status": "completed", "stage": "done", "revision": 12}}]
+        with patch.object(MODULE, "Client", return_value=client), \
+                patch.object(MODULE, "verify_result", return_value={"status": "completed"}) as verify, \
+                patch("sys.argv", ["validate_local_execution.py", "--live-model", "--profile",
+                                   str(ROOT / "workers/java17-maven/profile-quality-credit-check-online.json")]), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.main(), 0)
+        self.assertEqual(client.json.call_args_list[0].args, ("/health/ready",))
+        self.assertEqual(client.json.call_args_list[1].args[0], "/test-generation-runs")
+        self.assertIn("objective", json.loads(client.json.call_args_list[1].args[1]))
+        self.assertIsNone(verify.call_args.args[2])
 
 
 if __name__ == "__main__":

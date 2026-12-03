@@ -76,6 +76,9 @@ def verify_reports(client: Client, evidence: dict, expected: set[str], expected_
     summary = evidence["summary"]
     require(summary.get("evidence_complete") is True and summary.get("media_type") == "application/xml", "incomplete report summary")
     actual_failures = summary.get("failed_test_ids")
+    require("failed_test_ids" in summary, "summary is missing failure inventory")
+    if actual_failures is None:
+        actual_failures = []
     require(isinstance(actual_failures, list) and len(actual_failures) == len(set(actual_failures))
             and set(actual_failures) == expected_failures, "summary failures differ from the approved oracle")
     for field in ("skipped_test_ids", "missing_test_ids", "unexpected_test_ids"):
@@ -160,7 +163,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
             else:
                 require(phase not in model_refs and result["status"] == "completed", "duplicate or unsuccessful model operation")
                 model_refs[phase] = result["artifact_ref"]
-        if not op["kind"].startswith("maven:"):
+        if not op["kind"].startswith(("execution:", "maven:")):
             continue
         result = op["result"]
         require(result["Succeeded"] is True, "Maven result was not successful")
@@ -294,8 +297,8 @@ def main() -> int:
     else:
         if args.live_model:
             ready = client.json("/health/ready")
-            require(ready.get("live_generation") is True and ready.get("input_mode") == "model_generation",
-                    "service is not ready for live model generation")
+            require(ready.get("status") == "ready",
+                    "test generation service is not ready")
             payload = {"objective": args.objective}
         else:
             uploaded = client.json("/test-artifacts", supplied_raw)
