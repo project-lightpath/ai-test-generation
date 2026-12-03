@@ -15,6 +15,69 @@ Tekton or the cluster. Eventual Tekton execution stays behind the provider
 boundary and subject to FLPATH-5051 findings. Do not deploy the replacement to
 the live cluster until the new demo is aligned and its environment is confirmed.
 
+## Choose a Test Lane
+
+This is the canonical local runbook for users and AI agents. Run commands from
+the repository root unless explicitly stated otherwise. Do not substitute a
+simulator, fixture, or supplied test artifact for a requested live-model run.
+
+| Lane | Entry Point | What It Establishes |
+| --- | --- | --- |
+| Python reference/contracts | [Reference checks](../../tests/README.md#local-contract-validation) | Reference behavior and shared schemas, not Go service integration |
+| Go component checks | `env -u ATG_TEST_DATABASE_URL -u ATG_TEST_LOCALWORKER_OCI make -C services/control check race` | Model-free components; database and real OCI tests are not established |
+| PostgreSQL integration | [Disposable database recipe](#postgresql-integration-tests) | Persistence, claims, HTTP decisions, and replay with test adapters; no model calls |
+| Generation-worker SDK tests | [Image and SDK checks](#generation-verification-gates) | Pinned SDK/protocol behavior against mocks, not provider availability |
+| Artifact-input execution | [Standalone execution](#standalone-local-execution) | Supplied tests executed in real workers; no model generation |
+| Live differential execution | [Live smoke](#live-control-service-smoke-test) and [profile-driven differential workflow](#live-differential-execution) | Fresh Analyze/Plan/Code plus real pinned-source execution and verified reports |
+| Canonical quality decision | [Quality smoke](#benign-differential-quality-smoke) | Six quality checks, persisted decision, and replay over approved evidence |
+
+Requirements differ by lane. Go checks use the toolchain declared in
+`services/control/go.mod`; the Python reference uses its own virtualenv. Real
+workers require rootless Linux Podman with cgroup v2 (a running Linux Podman VM
+on macOS), not merely an installed Docker CLI. `podman info` must succeed first.
+Live runs additionally require approved provider access and explicit permission
+to send the public source context and consume model resources. The GitLab/CVE
+setup below is optional: the public-source examples do not need it, Tekton,
+a cluster, host Maven, or a local target-app checkout. Application repositories,
+immutable revisions, test inventories, and framework details belong in profiles
+and their adapters, not shared controller logic or mandatory agent instructions.
+
+## PostgreSQL Integration Tests
+
+`make test-integration` fails if `ATG_TEST_DATABASE_URL` is missing; ordinary Go
+tests can skip database cases. Use a new disposable database, never the database
+of a running development service. This Bash subshell requires Go, Podman, and
+OpenSSL, chooses an unused loopback port, waits for readiness, runs the same
+profile/asset-backed checks as CI, and removes only its own container:
+
+```bash
+(
+  set -euo pipefail
+  unset ATG_TEST_LOCALWORKER_OCI
+  ATG_TEST_DB="atg-integration-$(openssl rand -hex 6)"
+  podman run --detach --rm --name "$ATG_TEST_DB" \
+    --publish 127.0.0.1::5432 \
+    --env POSTGRES_USER=atg --env POSTGRES_DB=atg \
+    --env POSTGRES_PASSWORD=atg-test-password docker.io/library/postgres:17.6-alpine
+  trap 'podman stop "$ATG_TEST_DB" >/dev/null' EXIT
+  for attempt in {1..30}; do
+    if podman exec "$ATG_TEST_DB" pg_isready -h 127.0.0.1 -U atg -d atg; then break; fi
+    sleep 1
+  done
+  podman exec "$ATG_TEST_DB" pg_isready -h 127.0.0.1 -U atg -d atg
+  mapping="$(podman port "$ATG_TEST_DB" 5432/tcp)"
+  export ATG_TEST_DATABASE_URL="postgres://atg:atg-test-password@127.0.0.1:${mapping##*:}/atg?sslmode=disable"
+  export ATG_TEST_LOCALWORKER_PROFILE="$PWD/workers/java17-maven/profile.json"
+  export ATG_TEST_REPOSITORY_ASSETS="$PWD"
+  make -C services/control fmt test-integration vet
+)
+```
+
+The password is a disposable local test value, not a model credential. These
+tests use isolated schemas and test-only adapters; they do not call a model or
+establish that generated tests execute against the target application. No
+persistent service volumes are needed for this lane.
+
 ## Standalone Local Execution
 
 `deploy/development-harness/setup-local.sh` prepares the complete local
@@ -148,9 +211,11 @@ workloads. GitLab's local-only exposure is bound to loopback; its credentials
 are development conveniences, not production controls.
 
 Use the same development bearer token in a separate validation process; do not
-put it in committed configuration. Readiness at `/health/ready` identifies
-`artifact_input`, `patch_only`, `live_generation:false`, and
-`production_ready:false`. Missing prerequisites fail closed. Default and
+put it in committed configuration. `/health/ready` reports `status` and dependency
+`checks`; HTTP 200 with `status: ready` means configured dependencies are ready,
+not that a model was called, tests passed, or production is ready. Inspect the
+persisted run request for input/completion mode and policy identity rather than
+expecting mode fields in health responses. Missing prerequisites fail closed. Default and
 `offline-simulation` modes retain their separate behavior; the production
 execution-pair routes remain unconfigured.
 
@@ -236,12 +301,19 @@ This opt-in smoke test sends the pinned public application context to the
 configured model and runs generated Java tests. It runs through the real
 control service and PostgreSQL, not the generation worker directly. It requires
 rootless Podman, Go, Python 3, OpenSSL, and an approved model endpoint and key.
-It does not need GitLab, Tekton, or the CVE/differential profile. CI runs the
-artifact-input flow and mock model tests without real credentials.
+It does not need GitLab or Tekton. The default example is single-subject; the
+[differential workflow](#live-differential-execution) selects a supported profile's
+immutable base/candidate pair. CI runs artifact-input and mock model tests without real
+credentials. Do not start the optional GitLab stack for this smoke test.
 
 Run from the repository root. Build the [Maven image and control binary](#standalone-local-execution)
 and the [pinned Pydantic AI image](#generation-verification-gates) first, or
-reuse those local tags if they were built from the code being tested.
+reuse those local tags only if they were built from the code being tested. A tag
+alone is not evidence of freshness. Run the adapter-aware image probe below and
+retain resolved image IDs; a stale image can omit `output_adapter_id` and fail
+service startup. Do not stop another user's service to reclaim a port. The
+commands below use service port 18081 and database port 55434; check that both
+are free, or consistently replace them in all terminals.
 
 **1. Prepare a disposable run.** Use a private temporary directory; keep shell
 tracing disabled. Copy the versioned nonsecret policy template and replace its
@@ -250,11 +322,26 @@ approved OpenAI-compatible `/v1` endpoint and exact served model ID. The
 controller does not read Kilo settings or expand Kilo credential references.
 
 ```bash
+set -euo pipefail
+umask 077
 export ATG_LIVE_DIR="$(mktemp -d)"
 export ATG_LIVE_DB="atg-live-postgres-$(openssl rand -hex 6)"
 printf 'Run directory: %s\nDatabase container: %s\n' "$ATG_LIVE_DIR" "$ATG_LIVE_DB"
 cp workers/generation/policy-pydantic.example.json "$ATG_LIVE_DIR/policy.json"
-# Edit policy.json with the approved endpoint/model. Do not put a key in it.
+export ATG_MODEL_ENDPOINT=https://api.enmaas.devshift.net/v1
+export ATG_MODEL_ID=rits/deepseek-ai/DeepSeek-V4.1-Flash-1017
+python3 - "$ATG_LIVE_DIR/policy.json" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+policy = json.loads(path.read_text())
+policy["model"].update(endpoint=os.environ["ATG_MODEL_ENDPOINT"], name=os.environ["ATG_MODEL_ID"])
+policy["limits"].update(timeout_seconds=600, max_requests=1, max_output_tokens=32768)
+path.write_text(json.dumps(policy, indent=2) + "\n")
+PY
 
 # Example for EnMaaS: load ENMAAS_API_KEY from your approved secret store first.
 # For another provider, use that provider's key in the same private file format.
@@ -266,6 +353,10 @@ unset ENMAAS_API_KEY
 podman run --detach --rm --name "$ATG_LIVE_DB" \
   -p 127.0.0.1:55434:5432 -e POSTGRES_USER=atg -e POSTGRES_DB=atg \
   -e POSTGRES_PASSWORD=atg-disposable-only docker.io/library/postgres:17.6
+for attempt in {1..30}; do
+  if podman exec "$ATG_LIVE_DB" pg_isready -h 127.0.0.1 -U atg -d atg; then break; fi
+  sleep 1
+done
 podman exec "$ATG_LIVE_DB" pg_isready -h 127.0.0.1 -U atg -d atg
 ```
 
@@ -277,6 +368,23 @@ logs, or tracked files. If you already have a private regular nonsymlink key
 file, point `ATG_GENERATION_CREDENTIAL_FILE` at it instead and leave the
 original file in place during cleanup.
 
+The temporary policy above is the configuration used for the successful
+2026-12-03 CreditCheck rerun: `pydantic_ai`, an `openai_compatible` provider, one
+request per phase, 32,768 maximum output tokens, and a 600-second phase timeout.
+The template's 262,144-byte context/output limits remain unchanged. The worker
+currently permits at most 32,768 output tokens. Do not silently change budgets,
+enable additional requests, or assume another endpoint has the same usage terms.
+Neither the repository template nor an ignored local policy is changed by this
+example. Model access/availability must be reconfirmed for each environment.
+
+`rits/zai-org/glm-5-3` was also catalog-visible and answered short requests, but
+full Analyze requests returned upstream HTTP 504 during the same investigation.
+Catalog visibility is not proof that a long request will finish. If an authorized
+fallback is needed, first retain the failed run; stop the control process, select
+the new exact model ID in the temporary policy, and restart. Submit a **new run**
+with a fresh idempotency key. Never mutate or relabel a failed run's model, reuse
+its output as a new model result, or restart ambiguous work as an implicit retry.
+
 **2. Start the service in the same terminal.** The online workload profile
 permits public egress. Use it only for reviewed, bounded development cases.
 The settings below use explicitly attributed *automatic* Plan and Code gates
@@ -287,7 +395,7 @@ the mode `manual` for a human-reviewed run, and use the review API below.
 export ATG_MODE=local-development ATG_LISTEN_ADDR=127.0.0.1:18081
 export ATG_DATABASE_URL='postgresql://atg:atg-disposable-only@127.0.0.1:55434/atg?sslmode=disable'
 export ATG_ARTIFACT_ROOT="$ATG_LIVE_DIR/artifacts"
-export ATG_LOCAL_PROFILE="$PWD/workers/java17-maven/profile-unit-online.json"
+export ATG_LOCAL_PROFILE="$PWD/${ATG_SMOKE_PROFILE:-workers/java17-maven/profile-unit-online.json}"
 export ATG_LOCAL_ENGINE=podman ATG_LOCAL_IMAGE=localhost/atg-java17-maven-v3:local
 export ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")"
 export ATG_LOCAL_INPUT_MODE=model_generation ATG_ALLOW_MODEL_CALLS=true
@@ -324,11 +432,157 @@ pass. Inspect its authenticated run status, operations, and retained evidence
 before retrying. This one smoke test does not establish model quality across
 repositories or validate the differential quality gate.
 
-**4. Clean up.** Stop the foreground service with Ctrl-C, then run
-`podman stop "$ATG_LIVE_DB"` and
-`rm -f "$ATG_LIVE_DIR/model-key" "$ATG_LIVE_DIR/control-token"` in the first
-terminal. The database container is removed automatically. The private run
-directory retains the summary and artifacts for local inspection.
+**4. Retain evidence, then clean up.** Follow
+[evidence retention and troubleshooting](#evidence-retention-and-troubleshooting)
+before stopping the database. A summary is not a replacement for retained
+reports, tasks, operation receipts, or run state. Remove only credentials and
+resources created for this run; keep the private evidence directory.
+
+### Live Differential Execution
+
+The workflow is profile-driven. Select a supported execution profile and a
+reviewed objective for the application under test; no particular application or
+service method is required by the shared lifecycle. Immutable base/candidate
+revisions are necessary to attribute results, not a reason to couple the
+controller to the application. Currently these local commands compose the
+Java/JUnit adapter and Maven worker; this is not a claim that arbitrary languages
+or frameworks already work without their own adapter/profile implementation.
+
+Before step 2 in the service terminal, select the repository-relative profile:
+
+```bash
+: "${ATG_DIFFERENTIAL_PROFILE:?Set a supported repository-relative differential profile path}"
+export ATG_SMOKE_PROFILE="$ATG_DIFFERENTIAL_PROFILE"
+```
+
+That profile must declare the intended immutable subjects and be compatible with
+the configured worker/adapter. In the client terminal, set the same
+`ATG_DIFFERENTIAL_PROFILE` and a reviewed `ATG_DIFFERENTIAL_OBJECTIVE`, plus
+`ATG_LIVE_DIR` from setup, then submit:
+
+```bash
+: "${ATG_DIFFERENTIAL_PROFILE:?Set the same profile used by the service}"
+: "${ATG_DIFFERENTIAL_OBJECTIVE:?Set the reviewed test objective and per-subject expectations}"
+export ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")"
+python3 scripts/validate_local_execution.py --live-model \
+  --url http://127.0.0.1:18081 --profile "$ATG_DIFFERENTIAL_PROFILE" \
+  --objective "$ATG_DIFFERENTIAL_OBJECTIVE" \
+  --timeout-seconds 1800 --output "$ATG_LIVE_DIR/differential-summary.json"
+```
+
+Verify the same accepted test artifact against both subjects using the approved
+Plan's test IDs and outcomes, baseline inventory, source identities, and raw
+reports. For a fix-regression scenario, require an assertion failure on base and
+pass on candidate, not an infrastructure failure or mere completion. Other
+scenarios must retain their own explicit oracle; do not silently impose the
+worked example's class names, test counts, revisions, or expectations. Use the
+separate quality gate when a canonical quality decision is required.
+
+### CreditCheck Differential Use Case
+
+This is an **optional worked example** of the workflow above and a historical
+validation record, not the required target or an ATG contract. Its repository,
+commits, method names, and baseline inventory are application-profile data.
+
+Use the same setup above, but export
+`ATG_SMOKE_PROFILE=workers/java17-maven/profile-quality-credit-check-online.json`
+in the service terminal **before step 2**. That step derives `ATG_LOCAL_PROFILE`
+from this selection. In the client terminal, use that same profile:
+
+```bash
+export ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")"
+python3 scripts/validate_local_execution.py --live-model \
+  --url http://127.0.0.1:18081 \
+  --profile workers/java17-maven/profile-quality-credit-check-online.json \
+  --objective 'Add only one JUnit 5 test method named encodesCustomerQueryBeforeCallingBureau for CreditCheckService#performCreditCheck. Use customer Grace Hopper and grace@example.com; assert both values are URL encoded in the bureau query. Use existing tests as the style guide. Do not change production code, dependencies, or any other test. The Plan must explicitly predict this test fails on the pinned base and passes on the pinned candidate.' \
+  --timeout-seconds 1800 --output "$ATG_LIVE_DIR/differential-summary.json"
+```
+
+This profile pins public source from
+`https://github.com/lzspangler/spring-boot-example-application`: base
+`01a18a1b40e151ffcc1d7bef86bf335f87999750` and candidate
+`83b6f931c08071133678284548ff19b13f6f8db0`. Workers use fresh isolated checkouts;
+do not patch a host application checkout, change pinned commits, or weaken the
+declared oracle to obtain a pass. The approved Plan must bind test IDs, target
+symbols, and explicit per-subject outcomes. Generated source is untrusted; the
+automatic smoke gate is not human approval or authorization for arbitrary code.
+
+On 2026-12-03, DeepSeek with the temporary policy above completed run
+`testgen-run-2db2fb7b022600be6f0d66405eba6b40`: seven baseline tests passed, the
+one generated test failed by assertion on base and passed on candidate in
+focused execution, and final verification ran eight tests per subject with only
+that expected base failure. The black-box client verified 39 digest-bound
+artifacts. Counts are a recorded example, not permission to overlook missing,
+skipped, unexpected, duplicate, infrastructure-failed, or non-discriminating
+tests in a later run. Inspect actual generated IDs and raw XML against that
+run's approved oracle. Exit zero or `completed` alone is insufficient.
+
+This establishes differential **execution**, not the six-check canonical quality
+decision. Run the [quality smoke](#benign-differential-quality-smoke) separately
+when genuine operator approval and complete evidence are available. It need not
+dispatch or generate another test.
+
+### Evidence Retention and Troubleshooting
+
+Keep the printed run ID even when the client exits nonzero or times out.
+`--run-id` with the original profile, `--live-model`, and a fresh output path
+resumes observation without creating another run. It requires the same retained
+database and artifact store; neither exists merely because a summary survived.
+For failed runs, inspect the authenticated
+`GET /test-generation-runs/{runID}` and `/operations` endpoints and follow their
+artifact references via `GET /artifacts/{digest}` while the service is available.
+Do not enable shell tracing or put bearer tokens into saved command transcripts.
+
+Retain run/operation/review state, phase tasks and result receipts, raw reports,
+patch and manifest, policy, ATG Git revision plus any uncommitted diff, and both
+resolved worker image IDs. The artifact store contains digest-addressed bytes;
+preserve the whole store rather than only a generated Java file. Output schemas
+and prompt versions matter when replaying an SDK failure. Keep evidence private,
+inspect it before sharing, and never archive the model key or control token.
+Do not retain raw provider reasoning or introduce unredacted SDK logging.
+
+After collecting HTTP evidence, stop the foreground control service with Ctrl-C.
+From the terminal containing `ATG_LIVE_DB` and `ATG_LIVE_DIR`, export database state
+**before** removing its disposable container:
+
+```bash
+set -euo pipefail
+podman image inspect --format '{{.Id}}' localhost/atg-java17-maven-v3:local \
+  > "$ATG_LIVE_DIR/maven-image-id.txt"
+podman image inspect --format '{{.Id}}' localhost/atg-generation-pydantic-v8:local \
+  > "$ATG_LIVE_DIR/generation-image-id.txt"
+git rev-parse HEAD > "$ATG_LIVE_DIR/atg-revision.txt"
+git diff --binary HEAD > "$ATG_LIVE_DIR/atg-worktree.diff"
+podman exec "$ATG_LIVE_DB" pg_dump -U atg -d atg --file /tmp/atg-run-state.sql
+podman cp "$ATG_LIVE_DB:/tmp/atg-run-state.sql" "$ATG_LIVE_DIR/database.sql"
+# Stop here and fix retention if any command above fails.
+podman stop "$ATG_LIVE_DB"
+rm -f "$ATG_LIVE_DIR/model-key" "$ATG_LIVE_DIR/control-token"
+```
+
+These image-ID commands assume tags have not been rebuilt since startup. The
+dispatch bindings and operation evidence are authoritative for the actual run;
+do not substitute a newer image when restoring or investigating it. The diff
+does not contain untracked source files; record any such build inputs separately
+after checking for secrets. Keep evidence on storage appropriate to its retention
+needs; an OS temporary directory is not durable archival storage. Do not archive
+the entire private directory without first excluding credentials.
+
+| Observation | Meaning and Next Step |
+| --- | --- |
+| Service startup rejects worker identity or adapter | Rebuild from current source; probe with `ATG_GENERATION_ADAPTER=java-junit-v1` and check the matching `output_adapter_id`. A short probe does not authorize model calls. |
+| HTTP 503 readiness | Inspect dependency `checks`, database readiness, and configured paths/ports. Do not submit against another process merely because its port responds. |
+| `ModelServerError:http_504` | Upstream inference timed out; catalog and short requests can still work. Retain the task and timing, then use an explicitly authorized fresh retry/fallback. |
+| `harness_failed:output_token_limit` or `incomplete_tool_call` | Output was truncated, not a test failure. Review the cap and scope; do not count a partial response as generated tests. |
+| `harness_failed:schema_validation`, `invalid_json`, `no_output`, `unknown_tool`, `content_filter`, or `invalid_provider_response` | Safe SDK failure category, not proof of a gateway outage. Inspect tasks/receipts; do not bypass validation or enable raw response logging. |
+| `harness_failed:unexpected_model_behavior` or an older `UnexpectedModelBehavior` | Exact cause was not classified. A historical class-only diagnostic cannot establish that the provider, prompt, or schema caused it. |
+| `waiting_review` | A manual gate awaits an attributed, revision-bound decision. It is not a hung request; never fabricate human approval to advance it. |
+| `outcome_unknown` | Reconcile the original operation and receipt; do not blindly dispatch replacement work. |
+
+The controller owns retry authorization. A failed model phase is not a Maven
+failure, and a rerun is not a pass until evidence verification finishes. Probes
+report `live_integration: not_verified` intentionally: their own SDK/readiness
+check is model-free, even after a separate live run succeeds.
 
 ## Generation Verification Gates
 
@@ -380,11 +634,36 @@ the strict root build context includes only declared module/entrypoint inputs.
 No image was published.
 
 ```bash
-podman build --pull=never \
+podman build --pull=missing \
   --build-arg PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df \
   --build-arg HARNESS=pydantic_ai \
   -t localhost/atg-generation-pydantic-v8:local \
   -f workers/generation/Containerfile .
+podman run --rm --env ATG_GENERATION_ADAPTER=java-junit-v1 \
+  --entrypoint python localhost/atg-generation-pydantic-v8:local \
+  -m atg_generation_worker probe
+podman run --rm --entrypoint python localhost/atg-generation-pydantic-v8:local -m pip check
+podman image inspect --format '{{.Id}}' localhost/atg-generation-pydantic-v8:local
+```
+
+The probe must report `output_adapter_id: java-junit-v1` and the expected pinned
+Pydantic harness version. Omitting `ATG_GENERATION_ADAPTER` fails closed. The
+control service selects it from the execution profile's `generation_adapter`;
+set it explicitly for standalone probe invocations. `--pull=missing` permits
+fetching the pinned public base; use `--pull=never` only after that digest is
+present locally. Neither command publishes an image.
+
+Run SDK-free tests locally, then require **zero SDK skips** in the image test:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s services/generation-worker/tests -p 'test_*.py' -v
+podman run --rm --network none --read-only \
+  --volume "$PWD:/repo:ro" \
+  --env PYTHONPATH=/repo/services/generation-worker/src \
+  --env PYTHONDONTWRITEBYTECODE=1 \
+  --entrypoint python localhost/atg-generation-pydantic-v8:local \
+  -m unittest discover -s /repo/services/generation-worker/tests -p 'test_*.py' -v
 ```
 
 The image's SDK imports, a network-disabled OpenAI-compatible mock request,
@@ -805,6 +1084,16 @@ local worker image, not just the hash of the profile file. Use an approved
 HTTPS source with a known benign base-fail/candidate-pass case. Rebuild the
 worker images so they retain the source tree evidence and propose explicit
 `test_ids`, `target_symbols`, and concrete subject expectations for review.
+
+Set this environment variable **before starting the service**. If approval is
+obtained after execution, stop and restart the service with the same database,
+artifact root, source profile, model policy, and worker image bindings, plus the
+approval setting. Keep the original run ID; do not generate another test just
+to project it. The approval must come from an authorized operator: neither an
+AI agent nor the automatic development review gate may invent reviewer identity,
+authorization, or a profile-approval decision. Without that approval, report
+"differential execution verified; canonical quality decision not verified" and
+retain the evidence instead of claiming `fixed_behavior`.
 
 ```bash
 python3 scripts/validate_local_quality.py --url http://127.0.0.1:18081 \

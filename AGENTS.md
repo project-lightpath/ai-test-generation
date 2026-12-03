@@ -57,7 +57,14 @@ semantics covered by the tests.
 
 ## Validation
 
-Install the test extras and run the complete suite:
+Choose the component/test lane before running checks. The
+[canonical local runbook](deploy/development-harness/README.md#choose-a-test-lane)
+separates model-free checks, PostgreSQL integration, real OCI execution, live
+model generation, and canonical quality validation. A pass in one lane is not
+evidence for another. Do not substitute fixture/artifact-input execution for a
+requested live-model differential test.
+
+For the Python reference and shared contracts, install the test extras and run:
 
 ```bash
 python3 -m venv .venv
@@ -68,8 +75,27 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'tes
 
 Pull requests run the same checks through
 `.github/workflows/atg-contracts-and-components.yml`.
-These commands validate the Python reference and shared contracts, not future
-Go/Java/other components. Every new buildable component must add its native build,
+These commands validate the Python reference and shared contracts, not the Go
+control service or generation-worker SDK. From the repository root, model-free
+Go checks use `make -C services/control check race` (unset database/OCI test
+variables when those lanes are not intended). PostgreSQL integration requires
+an explicitly disposable `ATG_TEST_DATABASE_URL`; follow the
+[container startup/test/cleanup recipe](deploy/development-harness/README.md#postgresql-integration-tests)
+rather than silently skipping it or using a running service's database. The
+[worker image tests](deploy/development-harness/README.md#generation-verification-gates)
+exercise the pinned SDK without model calls; require zero SDK skips there.
+
+Live runs require explicit model-call permission, an approved endpoint and
+resource budget, fresh images, and configured review attribution. Use the
+[profile-driven differential workflow](deploy/development-harness/README.md#live-differential-execution)
+with the operator-selected supported profile and objective, without editing a
+host target checkout. Worked application examples are not mandatory targets.
+Preserve run IDs, tasks/results, reports,
+policy/image bindings, and database state before cleanup; remove credentials
+separately. Do not invent operator approvals, relabel a fallback model's run, or
+claim a canonical quality pass from differential execution alone.
+
+Every new buildable component must add its native build,
 test, packaging, and CI checks; shared-contract changes must exercise affected
 consumers. Do not require unrelated toolchains to build the reference.
 Commits to `main` publish the current schemas through
