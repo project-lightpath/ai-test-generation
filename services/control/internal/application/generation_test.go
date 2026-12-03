@@ -1123,7 +1123,7 @@ type generationFakeExecution struct {
 	readyCalls, sourceCalls, focusedFailures int
 	sourceRunIDs                             []string
 	sourceEvidence                           string
-	executions                                    []testgenflow.ExecutionRequest
+	executions                               []testgenflow.ExecutionRequest
 	materialized                             []testgenflow.WorkRequest
 	cancelCalls, cleanupCalls                int
 	cancelRef                                string
@@ -1260,8 +1260,8 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 		result := agentworker.StageResult{
 			Status: "inconclusive", Diagnostic: "invalid_citation", Retryable: true,
 			DiagnosticDetails: agentworker.DiagnosticDetails{
-			InvalidCitations:     []agentworker.CitationDiagnostic{{Path: "src/services/Missing.source", Reason: "not_in_context"}},
-			AvailableSourcePaths: []string{"src/services/Service.source", "config/project.settings"},
+				InvalidCitations:     []agentworker.CitationDiagnostic{{Path: "src/services/Missing.source", Reason: "not_in_context"}},
+				AvailableSourcePaths: []string{"src/services/Service.source", "config/project.settings"},
 			},
 		}
 		ref, err := generationPut(ctx, w.files, map[string]any{"synthetic": true, "component": "fake_generation_protocol_retry", "phase": request.Phase, "status": result.Status, "diagnostic": result.Diagnostic})

@@ -53,7 +53,11 @@ func ready(w http.ResponseWriter, ctx context.Context, dependencies Dependencies
 		"provider":       dependencyStatus(dependencies.Provider),
 	}
 	if dependencies.Execution != nil {
-		checks["execution_api"] = dependencyStatus(dependencies.Execution.Ready())
+		if dependencies.Execution.Ready() {
+			checks["execution_api"] = "ready"
+		} else if !dependencies.ExecutionOptional {
+			checks["execution_api"] = "unconfigured"
+		}
 		checks["quality_api"] = dependencyStatus(dependencies.Execution.QualityReady())
 	} else if !dependencies.ExecutionOptional {
 		checks["execution_api"] = "unconfigured"

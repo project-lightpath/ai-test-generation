@@ -87,6 +87,28 @@ func TestReadinessSucceedsOnlyWhenEveryDependencyIsReady(t *testing.T) {
 	}
 }
 
+func TestReadinessAllowsQualityOnlyExecutionAPIWhenExecutionIsOptional(t *testing.T) {
+	api := readyExecutionAPI()
+	api.Resolver = nil
+	response := httptest.NewRecorder()
+	NewHandler(Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: api, ExecutionOptional: true,
+	}).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusOK, response.Body.String())
+	}
+	var body struct {
+		Checks map[string]string `json:"checks"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode readiness response: %v", err)
+	}
+	if body.Checks["quality_api"] != "ready" {
+		t.Fatalf("quality_api = %q, want ready", body.Checks["quality_api"])
+	}
+}
+
 func TestQualityRoutesFailClosedWhenUnconfigured(t *testing.T) {
 	for _, route := range []struct {
 		method string

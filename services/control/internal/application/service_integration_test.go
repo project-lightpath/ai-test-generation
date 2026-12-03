@@ -530,7 +530,7 @@ func TestServiceReadinessRequiresRunningDriverAndHealthyDependencies(t *testing.
 		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != want {
 			t.Fatalf("readiness response = %d %s, err=%v", response.Code, response.Body.String(), err)
 		}
-		wantState := "unavailable"
+		wantState := "not_ready"
 		wantApplication := "unconfigured"
 		if want == http.StatusOK {
 			wantState = "ready"
@@ -730,8 +730,24 @@ func (fakeQualityFlowAdapter) ProjectCompletedQualityPair(context.Context, testg
 
 func (h *serviceHarness) drive(t *testing.T, service *Service) {
 	t.Helper()
-	if worked, err := service.DriveOnce(t.Context()); err != nil || !worked {
-		t.Fatalf("DriveOnce worked=%t err=%v", worked, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		worked, err := service.DriveOnce(ctx)
+		if err != nil {
+			t.Fatalf("DriveOnce err=%v", err)
+		}
+		if worked {
+			return
+		}
+		// Scheduling uses the database clock, which can trail the test host.
+		select {
+		case <-ctx.Done():
+			t.Fatal("DriveOnce did not find eligible work before the deadline")
+		case <-ticker.C:
+		}
 	}
 }
 

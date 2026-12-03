@@ -344,7 +344,7 @@ func (r *postgresQualityFlowResolver) ResolveQualityEvidence(ctx context.Context
 		CurrentRunRevision: r.runRevision, Plan: plan, Generation: r.fixture.generation,
 		BaseResultBytes: baseResult, CandidateResultBytes: candidateResult,
 		BaseReports: baseReports, CandidateReports: candidateReports,
-		PolicyID: "quality-flow-policy", PolicyDigest: testDigest("quality-flow-policy"),
+		PolicyID: "quality-flow-policy", PolicyDigest: testDigest("e"),
 	}, nil
 }
 

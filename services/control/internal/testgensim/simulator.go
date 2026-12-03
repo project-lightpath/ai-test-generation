@@ -83,7 +83,7 @@ func Run(ctx context.Context, scenario Scenario) (Report, error) {
 		Source:     workers,
 		Signature:  workers,
 		Generation: workers,
-		Execution:      workers,
+		Execution:  workers,
 		SCM:        workers,
 		Now: func() time.Time {
 			clock = clock.Add(time.Millisecond)
@@ -310,10 +310,10 @@ func cloneRun(run testgenflow.Run) testgenflow.Run {
 }
 
 var (
-	_ testgenflow.Repository         = (*memoryRepository)(nil)
-	_ testgenflow.SourceProvider     = (*simulatedWorkers)(nil)
-	_ testgenflow.SignatureVerifier  = (*simulatedWorkers)(nil)
-	_ testgenflow.GenerationWorker   = (*simulatedWorkers)(nil)
-	_ testgenflow.ExecutionRunner = (*simulatedWorkers)(nil)
-	_ testgenflow.SCMWorker          = (*simulatedWorkers)(nil)
+	_ testgenflow.Repository        = (*memoryRepository)(nil)
+	_ testgenflow.SourceProvider    = (*simulatedWorkers)(nil)
+	_ testgenflow.SignatureVerifier = (*simulatedWorkers)(nil)
+	_ testgenflow.GenerationWorker  = (*simulatedWorkers)(nil)
+	_ testgenflow.ExecutionRunner   = (*simulatedWorkers)(nil)
+	_ testgenflow.SCMWorker         = (*simulatedWorkers)(nil)
 )
