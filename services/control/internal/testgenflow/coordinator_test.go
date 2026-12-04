@@ -26,7 +26,7 @@ func TestCoordinatorOwnsStageOrderAndGenerationRetry(t *testing.T) {
 			{ChangedTestPaths: []string{"src/test/java/example/FirstTest.java"}, PatchDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TestArtifactDigest: digest([]byte("first artifact"))},
 			{ChangedTestPaths: []string{"src/test/java/example/RepairedTest.java"}, PatchDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", TestArtifactDigest: digest([]byte("repaired artifact"))},
 		},
-		maven: []MavenResult{
+		execution: []ExecutionResult{
 			{Succeeded: true},
 			{Diagnostic: "assertion failed", EvidenceRef: "artifact://test-generation/focused-failed"},
 			{Succeeded: true, EvidenceRef: "artifact://test-generation/focused-passed"},
@@ -38,7 +38,7 @@ func TestCoordinatorOwnsStageOrderAndGenerationRetry(t *testing.T) {
 		Repository: repository,
 		Source:     workers,
 		Generation: workers,
-		Maven:      workers,
+		Execution:  workers,
 		SCM:        workers,
 		Now:        func() time.Time { return run.CreatedAt },
 	}
@@ -57,7 +57,7 @@ func TestCoordinatorOwnsStageOrderAndGenerationRetry(t *testing.T) {
 	if final.Status != StatusCompleted || final.TestsAdded != 1 || final.AttemptCount() != 2 || final.PRURL != workers.prURL || final.EvidenceRef != "artifact://test-generation/final-report" {
 		t.Fatalf("coordinated run = %#v", final)
 	}
-	wantCalls := []string{"source", "maven:package", "generate:1", "maven:focused_tests", "generate:2", "maven:focused_tests", "maven:verify", "scm:open_pr"}
+	wantCalls := []string{"source", "execution:package", "generate:1", "execution:focused_tests", "generate:2", "execution:focused_tests", "execution:verify", "scm:open_pr"}
 	if fmt.Sprint(workers.calls) != fmt.Sprint(wantCalls) {
 		t.Fatalf("worker order = %v, want %v", workers.calls, wantCalls)
 	}
@@ -70,7 +70,7 @@ func TestCoordinatorOwnsStageOrderAndGenerationRetry(t *testing.T) {
 	if workers.generations[0].IdempotencyKey == workers.generations[1].IdempotencyKey {
 		t.Fatalf("generation attempts reused work key %q", workers.generations[0].IdempotencyKey)
 	}
-	first, repaired, finalVerify := workers.mavenRequests[1], workers.mavenRequests[2], workers.mavenRequests[3]
+	first, repaired, finalVerify := workers.executionRequests[1], workers.executionRequests[2], workers.executionRequests[3]
 	if first.IdempotencyKey == repaired.IdempotencyKey || first.Attempt != 1 || repaired.Attempt != 2 || finalVerify.Attempt != 2 {
 		t.Fatalf("repair execution identities = %#v, %#v, %#v", first, repaired, finalVerify)
 	}
@@ -91,9 +91,9 @@ func TestCoordinatorStopsWhenGenerationProducesNoTestChanges(t *testing.T) {
 	workers := &fakeTestGenerationWorkers{
 		resolvedCommit: testCommit,
 		generation:     []GenerationResult{{}},
-		maven:          []MavenResult{{Succeeded: true}},
+		execution:      []ExecutionResult{{Succeeded: true}},
 	}
-	coordinator := Coordinator{Repository: repository, Source: workers, Generation: workers, Maven: workers, SCM: workers, Now: func() time.Time { return run.CreatedAt }}
+	coordinator := Coordinator{Repository: repository, Source: workers, Generation: workers, Execution: workers, SCM: workers, Now: func() time.Time { return run.CreatedAt }}
 	var final Run
 	for i := 0; i < 4; i++ {
 		var err error
@@ -108,7 +108,7 @@ func TestCoordinatorStopsWhenGenerationProducesNoTestChanges(t *testing.T) {
 	if final.Status != StatusCompleted || final.TestsAdded != 0 || final.PRURL != "" || final.AttemptCount() != 1 {
 		t.Fatalf("empty generation result = %#v", final)
 	}
-	if fmt.Sprint(workers.calls) != "[source maven:package generate:1]" {
+	if fmt.Sprint(workers.calls) != "[source execution:package generate:1]" {
 		t.Fatalf("empty generation ran unexpected stages: %v", workers.calls)
 	}
 }
@@ -186,7 +186,7 @@ func TestCoordinatorRequiresSignatureWorkerBeforeBaseline(t *testing.T) {
 		t.Fatalf("unconfigured signature worker = %#v, %v", verified, err)
 	}
 	if fmt.Sprint(workers.calls) != "[source]" {
-		t.Fatalf("Maven ran before signature verification: %v", workers.calls)
+		t.Fatalf("execution ran before signature verification: %v", workers.calls)
 	}
 }
 
@@ -200,14 +200,14 @@ func TestCoordinatorArtifactInputPublishesVerifiedPatchWithoutGenerationOrSCM(t 
 	workers := &fakeTestGenerationWorkers{
 		resolvedCommit: testCommit,
 		prepared:       candidate,
-		maven: []MavenResult{
+		execution: []ExecutionResult{
 			{Succeeded: true},
 			{Succeeded: true, EvidenceRef: "artifact://focused"},
 			{Succeeded: true, EvidenceRef: "artifact://verified"},
 		},
 		resultArtifact: "artifact://published/patch-manifest",
 	}
-	coordinator := Coordinator{Repository: repository, Source: workers, ArtifactInput: workers, Maven: workers, Publisher: workers, Now: func() time.Time { return run.CreatedAt }}
+	coordinator := Coordinator{Repository: repository, Source: workers, ArtifactInput: workers, Execution: workers, Publisher: workers, Now: func() time.Time { return run.CreatedAt }}
 	for _, stage := range []Stage{StageBaseline, StageArtifactInput, StageFocusedTest, StageFinalVerify, StagePublishPatch, StageDone} {
 		var err error
 		run, err = coordinator.Advance(context.Background(), run.RunID)
@@ -224,11 +224,11 @@ func TestCoordinatorArtifactInputPublishesVerifiedPatchWithoutGenerationOrSCM(t 
 	if run.Status != StatusCompleted || run.ResultArtifactRef != workers.resultArtifact || run.TestsAdded != 1 || run.Candidate == nil || run.Candidate.Status != AttemptAccepted {
 		t.Fatalf("published artifact result = %#v", run)
 	}
-	wantCalls := []string{"source", "maven:package", "artifact:prepare", "maven:focused_tests", "maven:verify", "patch:publish"}
+	wantCalls := []string{"source", "execution:package", "artifact:prepare", "execution:focused_tests", "execution:verify", "patch:publish"}
 	if !reflect.DeepEqual(workers.calls, wantCalls) {
 		t.Fatalf("artifact workflow calls = %v, want %v", workers.calls, wantCalls)
 	}
-	for _, work := range []WorkRequest{workers.mavenRequests[1].WorkRequest, workers.mavenRequests[2].WorkRequest, workers.publications[0]} {
+	for _, work := range []WorkRequest{workers.executionRequests[1].WorkRequest, workers.executionRequests[2].WorkRequest, workers.publications[0]} {
 		if !reflect.DeepEqual(work.ChangedTestPaths, candidate.ChangedTestPaths) || work.PatchDigest != candidate.PatchDigest || work.TestArtifactDigest != candidate.TestArtifactDigest || work.Attempt != 0 {
 			t.Fatalf("artifact execution/publication is not bound to candidate: %#v", work)
 		}
@@ -283,7 +283,7 @@ func TestCoordinatorArtifactInputRejectsIncompleteCandidates(t *testing.T) {
 		"no patch":         func(result *GenerationResult) { result.PatchDigest = "" },
 		"no artifact":      func(result *GenerationResult) { result.TestArtifactDigest = "" },
 		"invalid artifact": func(result *GenerationResult) { result.TestArtifactDigest = "artifact://unbound" },
-		"unsafe path":      func(result *GenerationResult) { result.ChangedTestPaths = []string{"pom.xml"} },
+		"unsafe path":      func(result *GenerationResult) { result.ChangedTestPaths = []string{"../outside/test.py"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := coordinatorRunAtStage(t, StageArtifactInput)
@@ -309,8 +309,8 @@ func TestCoordinatorArtifactFocusedFailureDoesNotAuthorizeGeneration(t *testing.
 	if _, _, err := repository.CreateRun(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}
-	workers := &fakeTestGenerationWorkers{maven: []MavenResult{{Diagnostic: "uploaded test failed", EvidenceRef: "artifact://focused-failure"}}}
-	coordinator := Coordinator{Repository: repository, Maven: workers, Now: func() time.Time { return run.UpdatedAt }}
+	workers := &fakeTestGenerationWorkers{execution: []ExecutionResult{{Diagnostic: "uploaded test failed", EvidenceRef: "artifact://focused-failure"}}}
+	coordinator := Coordinator{Repository: repository, Execution: workers, Now: func() time.Time { return run.UpdatedAt }}
 	failed, err := coordinator.Advance(context.Background(), run.RunID)
 	if err != nil || failed.Status != StatusFailed || failed.Stage != StageFocusedTest || failed.AttemptCount() != 0 || failed.Candidate.Status != AttemptFailed || failed.TestsAdded != 0 || failed.ResultArtifactRef != "" {
 		t.Fatalf("failed artifact tests = %#v, %v", failed, err)
@@ -337,8 +337,8 @@ func TestCoordinatorInputAndCompletionModesAreIndependent(t *testing.T) {
 				if _, _, err := repository.CreateRun(context.Background(), run); err != nil {
 					t.Fatal(err)
 				}
-				workers := &fakeTestGenerationWorkers{resolvedCommit: testCommit, prepared: artifactCandidateResult(), generation: []GenerationResult{artifactCandidateResult()}, resultArtifact: "artifact://patch", prURL: "https://git.example/pr/1", maven: []MavenResult{{Succeeded: true}, {Succeeded: true, EvidenceRef: "artifact://focused"}, {Succeeded: true, EvidenceRef: "artifact://verify"}}}
-				coordinator := Coordinator{Repository: repository, Source: workers, Maven: workers, Now: func() time.Time { return run.UpdatedAt }}
+				workers := &fakeTestGenerationWorkers{resolvedCommit: testCommit, prepared: artifactCandidateResult(), generation: []GenerationResult{artifactCandidateResult()}, resultArtifact: "artifact://patch", prURL: "https://git.example/pr/1", execution: []ExecutionResult{{Succeeded: true}, {Succeeded: true, EvidenceRef: "artifact://focused"}, {Succeeded: true, EvidenceRef: "artifact://verify"}}}
+				coordinator := Coordinator{Repository: repository, Source: workers, Execution: workers, Now: func() time.Time { return run.UpdatedAt }}
 				if artifactInput {
 					coordinator.ArtifactInput = workers
 				} else {
@@ -374,7 +374,7 @@ func TestCoordinatorPendingAndCanceledWorkNeverAppendsEvents(t *testing.T) {
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				workers := &fakeTestGenerationWorkers{resolvedCommit: testCommit, prepared: artifactCandidateResult(), generation: []GenerationResult{artifactCandidateResult()}, resultArtifact: "artifact://patch", prURL: "https://git.example/pr/1", maven: []MavenResult{{Succeeded: true, EvidenceRef: "artifact://report"}}}
+				workers := &fakeTestGenerationWorkers{resolvedCommit: testCommit, prepared: artifactCandidateResult(), generation: []GenerationResult{artifactCandidateResult()}, resultArtifact: "artifact://patch", prURL: "https://git.example/pr/1", execution: []ExecutionResult{{Succeeded: true, EvidenceRef: "artifact://report"}}}
 				wantErr := ErrWorkPending
 				switch behavior {
 				case "pending":
@@ -398,7 +398,7 @@ func TestCoordinatorPendingAndCanceledWorkNeverAppendsEvents(t *testing.T) {
 					workers.operationErr = fmt.Errorf("adapter: %w", context.DeadlineExceeded)
 					wantErr = context.DeadlineExceeded
 				}
-				coordinator := Coordinator{Repository: repository, Source: workers, Signature: workers, Generation: workers, ArtifactInput: workers, Maven: workers, SCM: workers, Publisher: workers, Now: func() time.Time { return run.UpdatedAt }}
+				coordinator := Coordinator{Repository: repository, Source: workers, Signature: workers, Generation: workers, ArtifactInput: workers, Execution: workers, SCM: workers, Publisher: workers, Now: func() time.Time { return run.UpdatedAt }}
 				unchanged, err := coordinator.Advance(ctx, run.RunID)
 				if !errors.Is(err, wantErr) {
 					t.Fatalf("advance error = %v, want %v", err, wantErr)
@@ -495,20 +495,20 @@ func coordinatorTestRun(t *testing.T, id string) Run {
 }
 
 type fakeTestGenerationWorkers struct {
-	resolvedCommit string
-	sourceErr      error
-	generation     []GenerationResult
-	maven          []MavenResult
-	prURL          string
-	calls          []string
-	generations    []WorkRequest
-	prepared       GenerationResult
-	resultArtifact string
-	operationErr   error
-	cancel         context.CancelFunc
-	mavenRequests  []MavenWorkRequest
-	preparations   []WorkRequest
-	publications   []WorkRequest
+	resolvedCommit    string
+	sourceErr         error
+	generation        []GenerationResult
+	execution         []ExecutionResult
+	prURL             string
+	calls             []string
+	generations       []WorkRequest
+	prepared          GenerationResult
+	resultArtifact    string
+	operationErr      error
+	cancel            context.CancelFunc
+	executionRequests []ExecutionRequest
+	preparations      []WorkRequest
+	publications      []WorkRequest
 }
 
 func (w *fakeTestGenerationWorkers) ResolveSource(_ context.Context, request WorkRequest) (string, error) {
@@ -553,20 +553,20 @@ func (w *fakeTestGenerationWorkers) GenerateTests(_ context.Context, request Wor
 	return result, nil
 }
 
-func (w *fakeTestGenerationWorkers) RunMaven(_ context.Context, request MavenWorkRequest) (MavenResult, error) {
-	w.calls = append(w.calls, "maven:"+string(request.Phase))
-	w.mavenRequests = append(w.mavenRequests, request)
+func (w *fakeTestGenerationWorkers) RunExecution(_ context.Context, request ExecutionRequest) (ExecutionResult, error) {
+	w.calls = append(w.calls, "execution:"+string(request.Phase))
+	w.executionRequests = append(w.executionRequests, request)
 	if w.cancel != nil {
 		w.cancel()
 	}
 	if w.operationErr != nil {
-		return MavenResult{}, w.operationErr
+		return ExecutionResult{}, w.operationErr
 	}
-	if len(w.maven) == 0 {
-		return MavenResult{}, errors.New("unscripted Maven phase")
+	if len(w.execution) == 0 {
+		return ExecutionResult{}, errors.New("unscripted execution phase")
 	}
-	result := w.maven[0]
-	w.maven = w.maven[1:]
+	result := w.execution[0]
+	w.execution = w.execution[1:]
 	return result, nil
 }
 

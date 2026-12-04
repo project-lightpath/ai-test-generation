@@ -15,7 +15,16 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
-const MaxTestArtifactBytes = 1_048_576
+const (
+	MaxTestArtifactBytes = 1_048_576
+	// MaxTestArtifactFiles is the historical execution-lane bound. Retained
+	// artifacts admitted before the canonical generation bound must keep
+	// decoding so already-admitted runs still execute after an upgrade.
+	MaxTestArtifactFiles = 32
+	// MaxGeneratedTestFiles is the canonical generation and quality bound
+	// published by contracts/v1/generation.schema.json.
+	MaxGeneratedTestFiles = 10
+)
 
 var javaPathPattern = regexp.MustCompile(`^src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Test\.java$`)
 var testIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*$`)
@@ -38,7 +47,7 @@ func DecodeTestArtifact(raw []byte) (TestArtifact, error) {
 	if err := strictJSON(raw, &a); err != nil {
 		return a, err
 	}
-	if a.SchemaVersion != "1" || len(a.Files) < 1 || len(a.Files) > 32 || len(a.ExpectedTestIDs) < 1 || len(a.ExpectedTestIDs) > 1000 {
+	if a.SchemaVersion != "1" || len(a.Files) < 1 || len(a.Files) > MaxTestArtifactFiles || len(a.ExpectedTestIDs) < 1 || len(a.ExpectedTestIDs) > 1000 {
 		return a, fmt.Errorf("invalid test artifact version or inventory bounds")
 	}
 	classes := map[string]bool{}

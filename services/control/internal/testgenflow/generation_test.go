@@ -220,14 +220,14 @@ func TestCodeApprovalRequiresIndependentExpectedTestsAndArtifact(t *testing.T) {
 	waiting := waitingModelReview(t, run, "code")
 	valid := modelReview(waiting, "approve")
 	for name, mutate := range map[string]func(*GenerationReview){
-		"no expected IDs":       func(r *GenerationReview) { r.ExpectedTestIDs = nil },
-		"empty test ID":         func(r *GenerationReview) { r.ExpectedTestIDs = []string{""} },
-		"wildcard selector":     func(r *GenerationReview) { r.ExpectedTestIDs = []string{"example.Test#*"} },
-		"class without package": func(r *GenerationReview) { r.ExpectedTestIDs = []string{"Test#works"} },
-		"duplicate test ID":     func(r *GenerationReview) { r.ExpectedTestIDs = []string{"example.Test#works", "example.Test#works"} },
+		"no expected IDs":    func(r *GenerationReview) { r.ExpectedTestIDs = nil },
+		"empty test ID":      func(r *GenerationReview) { r.ExpectedTestIDs = []string{""} },
+		"whitespace-only ID": func(r *GenerationReview) { r.ExpectedTestIDs = []string{"  \t"} },
+		"duplicate test ID":  func(r *GenerationReview) { r.ExpectedTestIDs = []string{"opaque/case:42", "opaque/case:42"} },
 		"oversized test ID": func(r *GenerationReview) {
-			r.ExpectedTestIDs = []string{"example." + strings.Repeat("T", 1024) + "#works"}
+			r.ExpectedTestIDs = []string{strings.Repeat("T", 1025)}
 		},
+		"control character":         func(r *GenerationReview) { r.ExpectedTestIDs = []string{"case\x00id"} },
 		"no approved artifact":      func(r *GenerationReview) { r.ApprovedTestArtifactDigest = "" },
 		"mutable approved artifact": func(r *GenerationReview) { r.ApprovedTestArtifactDigest = "artifact://tests" },
 		"rejection with test IDs":   func(r *GenerationReview) { r.Action = "reject" },
@@ -237,6 +237,11 @@ func TestCodeApprovalRequiresIndependentExpectedTestsAndArtifact(t *testing.T) {
 			mutate(&invalid)
 			assertGenerationEventRejected(t, waiting, Event{Type: EventGenerationReviewDecided, Review: &invalid})
 		})
+	}
+	opaque := valid
+	opaque.ExpectedTestIDs = []string{"opaque/case:42", "case*selector", "0xdeadbeef", " case id "}
+	if err := waiting.ValidateGenerationReview(opaque, opaque.DecidedAt); err != nil {
+		t.Fatalf("opaque test IDs rejected: %v", err)
 	}
 	run = apply(t, waiting, Event{Type: EventGenerationReviewDecided, Review: &valid}, valid.DecidedAt)
 	valid.ExpectedTestIDs[0] = "example.MutatedTest#forged"
@@ -308,7 +313,7 @@ func TestGenerationRejectionAndWaitingCancellationNeverExecute(t *testing.T) {
 				t.Fatal(err)
 			}
 			workers := &fakeTestGenerationWorkers{}
-			coordinator := &Coordinator{Repository: repository, Generation: workers, Maven: workers, Now: func() time.Time { return rejected.UpdatedAt }}
+			coordinator := &Coordinator{Repository: repository, Generation: workers, Execution: workers, Now: func() time.Time { return rejected.UpdatedAt }}
 			if unchanged, err := coordinator.Advance(context.Background(), rejected.RunID); err != nil || !reflect.DeepEqual(unchanged, rejected) || len(workers.calls) != 0 {
 				t.Fatalf("rejection invoked execution: %#v, %v", unchanged, err)
 			}
@@ -410,8 +415,8 @@ func TestModelCoordinatorStartsDurablyAndWaitsForBothReviewsBeforeTestExecution(
 	if _, _, err := repository.CreateRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	workers := &fakeTestGenerationWorkers{operationErr: ErrWorkPending, maven: []MavenResult{{Succeeded: true, EvidenceRef: "artifact://focused"}, {Succeeded: true, EvidenceRef: "artifact://verify"}}, resultArtifact: "artifact://published"}
-	coordinator := &Coordinator{Repository: repository, Generation: workers, Maven: workers, Publisher: workers, Now: func() time.Time { return run.UpdatedAt }}
+	workers := &fakeTestGenerationWorkers{operationErr: ErrWorkPending, execution: []ExecutionResult{{Succeeded: true, EvidenceRef: "artifact://focused"}, {Succeeded: true, EvidenceRef: "artifact://verify"}}, resultArtifact: "artifact://published"}
+	coordinator := &Coordinator{Repository: repository, Generation: workers, Execution: workers, Publisher: workers, Now: func() time.Time { return run.UpdatedAt }}
 	started, err := coordinator.Advance(ctx, run.RunID)
 	if err != nil || started.Revision != run.Revision+1 || started.AttemptCount() != 1 || len(workers.calls) != 0 {
 		t.Fatalf("initial attempt invoked side effects before durable start: %#v calls=%v err=%v", started, workers.calls, err)
@@ -427,7 +432,7 @@ func TestModelCoordinatorStartsDurablyAndWaitsForBothReviewsBeforeTestExecution(
 		checkpoint := modelCheckpoint(run, stage)
 		workers.generation = []GenerationResult{{Checkpoint: &checkpoint}}
 		run, err = coordinator.Advance(ctx, run.RunID)
-		if err != nil || run.Status != StatusWaitingReview || run.Stage != StageGenerate || len(workers.mavenRequests) != 0 {
+		if err != nil || run.Status != StatusWaitingReview || run.Stage != StageGenerate || len(workers.executionRequests) != 0 {
 			t.Fatalf("checkpoint advanced to execution: %#v calls=%v err=%v", run, workers.calls, err)
 		}
 		calls := len(workers.calls)
@@ -450,7 +455,7 @@ func TestModelCoordinatorStartsDurablyAndWaitsForBothReviewsBeforeTestExecution(
 			t.Fatalf("advance to %s: %#v, %v", stage, run, err)
 		}
 	}
-	if run.Status != StatusCompleted || run.PRURL != "" || run.TestsAdded != 1 || len(workers.mavenRequests) != 2 || len(workers.publications) != 1 || workers.publications[0].IdempotencyKey != WorkKey(run.RunID, "publish-patch", 1) {
+	if run.Status != StatusCompleted || run.PRURL != "" || run.TestsAdded != 1 || len(workers.executionRequests) != 2 || len(workers.publications) != 1 || workers.publications[0].IdempotencyKey != WorkKey(run.RunID, "publish-patch", 1) {
 		t.Fatalf("model completion lost patch-only execution boundary: %#v calls=%v", run, workers.calls)
 	}
 	for i, count := range []int{0, 0, 1, 2} {
@@ -534,9 +539,9 @@ func TestModelCoordinatorRejectsAmbiguousOrUnapprovedWorkerResults(t *testing.T)
 			t.Fatal(err)
 		}
 		workers := &fakeTestGenerationWorkers{generation: []GenerationResult{result}}
-		coordinator := &Coordinator{Repository: repository, Generation: workers, Maven: workers, Now: func() time.Time { return run.UpdatedAt }}
+		coordinator := &Coordinator{Repository: repository, Generation: workers, Execution: workers, Now: func() time.Time { return run.UpdatedAt }}
 		failed, err := coordinator.Advance(context.Background(), run.RunID)
-		if err != nil || failed.Status != StatusFailed || failed.Stage != StageGenerate || failed.TestsAdded != 0 || len(workers.mavenRequests) != 0 || failed.LastError != "worker result failed validation" {
+		if err != nil || failed.Status != StatusFailed || failed.Stage != StageGenerate || failed.TestsAdded != 0 || len(workers.executionRequests) != 0 || failed.LastError != "worker result failed validation" {
 			t.Fatalf("invalid worker result advanced model execution: result=%#v run=%#v err=%v", result, failed, err)
 		}
 	}

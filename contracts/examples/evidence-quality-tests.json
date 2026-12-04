@@ -1,0 +1,18 @@
+{
+  "contract": "atg.evidence",
+  "version": "1.0",
+  "evidence_id": "evidence-quality-tests-001",
+  "category": "test",
+  "subject": {"kind": "generated-test-artifact", "id": "tests-001"},
+  "source": {
+    "identity": {"kind": "generation-worker", "id": "worker-001", "version": "0.8.0"},
+    "locator": "https://artifacts.example.invalid/tests-001",
+    "retrieved_at": "2026-11-03T17:05:00Z",
+    "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "observed_at": "2026-11-03T17:05:00Z",
+  "content_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "claims": ["Generated tests were analyzed for assertions, target relevance, duplicates, and weakening."],
+  "artifacts": [{"artifact_id":"tests-001","media_type":"application/vnd.atg.materialized-tests+json","digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333"}],
+  "limitations": []
+}

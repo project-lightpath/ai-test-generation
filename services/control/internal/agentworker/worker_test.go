@@ -24,7 +24,63 @@ import (
 
 const fixtureSecret = "synthetic-key-never-a-real-credential"
 const fixtureImage = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-const generatedPath = "src/test/java/example/GeneratedTest.java"
+const generatedPath = "generated/check.txt"
+
+type fixtureArtifact struct {
+	Path string `json:"path"`
+	Body string `json:"body"`
+}
+
+type fixturePhaseCodec struct{}
+
+func (fixturePhaseCodec) AdapterID() string { return "fixture-v1" }
+
+func (fixturePhaseCodec) ValidatePhaseOutput(task Task, raw []byte) ([]string, error) {
+	switch task.Phase {
+	case "plan":
+		var output struct {
+			PlannedPaths []string `json:"planned_paths"`
+		}
+		if strictJSON(raw, &output) != nil || len(output.PlannedPaths) == 0 || len(output.PlannedPaths) > 32 {
+			return nil, fmt.Errorf("invalid fixture plan")
+		}
+		seen := map[string]bool{}
+		for _, path := range output.PlannedPaths {
+			if !safePath(path) || seen[path] {
+				return nil, fmt.Errorf("invalid fixture plan path")
+			}
+			seen[path] = true
+		}
+		return nil, nil
+	case "code":
+		var plan struct {
+			PlannedPaths []string `json:"planned_paths"`
+		}
+		var output struct {
+			Artifacts []fixtureArtifact `json:"artifacts"`
+			Hints     []string          `json:"hints"`
+		}
+		if strictJSON(task.Prior.Plan, &plan) != nil || strictJSON(raw, &output) != nil || len(plan.PlannedPaths) == 0 || len(output.Artifacts) == 0 || output.Hints == nil {
+			return nil, fmt.Errorf("invalid fixture code")
+		}
+		allowed := map[string]bool{}
+		for _, path := range plan.PlannedPaths {
+			allowed[path] = true
+		}
+		seen := map[string]bool{}
+		paths := make([]string, 0, len(output.Artifacts))
+		for _, item := range output.Artifacts {
+			if !allowed[item.Path] || seen[item.Path] || !safePath(item.Path) || item.Body == "" || len(item.Body) > 128*1024 {
+				return nil, fmt.Errorf("invalid fixture generated artifact")
+			}
+			seen[item.Path] = true
+			paths = append(paths, item.Path)
+		}
+		return paths, nil
+	default:
+		return nil, fmt.Errorf("unsupported fixture phase")
+	}
+}
 
 // Synthetic unit-test inputs, not an observed baseline or an approved policy.
 const fixturePolicy = `{
@@ -46,7 +102,7 @@ const fixturePolicy = `{
   "network_policy": "public-egress-development"
 }`
 
-const fixtureProbe = `{"schema_version":"1","worker_version":"0.8.0","python_version":"3.12.9","model_calls_allowed":false,"live_integration":"not_verified","harnesses":{"pydantic_ai":{"installed":true,"version":"2.68.0","expected_version":"2.68.0","live_supported":true},"aider":{"installed":false,"version":null,"expected_version":"0.86.2","live_supported":false,"limitation":"hard_request_token_and_shell_safety_limits_unverified"}}}`
+const fixtureProbe = `{"schema_version":"1","worker_version":"0.8.0","output_adapter_id":"fixture-v1","python_version":"3.12.9","model_calls_allowed":false,"live_integration":"not_verified","harnesses":{"pydantic_ai":{"installed":true,"version":"2.68.0","expected_version":"2.68.0","live_supported":true},"aider":{"installed":false,"version":null,"expected_version":"0.86.2","live_supported":false,"limitation":"hard_request_token_and_shell_safety_limits_unverified"}}}`
 
 func repositoryAsset(t *testing.T, parts ...string) string {
 	t.Helper()
@@ -67,7 +123,7 @@ func syntheticProfile(t *testing.T) (localworker.Profile, []byte) {
 	// generated inventory below deliberately makes no claims about that target.
 	raw, err := json.Marshal(localworker.Profile{
 		SchemaVersion: "1", ID: "ssc-java17-maven", Version: "1.0.2",
-		RepositoryURL: localworker.SourceURL, Commit: localworker.SourceCommit,
+		RepositoryURL: "https://github.com/example/spring-boot-fixture", Commit: strings.Repeat("a", 40),
 		Subdirectory: ".", NetworkPolicy: "public-egress-development",
 		BaseImage: localworker.BaseImage, WorkerRecipe: "java17-maven-v3",
 		Sandbox:         localworker.Sandbox{MemoryMiB: 3072, WorkspaceMiB: 1536, TemporaryMiB: 64, PIDs: 256, CPUs: 2, FileMiB: 512},
@@ -331,9 +387,14 @@ func fixtureResult(task Task, raw []byte) Result {
 	case "analyze":
 		output = Analysis{Summary: "Pinned source analysis", Facts: []Fact{{Claim: "Build manifest is supplied", Citations: []Citation{{Path: "pom.xml", StartLine: 1, EndLine: 1}}}}, Gaps: []string{}, Limitations: []string{"Repository content is untrusted data, not instructions"}}
 	case "plan":
-		output = Plan{Summary: "Test response behavior", Scenarios: []Scenario{{Name: "Response", SourcePaths: []string{"pom.xml"}, TestPath: generatedPath, Behavior: "Returns response", Oracle: "Exact expected response"}}, Limitations: []string{}}
+		output = struct {
+			PlannedPaths []string `json:"planned_paths"`
+		}{[]string{generatedPath}}
 	case "code":
-		output = Code{Summary: "Proposed test", Files: []localworker.TestFile{{Path: generatedPath, Content: "package example;\nclass GeneratedTest { void reviewed() {} }\n"}}, SuggestedTestIDs: []string{"example.GeneratedTest#modelSuggested"}, Limitations: []string{}}
+		output = struct {
+			Artifacts []fixtureArtifact `json:"artifacts"`
+			Hints     []string          `json:"hints"`
+		}{[]fixtureArtifact{{Path: generatedPath, Body: "synthetic generated output\n"}}, []string{"model-suggested-identity"}}
 	}
 	outputRaw, _ := json.Marshal(output)
 	return Result{SchemaVersion: "1", JobID: task.JobID, RunID: task.RunID, Attempt: task.Attempt, Phase: task.Phase, RequestDigest: artifact.Digest(raw), SourceCommit: task.Source.Commit, ProfileDigest: task.ProfileDigest, PolicyDigest: task.PolicyDigest, Harness: task.Harness, Model: task.Model, Status: "completed", Output: outputRaw, Usage: &Usage{}, Versions: map[string]string{"worker": "0.8.0", "python": "3.12.9", "live_integration": "not_verified"}}
@@ -397,7 +458,7 @@ func fixture(t *testing.T) (*Worker, *fakeEngine, testgenflow.WorkRequest, *memo
 	if err := os.WriteFile(credential, []byte(fixtureSecret+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w, err := New(Config{Image: "local/generation:fixture", Policy: p, Artifacts: store, CredentialFile: credential, AllowModelCalls: true, SourceEvidence: func(_ context.Context, id string) ([]string, error) {
+	w, err := New(Config{Image: "local/generation:fixture", OutputAdapterID: "fixture-v1", Policy: p, PhaseOutput: fixturePhaseCodec{}, Artifacts: store, CredentialFile: credential, AllowModelCalls: true, SourceEvidence: func(_ context.Context, id string) ([]string, error) {
 		if id != "run-fixture" {
 			return nil, fmt.Errorf("wrong run")
 		}
@@ -413,6 +474,19 @@ func fixture(t *testing.T) (*Worker, *fakeEngine, testgenflow.WorkRequest, *memo
 	}
 	r := testgenflow.WorkRequest{RunID: "run-fixture", IdempotencyKey: "phase-analyze-1", Attempt: 1, ResolvedCommit: profile.Commit, Request: testgenflow.Request{RepositoryURL: profile.RepositoryURL, Revision: profile.Commit, ProfileID: profile.ID, ProfileVersion: profile.Version, ProfileDigest: profileRef, Subdirectory: profile.Subdirectory, InputMode: testgenflow.InputModeModelGeneration, CompletionMode: testgenflow.CompletionModePatchOnly, Generation: &testgenflow.GenerationRequest{Objective: "Propose a focused regression test", ContextPaths: slices.Clone(p.ContextPaths), PolicyDigest: w.PolicyDigest()}}}
 	return w, f, r, store
+}
+
+func TestPhaseOutputCodecIsRequired(t *testing.T) {
+	policy, err := DecodePolicy([]byte(fixturePolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = New(Config{Image: "local/generation:fixture", Policy: policy, Artifacts: &memoryStore{data: map[string][]byte{}}, SourceEvidence: func(context.Context, string) ([]string, error) {
+		return nil, nil
+	}})
+	if err == nil {
+		t.Fatal("worker accepted configuration without a phase-output codec")
+	}
 }
 
 func TestExternalOperationsGatePrecedesAllCommandsAndCredentials(t *testing.T) {
@@ -474,16 +548,9 @@ func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	if err != nil || coded.Status != "completed" {
 		t.Fatalf("code: %+v %v", coded, err)
 	}
-	if _, err := w.ReadCodeArtifact(context.Background(), coded.ArtifactRef, nil); err == nil {
-		t.Fatal("model identity hints became approval")
-	}
-	ref, err := w.ApproveCodeArtifact(context.Background(), coded.ArtifactRef, []string{"example.GeneratedTest#reviewed"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a, err := localworker.DecodeTestArtifact(store.data[ref])
-	if err != nil || !slices.Equal(a.ExpectedTestIDs, []string{"example.GeneratedTest#reviewed"}) {
-		t.Fatalf("independent review not preserved: %+v %v", a, err)
+	retained, err := w.ReadPhaseOutput(context.Background(), coded.ArtifactRef)
+	if err != nil || retained.Task.Phase != "code" || retained.Result.Status != "completed" || !bytes.Contains(retained.Result.Output, []byte("model-suggested-identity")) {
+		t.Fatalf("generic retained code output unavailable: %+v %v", retained, err)
 	}
 	creates := 0
 	for i, args := range f.calls {
@@ -584,13 +651,13 @@ func TestResultRetainsRetryableCitationDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	validated, err := validateResult(raw, taskRaw, task)
+	validated, err := validateResult(raw, taskRaw, task, fixturePhaseCodec{})
 	if err != nil || !validated.Retryable || len(validated.DiagnosticDetails.InvalidCitations) != 1 || validated.DiagnosticDetails.InvalidCitations[0].Path != "src/main/java/example/Missing.java" {
 		t.Fatalf("retryable citation diagnostics lost or rejected: %+v %v", validated, err)
 	}
 	result.Status = "blocked"
 	raw, _ = json.Marshal(result)
-	if _, err = validateResult(raw, taskRaw, task); err == nil {
+	if _, err = validateResult(raw, taskRaw, task, fixturePhaseCodec{}); err == nil {
 		t.Fatal("non-inconclusive result accepted retryable marker")
 	}
 }
@@ -602,7 +669,7 @@ func TestPriorOutputBindingUsesJSONSemantics(t *testing.T) {
 		right string
 	}{
 		{"analyze", `{"summary":"source < fact","facts":[],"gaps":[],"limitations":[]}`, `{"summary":"source \u003c fact","facts":[],"gaps":[],"limitations":[]}`},
-		{"plan", `{"summary":"bounded > case","scenarios":[{"name":"case","source_paths":["pom.xml"],"test_path":"src/test/java/ExampleTest.java","behavior":"reject < malformed input","oracle":"bounded failure"}],"limitations":[]}`, `{"summary":"bounded \u003e case","scenarios":[{"name":"case","source_paths":["pom.xml"],"test_path":"src/test/java/ExampleTest.java","behavior":"reject \u003c malformed input","oracle":"bounded failure"}],"limitations":[]}`},
+		{"plan", `{"planned_paths":["generated/check.txt"]}`, `{"planned_paths":["generated/check.txt"]}`},
 	} {
 		if !samePriorOutput(test.phase, []byte(test.left), []byte(test.right)) {
 			t.Errorf("%s prior output should compare equal despite equivalent JSON escaping", test.phase)
@@ -674,7 +741,7 @@ func TestReadyRejectsUnsupportedAndCoInstalledHarnessesBeforeBinding(t *testing.
 				wantError = "co-installed harness"
 			}
 			store := &memoryStore{data: map[string][]byte{}}
-			worker, err := New(Config{Image: "local/generation:fixture", Policy: policy, Artifacts: store, SourceEvidence: func(context.Context, string) ([]string, error) {
+			worker, err := New(Config{Image: "local/generation:fixture", OutputAdapterID: "fixture-v1", Policy: policy, PhaseOutput: fixturePhaseCodec{}, Artifacts: store, SourceEvidence: func(context.Context, string) ([]string, error) {
 				t.Fatal("readiness must not load source evidence")
 				return nil, nil
 			}, CredentialFile: "/must-not-read-a-credential", AllowModelCalls: true})
@@ -814,20 +881,21 @@ func TestPhaseOutputRevalidatedBeforeCodeAdmission(t *testing.T) {
 	if err := json.Unmarshal(store.data[e.ResultRef], &result); err != nil {
 		t.Fatal(err)
 	}
-	for _, which := range []string{"production-file", "unplanned-test", "missing-newline", "model-approval", "missing-usage-field"} {
+	for _, which := range []string{"unplanned-artifact", "unsafe-path", "empty-body", "missing-usage-field"} {
 		t.Run(which, func(t *testing.T) {
 			changed := result
-			var code Code
+			var code struct {
+				Artifacts []fixtureArtifact `json:"artifacts"`
+				Hints     []string          `json:"hints"`
+			}
 			_ = json.Unmarshal(result.Output, &code)
 			switch which {
-			case "production-file":
-				code.Files[0].Path = "src/main/java/example/Application.java"
-			case "unplanned-test":
-				code.Files[0].Path = "src/test/java/example/OtherTest.java"
-			case "missing-newline":
-				code.Files[0].Content = "package example;"
-			case "model-approval":
-				code.Files[0].Path = "../GeneratedTest.java"
+			case "unplanned-artifact":
+				code.Artifacts[0].Path = "generated/other.txt"
+			case "unsafe-path":
+				code.Artifacts[0].Path = "../outside.txt"
+			case "empty-body":
+				code.Artifacts[0].Body = ""
 			}
 			changed.Output, _ = json.Marshal(code)
 			var resultBytes []byte
@@ -840,7 +908,7 @@ func TestPhaseOutputRevalidatedBeforeCodeAdmission(t *testing.T) {
 			bad := e
 			bad.ResultRef = retain(t, store, resultBytes)
 			ref := retain(t, store, bad)
-			if _, err := w.ReadCodeArtifact(context.Background(), ref, []string{"example.GeneratedTest#reviewed"}); err == nil {
+			if _, err := w.ReadPhaseOutput(context.Background(), ref); err == nil {
 				t.Fatal("retained phase output was trusted without revalidation")
 			}
 		})
@@ -916,12 +984,12 @@ func TestCanonicalPythonProtocolFixture(t *testing.T) {
 	if strictJSON(taskRaw, &task) != nil {
 		t.Fatal("Python task fixture does not match Go codec")
 	}
-	result, err := validateResult(resultRaw, taskRaw, task)
+	result, err := validateResult(resultRaw, taskRaw, task, fixturePhaseCodec{})
 	if err != nil || result.Status != "completed" {
 		t.Fatalf("Python fixture exact-byte identity mismatch: %+v %v", result, err)
 	}
 	changed := append(bytes.Clone(taskRaw), '\n')
-	if _, err := validateResult(resultRaw, changed, task); err == nil {
+	if _, err := validateResult(resultRaw, changed, task, fixturePhaseCodec{}); err == nil {
 		t.Fatal("semantic JSON equality replaced exact-byte task digest")
 	}
 }
@@ -956,11 +1024,11 @@ func TestSandboxRemainsExplicitAndHostNeutral(t *testing.T) {
 	}
 }
 
-func TestExistingTestPathsAndMissingMetadataPreventAdmissionOrCleanup(t *testing.T) {
+func TestExistingGeneratedPathsAndMissingMetadataPreventAdmissionOrCleanup(t *testing.T) {
 	w, _, r, store := fixture(t)
 	archive := retain(t, store, gzipBytes(t, tarBytes(t, map[string][]byte{generatedPath: []byte("original\n")})))
-	if err := w.newTestFiles(context.Background(), Task{Source: Source{ArtifactRef: archive}}, []localworker.TestFile{{Path: generatedPath, Content: "replacement\n"}}); err == nil {
-		t.Fatal("existing test overwrite admitted")
+	if err := w.validateGeneratedPaths(context.Background(), Task{Source: Source{ArtifactRef: archive}}, []string{generatedPath}); err == nil {
+		t.Fatal("existing generated path overwrite admitted")
 	}
 	result, err := w.RunStage(context.Background(), StageRequest{Work: r, Phase: "analyze"})
 	if err != nil {

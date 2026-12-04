@@ -1,5 +1,5 @@
-// Package localservice composes the development-only, real execution flow.
-package localservice
+// Package application composes the ATG control application from injected ports.
+package application
 
 import (
 	"bytes"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
@@ -36,7 +37,7 @@ type Repository interface {
 type Worker interface {
 	testgenflow.SourceProvider
 	testgenflow.ArtifactInputProvider
-	testgenflow.MavenProfileRunner
+	testgenflow.ExecutionRunner
 	Ready(context.Context) error
 	CancelRun(context.Context, string) (string, error)
 	CleanupRun(context.Context, string) error
@@ -48,43 +49,51 @@ type Config struct {
 	Repository           Repository
 	Worker               Worker
 	Artifacts            artifact.Store
-	API                  httpapi.TestGenerationDevelopmentConfig
+	API                  httpapi.TestGenerationConfig
 	ValidateTestArtifact func([]byte) error
 	MaxTestArtifactBytes int64
 	PollInterval         time.Duration
 	LeaseDuration        time.Duration
 	Logger               *slog.Logger
 	Generation           GenerationWorker
+	GenerationAdapter    GenerationOutputAdapter
 	AllowModelCalls      bool
 	ReviewTTL            time.Duration
+	QualityAPI           *httpapi.ExecutionAPI
+	QualityFlow          QualityFlowAdapter
+}
+
+type QualityFlowAdapter interface {
+	RetainQualityMaterialization(context.Context, testgenflow.WorkRequest, []testgenflow.GenerationReview, string, testgenflow.GenerationResult) (string, error)
+	ProjectCompletedQualityPair(context.Context, testgenflow.Run) (execution.PairRecord, error)
 }
 
 type Service struct {
 	config  Config
-	api     *httpapi.TestGenerationDevelopmentAPI
+	api     *httpapi.TestGenerationAPI
 	holder  string
 	running atomic.Bool
 }
 
 func New(config Config) (*Service, error) {
 	if config.Repository == nil || config.Worker == nil || config.Artifacts == nil || config.ValidateTestArtifact == nil {
-		return nil, errors.New("local execution requires PostgreSQL, artifact storage, an isolated worker, and artifact validation")
+		return nil, errors.New("control application requires repository, artifact storage, an execution worker, and artifact validation")
 	}
 	modelMode := config.API.InputMode == testgenflow.InputModeModelGeneration
 	if (!modelMode && config.API.InputMode != testgenflow.InputModeArtifactInput) || config.API.CompletionMode != testgenflow.CompletionModePatchOnly {
-		return nil, errors.New("local execution requires explicit artifact_input or model_generation and patch_only policies")
+		return nil, errors.New("control application requires a supported input mode and completion policy")
 	}
 	if modelMode {
 		if !config.AllowModelCalls {
 			return nil, agentworker.ErrExternalOperationsDisabled
 		}
-		if config.Generation == nil || config.Generation.PolicyDigest() != config.API.GenerationPolicyDigest {
+		if config.Generation == nil || config.GenerationAdapter == nil || config.Generation.OutputAdapterID() != config.GenerationAdapter.AdapterID() || config.Generation.PolicyDigest() != config.API.GenerationPolicyDigest {
 			return nil, errors.New("model mode requires a ready digest-bound generation worker")
 		}
 		if _, ok := config.Repository.(modelGenerationClaims); !ok {
 			return nil, errors.New("model mode requires policy-scoped durable claims")
 		}
-	} else if config.Generation != nil || config.AllowModelCalls {
+	} else if config.Generation != nil || config.GenerationAdapter != nil || config.AllowModelCalls {
 		return nil, errors.New("generation must not be configured for artifact-only mode")
 	}
 	if config.MaxTestArtifactBytes == 0 {
@@ -103,12 +112,12 @@ func New(config Config) (*Service, error) {
 		config.LeaseDuration = 15 * time.Second
 	}
 	if config.PollInterval < 10*time.Millisecond || config.LeaseDuration < 200*time.Millisecond {
-		return nil, errors.New("local driver polling or lease interval is too short")
+		return nil, errors.New("control application polling or lease interval is too short")
 	}
 	if config.Logger == nil {
 		config.Logger = slog.Default()
 	}
-	api := &httpapi.TestGenerationDevelopmentAPI{
+	api := &httpapi.TestGenerationAPI{
 		Repository: config.Repository, Config: config.API, Artifacts: config.Artifacts,
 		ValidateTestArtifact: config.ValidateTestArtifact, MaxTestArtifactBytes: config.MaxTestArtifactBytes,
 		Operations: config.Repository.ListTestGenerationOperations,
@@ -117,9 +126,17 @@ func New(config Config) (*Service, error) {
 	if modelMode {
 		api.ApproveGeneratedCode = service.approveGeneratedCode
 		api.ReconcileGeneration = service.reconcileUnknownPlan
+		if config.QualityFlow != nil {
+			api.ProjectQualityPair = config.QualityFlow.ProjectCompletedQualityPair
+			if config.QualityAPI != nil {
+				api.Authenticator = config.QualityAPI.Authenticator
+				api.Authorizer = config.QualityAPI.Authorizer
+				api.Audit = config.QualityAPI.Audit
+			}
+		}
 	}
 	if !api.Ready() {
-		return nil, errors.New("local execution API configuration is invalid")
+		return nil, errors.New("test-generation API configuration is invalid")
 	}
 	holder, err := testgenflow.NewRunID()
 	if err != nil {
@@ -130,32 +147,26 @@ func New(config Config) (*Service, error) {
 }
 
 func (s *Service) Handler() http.Handler {
-	mux := http.NewServeMux()
-	s.api.Register(mux)
-	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		code, state := http.StatusOK, "ready"
-		if !s.running.Load() || s.Ready(ctx) != nil {
-			code, state = http.StatusServiceUnavailable, "unavailable"
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": state, "mode": "local-development", "input_mode": s.config.API.InputMode,
-			"completion_mode": "patch_only", "live_generation": s.config.API.InputMode == testgenflow.InputModeModelGeneration, "production_ready": false,
-		})
+	return httpapi.NewHandler(httpapi.Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: s.config.QualityAPI, ExecutionOptional: true,
+		TestGeneration: s.api,
+		ApplicationReady: func(ctx context.Context) error {
+			if !s.running.Load() {
+				return errors.New("control application is not running")
+			}
+			readyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return s.Ready(readyCtx)
+		},
 	})
-	mux.Handle("/", httpapi.NewHandler(httpapi.Dependencies{}))
-	return mux
 }
 
 func (s *Service) Ready(ctx context.Context) error {
 	if err := s.config.Repository.Ping(ctx); err != nil {
-		return fmt.Errorf("local state store unavailable: %w", err)
+		return fmt.Errorf("state repository unavailable: %w", err)
 	}
 	if err := s.config.Worker.Ready(ctx); err != nil {
-		return fmt.Errorf("local worker unavailable: %w", err)
+		return fmt.Errorf("execution worker unavailable: %w", err)
 	}
 	if s.config.Generation != nil {
 		if !s.config.AllowModelCalls {
@@ -165,7 +176,7 @@ func (s *Service) Ready(ctx context.Context) error {
 			return fmt.Errorf("generation worker unavailable: %w", err)
 		}
 	}
-	canary := []byte("atg-local-development-artifact-readiness-v1\n")
+	canary := []byte("atg-artifact-store-readiness-v1\n")
 	ref, err := s.config.Artifacts.Put(ctx, canary)
 	if err != nil {
 		return err
@@ -184,7 +195,7 @@ func (s *Service) Ready(ctx context.Context) error {
 // identities. Stopping this process does not authorize a fresh external attempt.
 func (s *Service) Run(ctx context.Context) error {
 	if !s.running.CompareAndSwap(false, true) {
-		return errors.New("local driver is already running")
+		return errors.New("control application driver is already running")
 	}
 	defer s.running.Store(false)
 	ticker := time.NewTicker(s.config.PollInterval)
@@ -195,7 +206,7 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 		worked, err := s.DriveOnce(ctx)
 		if err != nil && ctx.Err() == nil {
-			s.config.Logger.Error("local flow reconciliation failed", "error", err)
+			s.config.Logger.Error("control flow reconciliation failed", "error", err)
 		}
 		if worked && err == nil {
 			continue
@@ -229,7 +240,7 @@ func (s *Service) DriveOnce(ctx context.Context) (bool, error) {
 		return true, err
 	}
 	if run.Request.InputMode != s.config.API.InputMode || run.Request.CompletionMode != testgenflow.CompletionModePatchOnly || (run.Request.InputMode == testgenflow.InputModeModelGeneration && (run.Request.Generation == nil || run.Request.Generation.PolicyDigest != s.config.API.GenerationPolicyDigest)) {
-		return true, errors.New("local driver refused a non-local run")
+		return true, errors.New("run policy differs from the configured control application")
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	heartbeatStop, heartbeatDone := make(chan struct{}), make(chan struct{})
@@ -262,7 +273,7 @@ func (s *Service) DriveOnce(ctx context.Context) (bool, error) {
 	} else {
 		coordinator := testgenflow.Coordinator{
 			Repository: &claimedRepository{Repository: s.config.Repository, claim: *claim},
-			Source:     workers, ArtifactInput: workers, Maven: workers, Publisher: workers,
+			Source:     workers, ArtifactInput: workers, Execution: workers, Publisher: workers,
 			Artifacts: s.config.Artifacts,
 			Now:       s.now,
 		}
@@ -348,29 +359,10 @@ func (s *Service) decideAutomaticReview(ctx context.Context, claim testgenflow.F
 // generation worker and is re-validated against the materialized artifact by
 // the code-approval path.
 func (s *Service) suggestedTestIDs(ctx context.Context, stageRef string) ([]string, error) {
-	stageRaw, err := s.config.Artifacts.Get(ctx, stageRef, httpapi.MaxDevelopmentArtifactBytes)
-	if err != nil {
-		return nil, err
+	if s.config.Generation == nil || s.config.GenerationAdapter == nil {
+		return nil, agentworker.ErrExternalOperationsDisabled
 	}
-	var stage struct {
-		ResultRef string `json:"result_ref"`
-	}
-	if json.Unmarshal(stageRaw, &stage) != nil || stage.ResultRef == "" {
-		return nil, errors.New("code stage evidence lacks a result reference")
-	}
-	resultRaw, err := s.config.Artifacts.Get(ctx, stage.ResultRef, httpapi.MaxDevelopmentArtifactBytes)
-	if err != nil {
-		return nil, err
-	}
-	var output struct {
-		Output struct {
-			SuggestedTestIDs []string `json:"suggested_test_ids"`
-		} `json:"output"`
-	}
-	if json.Unmarshal(resultRaw, &output) != nil || len(output.Output.SuggestedTestIDs) == 0 {
-		return nil, errors.New("code stage result lacks suggested test identifiers")
-	}
-	return output.Output.SuggestedTestIDs, nil
+	return s.config.GenerationAdapter.SuggestedTestIDs(ctx, s.config.Generation, stageRef)
 }
 
 func (r *claimedRepository) ApplyEvent(ctx context.Context, runID string, event testgenflow.Event) (testgenflow.Run, error) {

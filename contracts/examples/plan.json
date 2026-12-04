@@ -22,6 +22,12 @@
   "allowed_paths": ["src/test/"],
   "assumptions": [],
   "gaps": [],
-  "coverage_matrix": [{"objective_ref": "objective-001", "disposition": "planned"}],
+  "coverage_matrix": [{
+    "objective_ref": "objective-001",
+    "disposition": "planned",
+    "test_ids": ["com.example.GeneratedTest#detectsRegression"],
+    "target_symbols": ["com.acme.Foo#calculate"],
+    "expected_outcomes": [{"test_id": "com.example.GeneratedTest#detectsRegression", "base": "fail", "candidate": "pass"}]
+  }],
   "feasibility": [{"objective_ref": "objective-001", "strategy": "static", "status": "available"}]
 }

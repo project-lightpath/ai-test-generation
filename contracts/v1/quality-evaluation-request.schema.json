@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://project-lightpath.github.io/ai-test-generation/contracts/v1/quality-evaluation-request.schema.json",
+  "title": "ATG quality evaluation request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "version",
+    "expected_run_revision",
+    "expected_base_task_revision",
+    "expected_candidate_task_revision"
+  ],
+  "properties": {
+    "contract": { "const": "atg.quality_evaluation_request" },
+    "version": { "$ref": "common.schema.json#/$defs/contract_version" },
+    "expected_run_revision": { "type": "integer", "minimum": 1 },
+    "expected_base_task_revision": { "type": "integer", "minimum": 1 },
+    "expected_candidate_task_revision": { "type": "integer", "minimum": 1 }
+  }
+}

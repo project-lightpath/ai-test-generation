@@ -25,30 +25,31 @@ type WorkRequest struct {
 	Reviews            []GenerationReview `json:",omitempty"`
 }
 
-type MavenPhase string
+type ExecutionPhase string
 
 const (
-	MavenPhasePackage      MavenPhase = "package"
-	MavenPhaseFocusedTests MavenPhase = "focused_tests"
-	MavenPhaseFinalVerify  MavenPhase = "verify"
+	ExecutionPhasePackage      ExecutionPhase = "package"
+	ExecutionPhaseFocusedTests ExecutionPhase = "focused_tests"
+	ExecutionPhaseFinalVerify  ExecutionPhase = "verify"
 )
 
-type MavenWorkRequest struct {
+type ExecutionRequest struct {
 	WorkRequest
-	Phase MavenPhase
+	Phase ExecutionPhase
 }
 
 type GenerationResult struct {
-	ChangedTestPaths   []string
-	PatchDigest        string
-	TestArtifactDigest string
-	Checkpoint         *GenerationCheckpoint `json:",omitempty"`
-	Outcome            string                `json:",omitempty"`
-	EvidenceRef        string                `json:",omitempty"`
-	Diagnostic         string                `json:",omitempty"`
+	ChangedTestPaths          []string
+	PatchDigest               string
+	TestArtifactDigest        string
+	Checkpoint                *GenerationCheckpoint `json:",omitempty"`
+	Outcome                   string                `json:",omitempty"`
+	EvidenceRef               string                `json:",omitempty"`
+	Diagnostic                string                `json:",omitempty"`
+	QualityMaterializationRef string                `json:",omitempty"`
 }
 
-type MavenResult struct {
+type ExecutionResult struct {
 	Succeeded   bool
 	EvidenceRef string
 	Diagnostic  string
@@ -93,8 +94,8 @@ type ArtifactInputProvider interface {
 	PrepareTestArtifact(context.Context, WorkRequest) (GenerationResult, error)
 }
 
-type MavenProfileRunner interface {
-	RunMaven(context.Context, MavenWorkRequest) (MavenResult, error)
+type ExecutionRunner interface {
+	RunExecution(context.Context, ExecutionRequest) (ExecutionResult, error)
 }
 
 type SCMWorker interface {
@@ -111,12 +112,14 @@ type Coordinator struct {
 	Signature     SignatureVerifier
 	Generation    GenerationWorker
 	ArtifactInput ArtifactInputProvider
-	Maven         MavenProfileRunner
+	Execution     ExecutionRunner
 	SCM           SCMWorker
 	Publisher     PatchPublisher
 	Artifacts     ArtifactReader
 	Now           func() time.Time
 }
+
+const MaxProtocolValidationRetries = 1
 
 func (c *Coordinator) Advance(ctx context.Context, runID string) (Run, error) {
 	if err := ctx.Err(); err != nil {
@@ -161,7 +164,7 @@ func (c *Coordinator) Advance(ctx context.Context, runID string) (Run, error) {
 		return c.record(ctx, run, Event{Type: EventSignatureVerified, Succeeded: succeeded, Diagnostic: diagnostic}, true)
 
 	case StageBaseline:
-		return c.runMaven(ctx, run, MavenPhasePackage, EventBaselineCompleted)
+		return c.runExecution(ctx, run, ExecutionPhasePackage, EventBaselineCompleted)
 
 	case StageGenerate:
 		if run.Request.InputMode == InputModeModelGeneration {
@@ -221,10 +224,10 @@ func (c *Coordinator) Advance(ctx context.Context, runID string) (Run, error) {
 		}, true)
 
 	case StageFocusedTest:
-		return c.runMaven(ctx, run, MavenPhaseFocusedTests, EventFocusedTestCompleted)
+		return c.runExecution(ctx, run, ExecutionPhaseFocusedTests, EventFocusedTestCompleted)
 
 	case StageFinalVerify:
-		return c.runMaven(ctx, run, MavenPhaseFinalVerify, EventFinalVerifyCompleted)
+		return c.runExecution(ctx, run, ExecutionPhaseFinalVerify, EventFinalVerifyCompleted)
 
 	case StageOpenPR:
 		if c.SCM == nil {
@@ -286,21 +289,21 @@ func (c *Coordinator) advanceModelGeneration(ctx context.Context, run Run) (Run,
 	return c.record(ctx, run, Event{Type: EventGenerationCompleted, ChangedTestPaths: result.ChangedTestPaths, PatchDigest: result.PatchDigest, TestArtifactDigest: result.TestArtifactDigest}, true)
 }
 
-func (c *Coordinator) runMaven(ctx context.Context, run Run, phase MavenPhase, eventType EventType) (Run, error) {
-	if c.Maven == nil {
-		return c.fail(ctx, run, &WorkerFailure{Diagnostic: "Maven profile runner is unconfigured"})
+func (c *Coordinator) runExecution(ctx context.Context, run Run, phase ExecutionPhase, eventType EventType) (Run, error) {
+	if c.Execution == nil {
+		return c.fail(ctx, run, &WorkerFailure{Diagnostic: "execution runner is unconfigured"})
 	}
 	attempt := 0
-	if phase != MavenPhasePackage {
+	if phase != ExecutionPhasePackage {
 		attempt = run.AttemptCount()
 	}
 	work := c.work(run, string(phase), attempt)
-	result, err := c.Maven.RunMaven(ctx, MavenWorkRequest{WorkRequest: work, Phase: phase})
+	result, err := c.Execution.RunExecution(ctx, ExecutionRequest{WorkRequest: work, Phase: phase})
 	if err != nil {
 		return c.fail(ctx, run, workerFailure(err))
 	}
-	if phase == MavenPhaseFocusedTests && result.Succeeded && run.Request.InputMode == InputModeModelGeneration {
-		diagnostic, mismatch, checkErr := DifferentialOracleMismatch(ctx, c.Artifacts, run, MavenWorkRequest{WorkRequest: work, Phase: phase}, result)
+	if phase == ExecutionPhaseFocusedTests && result.Succeeded && run.Request.InputMode == InputModeModelGeneration {
+		diagnostic, mismatch, checkErr := DifferentialOracleMismatch(ctx, c.Artifacts, run, ExecutionRequest{WorkRequest: work, Phase: phase}, result)
 		if checkErr != nil {
 			return run, checkErr
 		}
@@ -309,8 +312,8 @@ func (c *Coordinator) runMaven(ctx context.Context, run Run, phase MavenPhase, e
 			result.Diagnostic = diagnostic
 		}
 	}
-	if phase == MavenPhaseFocusedTests && !result.Succeeded && strings.TrimSpace(result.Diagnostic) == "" {
-		result.Diagnostic = "focused Maven test command failed"
+	if phase == ExecutionPhaseFocusedTests && !result.Succeeded && strings.TrimSpace(result.Diagnostic) == "" {
+		result.Diagnostic = "focused test execution failed"
 	}
 	event := Event{Type: eventType, Succeeded: result.Succeeded, Diagnostic: result.Diagnostic, EvidenceRef: result.EvidenceRef}
 	return c.record(ctx, run, event, true)

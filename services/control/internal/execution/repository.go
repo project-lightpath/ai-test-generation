@@ -22,6 +22,7 @@ var (
 	ErrTaskNotFound        = errors.New("execution task not found")
 	ErrResultConflict      = errors.New("execution result conflicts with persisted delivery")
 	ErrResultNotReady      = errors.New("execution attempt is not ready to accept a result")
+	ErrQualityNotFound     = errors.New("quality decision not found")
 )
 
 type PairInput struct {

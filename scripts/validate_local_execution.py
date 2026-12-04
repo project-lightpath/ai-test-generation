@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in black-box check of the real local execution-only HTTP service."""
+"""Black-box check of local artifact-input or live model generation and execution."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ class Client:
     def artifact(self, digest: str) -> bytes:
         require(isinstance(digest, str) and DIGEST.fullmatch(digest) is not None, "invalid artifact reference")
         if digest not in self.cache:
-            data = self.call("/development/artifacts/" + digest)
+            data = self.call("/artifacts/" + digest)
             require("sha256:" + hashlib.sha256(data).hexdigest() == digest, "downloaded artifact digest mismatch")
             self.total_bytes += len(data)
             require(self.total_bytes <= 160 * 1024 * 1024 and len(self.cache) < 256, "artifact inventory exceeds limit")
@@ -66,13 +66,22 @@ class Client:
         return self.cache[digest]
 
 
-def verify_reports(client: Client, evidence: dict, expected: set[str]) -> None:
+def verify_reports(client: Client, evidence: dict, expected: set[str], expected_failures: set[str] | None = None) -> None:
     require(bool(expected), "expected inventory must not be empty")
-    require(evidence.get("exit_code") == 0 and evidence.get("succeeded") is True
-            and evidence.get("partial") is False, "worker did not report a complete successful command")
+    expected_failures = expected_failures or set()
+    require(expected_failures <= expected, "failed tests are outside the approved inventory")
+    require(evidence.get("succeeded") is (not expected_failures) and evidence.get("partial") is False
+            and (evidence.get("exit_code") == 0 if not expected_failures else evidence.get("exit_code", 0) != 0),
+            "worker result differs from the approved per-subject outcome")
     summary = evidence["summary"]
     require(summary.get("evidence_complete") is True and summary.get("media_type") == "application/xml", "incomplete report summary")
-    for field in ("failed_test_ids", "skipped_test_ids", "missing_test_ids", "unexpected_test_ids"):
+    actual_failures = summary.get("failed_test_ids")
+    require("failed_test_ids" in summary, "summary is missing failure inventory")
+    if actual_failures is None:
+        actual_failures = []
+    require(isinstance(actual_failures, list) and len(actual_failures) == len(set(actual_failures))
+            and set(actual_failures) == expected_failures, "summary failures differ from the approved oracle")
+    for field in ("skipped_test_ids", "missing_test_ids", "unexpected_test_ids"):
         require(field in summary and summary[field] in (None, []), "nonpassing or missing report outcome: " + field)
     for field in ("reported_test_ids", "executed_test_ids"):
         values = summary.get(field)
@@ -90,25 +99,41 @@ def verify_reports(client: Client, evidence: dict, expected: set[str]) -> None:
         for case in ET.fromstring(data).iter("testcase"):
             identity = case.attrib["classname"] + "#" + case.attrib["name"]
             require(identity not in observed, "duplicate XML test identity")
-            require(not any(c.tag in ("failure", "error", "skipped") for c in case), "nonpassing raw XML testcase")
+            failures = sum(c.tag == "failure" for c in case)
+            require(not any(c.tag in ("error", "skipped", "rerunFailure", "rerunError", "flakyFailure", "flakyError") for c in case)
+                    and failures == int(identity in expected_failures), "raw XML outcomes differ from the approved oracle")
             observed.add(identity)
     require(reports > 0 and observed == expected, "raw XML does not substantiate the expected inventory")
 
 
-def verify_result(client: Client, run: dict, supplied: dict, profile: dict) -> dict:
+def verify_result(client: Client, run: dict, supplied: dict | None, profile: dict) -> dict:
     require(run["status"] == "completed" and run["stage"] == "done", "run did not complete")
-    require(run["generation_attempts"] == [] and run["pr_url"] == "", "execution-only run invoked generation or PR publication")
-    require(run["request"]["input_mode"] == "artifact_input"
+    live = supplied is None
+    mode = "model_generation" if live else "artifact_input"
+    require(run["pr_url"] == "" and bool(run["generation_attempts"]) == live, "unexpected generation or PR publication")
+    require(run["request"]["input_mode"] == mode
             and run["request"]["completion_mode"] == "patch_only", "wrong execution/publication mode")
     require(run["resolved_commit"] == profile["commit"], "wrong application revision")
-    paths = sorted(f["path"] for f in supplied["files"])
-    require(run["changed_test_paths"] == paths and run["tests_added"] == len(paths), "accepted paths do not match supplied files")
     manifest = json.loads(client.artifact(run["result_artifact_ref"]))
     require(manifest["run_id"] == run["run_id"] and manifest["cleanup_confirmed"] is True,
             "result lacks attributable confirmed cleanup")
     require(manifest["request"] == run["request"] and manifest["patch_digest"] == run["patch_digest"], "result input/candidate binding mismatch")
     client.artifact(manifest["provisional_ref"])
-    require(json.loads(client.artifact(manifest["test_artifact_digest"])) == supplied, "retained test artifact differs from admitted input")
+    retained = json.loads(client.artifact(manifest["test_artifact_digest"]))
+    if live:
+        reviews = run["reviews"]
+        require(manifest["reviews"] == reviews and [review["stage"] for review in reviews] == ["plan", "code"],
+                "missing retained Plan and Code approvals")
+        for review in reviews:
+            require(review["action"] == "approve" and review["reviewer_id"] and review["authorization_ref"],
+                    "missing attributable approval")
+            client.artifact(review["artifact_ref"])
+        require(reviews[-1]["approved_test_artifact_digest"] == manifest["test_artifact_digest"]
+                and reviews[-1]["expected_test_ids"] == retained["expected_test_ids"], "Code approval did not bind executed tests")
+        supplied = retained
+    require(retained == supplied, "retained test artifact differs from admitted input")
+    paths = sorted(f["path"] for f in supplied["files"])
+    require(bool(paths) and run["changed_test_paths"] == paths and run["tests_added"] == len(paths), "accepted paths do not match supplied files")
     patch = client.artifact(manifest["patch_digest"]).decode("utf-8")
     expected_patch = ""
     for file in sorted(supplied["files"], key=lambda f: f["path"]):
@@ -122,36 +147,105 @@ def verify_result(client: Client, run: dict, supplied: dict, profile: dict) -> d
     candidate = set(supplied["expected_test_ids"])
     require(baseline and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
     counts, worker_ids, images = {}, {}, set()
+    model_refs = {}
+    materialized = False
+    oracle = approved_test_oracle(client, manifest, run["reviews"], supplied["expected_test_ids"]) if live else {}
     for op in manifest["operations"]:
         require(op["state"] == "completed", "unresolved operation in completed result")
-        if not op["kind"].startswith("maven:"):
+        if op["kind"].startswith("generation:"):
+            require(live, "unexpected generation operation")
+            phase = op["kind"].split(":", 1)[1]
+            result = op["result"]
+            if phase == "materialize":
+                require(not materialized and result["TestArtifactDigest"] == manifest["test_artifact_digest"]
+                        and result["PatchDigest"] == manifest["patch_digest"], "materialized result does not match published artifacts")
+                materialized = True
+            else:
+                require(phase not in model_refs and result["status"] == "completed", "duplicate or unsuccessful model operation")
+                model_refs[phase] = result["artifact_ref"]
+        if not op["kind"].startswith(("execution:", "maven:")):
             continue
         result = op["result"]
         require(result["Succeeded"] is True, "Maven result was not successful")
         evidence = json.loads(client.artifact(result["EvidenceRef"]))
-        require(evidence["source_commit"] == profile["commit"]
-                and evidence["profile_digest"] == run["request"]["profile_digest"], "worker provenance mismatch")
-        phase = evidence["phase"]
+        phase = op["kind"].split(":", 1)[1]
         expected = {"package": baseline, "focused_tests": candidate, "verify": baseline | candidate}[phase]
         require(phase not in counts, "duplicate phase evidence")
-        verify_reports(client, evidence, expected)
-        counts[phase], worker_ids[phase] = len(expected), evidence["worker_id"]
-        images.add(evidence["image_id"])
+        if "subjects" in evidence:
+            pair = profile.get("execution_pair")
+            require(pair is not None and evidence["phase"] == phase and evidence["run_id"] == run["run_id"]
+                    and evidence["profile_digest"] == run["request"]["profile_digest"], "pair worker provenance mismatch")
+            subjects, phase_workers = {}, {}
+            for subject in evidence["subjects"]:
+                role = subject["subject"]
+                require(role in ("base", "candidate") and role not in subjects
+                        and subject["commit"] == pair[role + "_commit"], "pair subject pin mismatch")
+                receipt = json.loads(client.artifact(subject["evidence_ref"]))
+                require(receipt["subject"] == role and receipt["source_commit"] == subject["commit"]
+                        and receipt["profile_digest"] == run["request"]["profile_digest"], "subject worker provenance mismatch")
+                expected_failures = ({test_id for test_id, pair_outcome in oracle.items() if pair_outcome[role] == "fail"}
+                                     if phase in ("focused_tests", "verify") else set())
+                verify_reports(client, receipt, expected, expected_failures)
+                subjects[role], phase_workers[role] = receipt, receipt["worker_id"]
+                images.add(receipt["image_id"])
+            require(set(subjects) == {"base", "candidate"}, "pair evidence must contain both subjects")
+            counts[phase], worker_ids[phase] = {role: len(expected) for role in subjects}, phase_workers
+        else:
+            require(evidence["phase"] == phase and evidence["source_commit"] == profile["commit"]
+                    and evidence["profile_digest"] == run["request"]["profile_digest"], "worker provenance mismatch")
+            verify_reports(client, evidence, expected)
+            counts[phase], worker_ids[phase] = len(expected), evidence["worker_id"]
+            images.add(evidence["image_id"])
     require(set(counts) == {"package", "focused_tests", "verify"} and len(images) == 1, "missing phases or mixed worker images")
+    if live:
+        require(materialized and set(model_refs) == {"analyze", "plan", "code"}, "missing generation operations")
+        require(all(review["artifact_ref"] == model_refs[review["stage"]] for review in reviews),
+                "reviewed artifacts do not match generation results")
+        require(set(model_refs.values()).issubset(manifest["worker_evidence"]), "model stage evidence is missing from result")
     source_seen = False
     for ref in manifest["worker_evidence"]:
         evidence = json.loads(client.artifact(ref))
-        require(evidence["source_commit"] == profile["commit"], "worker source mismatch")
+        if ref in model_refs.values():
+            require(model_refs.get(evidence["phase"]) == ref and evidence["status"] == "completed",
+                    "model evidence does not match its recorded operation")
+            continue
+        allowed_commits = ({profile["execution_pair"]["base_commit"], profile["execution_pair"]["candidate_commit"]}
+                           if profile.get("execution_pair") else {profile["commit"]})
+        require(evidence["source_commit"] in allowed_commits, "worker source mismatch")
         for child in evidence["artifacts"].values():
             client.artifact(child)
-        source_seen |= evidence["phase"] == "source" and evidence["succeeded"] is True
+        source_seen |= evidence["phase"] == "source" and evidence["source_commit"] == profile["commit"] and evidence["succeeded"] is True
     require(source_seen, "missing independently retained source acquisition evidence")
     client.artifact(run["request"]["profile_digest"])
-    return {"run_id": run["run_id"], "status": "completed", "mode": "artifact_input_patch_only",
+    return {"run_id": run["run_id"], "status": "completed", "mode": mode + "_patch_only",
             "source_commit": run["resolved_commit"], "profile_digest": run["request"]["profile_digest"],
             "image_id": next(iter(images)), "test_counts": counts, "worker_ids": worker_ids,
             "result_artifact_ref": run["result_artifact_ref"], "verified_artifacts": len(client.cache),
             "verified_artifact_bytes": client.total_bytes}
+
+
+def approved_test_oracle(client: Client, manifest: dict, reviews: list[dict], expected_ids: list[str]) -> dict[str, dict[str, str]]:
+    plan_ops = [op for op in manifest["operations"] if op["kind"] == "generation:plan"]
+    require(len(plan_ops) == 1 and plan_ops[0]["state"] == "completed", "missing accepted Plan operation")
+    evidence_ref = plan_ops[0]["result"]["artifact_ref"]
+    accepted_attempt = manifest.get("accepted_attempt")
+    approvals = [review for review in reviews if review["stage"] == "plan" and review["action"] == "approve"
+                 and review["attempt"] == accepted_attempt and review["artifact_ref"] == evidence_ref]
+    require(len(approvals) == 1, "Plan oracle is not bound to an attributable approval")
+    evidence = json.loads(client.artifact(evidence_ref))
+    stage = json.loads(client.artifact(evidence["result_ref"]))
+    scenarios = stage["output"].get("scenarios", [])
+    oracle = {}
+    for scenario in scenarios:
+        ids = scenario.get("test_ids", [])
+        expected = scenario.get("expected_outcomes", {})
+        require(ids and set(expected) == {"base", "candidate"}, "Plan lacks explicit per-test pair outcomes")
+        for test_id in ids:
+            require(test_id not in oracle and expected["base"] in ("pass", "fail")
+                    and expected["candidate"] in ("pass", "fail"), "ambiguous Plan oracle")
+            oracle[test_id] = {"base": expected["base"], "candidate": expected["candidate"]}
+    require(set(oracle) == set(expected_ids), "approved Plan oracle does not cover the exact generated tests")
+    return oracle
 
 
 def verify_cancellation(client: Client, run: dict, profile: dict) -> dict:
@@ -183,6 +277,8 @@ def main() -> int:
     parser.add_argument("--artifact", type=Path, default=Path("deploy/development-harness/local-spring-test-artifact.json"))
     parser.add_argument("--profile", type=Path, default=Path("workers/java17-maven/profile.json"))
     parser.add_argument("--run-id", help="observe an existing run instead of submitting another")
+    parser.add_argument("--live-model", action="store_true", help="validate model generation through the control service")
+    parser.add_argument("--objective", default="Add one small deterministic Java unit test for ordinary account domain behavior, such as formatting or a normal value boundary. Follow existing test conventions. Do not test security vulnerabilities, XML parser behavior, or resource exhaustion. No production or dependency changes.")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--output", type=Path, help="write verified summary to a new file")
     parser.add_argument("--cancel-after-baseline-start", action="store_true",
@@ -190,24 +286,33 @@ def main() -> int:
     args = parser.parse_args()
     require(1 <= args.timeout_seconds <= 3600, "timeout must be between 1 and 3600 seconds")
     client = Client(args.url, os.environ.get("ATG_DEVELOPMENT_BEARER_TOKEN", ""))
-    supplied_raw, profile_raw = args.artifact.read_bytes(), args.profile.read_bytes()
+    require(not (args.live_model and args.cancel_after_baseline_start), "live model mode checks successful completion, not cancellation")
+    supplied_raw = b"null" if args.live_model else args.artifact.read_bytes()
+    profile_raw = args.profile.read_bytes()
     require(len(supplied_raw) <= 1_048_576 and len(profile_raw) <= 131072, "fixture input exceeds limit")
     supplied, profile = json.loads(supplied_raw), json.loads(profile_raw)
     if args.run_id:
         require(re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", args.run_id) is not None, "invalid run ID")
         run_id = args.run_id
     else:
-        uploaded = client.json("/development/test-artifacts", supplied_raw)
-        created = client.json("/development/test-generation-runs",
-                              json.dumps({"input_artifact_digest": uploaded["digest"]}).encode(),
+        if args.live_model:
+            ready = client.json("/health/ready")
+            require(ready.get("status") == "ready",
+                    "test generation service is not ready")
+            payload = {"objective": args.objective}
+        else:
+            uploaded = client.json("/test-artifacts", supplied_raw)
+            payload = {"input_artifact_digest": uploaded["digest"]}
+        created = client.json("/test-generation-runs",
+                              json.dumps(payload).encode(),
                               "local-validation:" + uuid.uuid4().hex)
         run_id = created["run"]["run_id"]
-    print(json.dumps({"run_id": run_id, "action": "observe_execution_only"}), flush=True)
+    print(json.dumps({"run_id": run_id, "action": "observe_live_model" if args.live_model else "observe_execution_only"}), flush=True)
     deadline, previous = time.monotonic() + args.timeout_seconds, None
     cancel_at, cancel_sent = None, False
     while time.monotonic() < deadline:
         try:
-            response = client.json("/development/test-generation-runs/" + run_id)
+            response = client.json("/test-generation-runs/" + run_id)
         except error.HTTPError:
             raise
         except (error.URLError, TimeoutError, ConnectionError):
@@ -222,9 +327,9 @@ def main() -> int:
             if cancel_at is None:
                 cancel_at = time.monotonic() + 3
             elif time.monotonic() >= cancel_at:
-                client.json("/development/test-generation-runs/" + run_id + "/cancel",
+                client.json("/test-generation-runs/" + run_id + "/cancel",
                             json.dumps({"expected_revision": run["revision"]}).encode(),
-                            "local-cancellation:" + uuid.uuid4().hex)
+                            "execution-cancel:" + uuid.uuid4().hex)
                 cancel_sent = True
         expected_terminal = "cancelled" if args.cancel_after_baseline_start else "completed"
         if run["status"] == expected_terminal:
@@ -236,7 +341,7 @@ def main() -> int:
                     output.write("\n")
             print(json.dumps(summary, indent=2), flush=True)
             return 0
-        require(run["status"] not in ("completed", "failed", "cancelled", "outcome_unknown"),
+        require(run["status"] not in ("completed", "failed", "cancelled", "outcome_unknown", "blocked", "inconclusive"),
                 "run terminated without success: " + run["status"] + "; inspect authenticated status/operations/evidence")
         time.sleep(1)
     raise ValueError("validation deadline reached; run remains inspectable and was not automatically cancelled")

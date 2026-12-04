@@ -9,6 +9,8 @@ import re
 from typing import TypedDict
 from urllib.parse import unquote, urlsplit
 
+from .output_adapter import OutputAdapter
+
 MAX_TASK_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 2048
@@ -24,11 +26,7 @@ ID = r"[A-Za-z0-9][A-Za-z0-9._:/-]*"
 DIGEST = r"sha256:[A-Fa-f0-9]{64}"
 COMMIT = r"(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-TEST_PATH = r"src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Test\.java"
-TEST_ID = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*"
 USAGE_KEYS = {"input_tokens", "output_tokens", "requests"}
-TEST_LEVELS = ("unit", "integration", "functional", "end_to_end")
-EXPECTED_OUTCOMES = ("pass", "fail", "any")
 TASK_KEYS = {
     "schema_version", "job_id", "run_id", "attempt", "phase", "objective",
     "profile_digest", "policy_digest", "harness", "model", "source", "prior", "limits",
@@ -39,12 +37,6 @@ RESULT_KEYS = {
     "source_commit", "profile_digest", "policy_digest", "harness", "model", "status",
     "output", "usage", "versions", "diagnostic", "retryable", "diagnostic_details",
 }
-REVIEW_LIMITATION = (
-    "Human review required; suggested_test_ids are non-authoritative. "
-    "No execution or approval is attested."
-)
-
-
 class Citation(TypedDict):
     path: str
     start_line: int
@@ -60,43 +52,6 @@ class AnalysisOutput(TypedDict):
     summary: str
     facts: list[Fact]
     gaps: list[str]
-    limitations: list[str]
-
-
-class ScenarioOptional(TypedDict, total=False):
-    test_level: str
-    expected_outcomes: dict[str, str]
-
-
-class Scenario(ScenarioOptional):
-    name: str
-    source_paths: list[str]
-    test_path: str
-    behavior: str
-    oracle: str
-
-
-class PlanOutput(TypedDict):
-    summary: str
-    scenarios: list[Scenario]
-    limitations: list[str]
-
-
-class GeneratedFile(TypedDict):
-    path: str
-    content: str
-
-
-class UnimplementedScenario(TypedDict):
-    name: str
-    reason: str
-
-
-class CodeOutput(TypedDict):
-    summary: str
-    files: list[GeneratedFile]
-    suggested_test_ids: list[str]
-    unimplemented_scenarios: list[UnimplementedScenario]
     limitations: list[str]
 
 
@@ -215,13 +170,8 @@ def _strings(value: object, *, pattern: str | None = None, maximum: int = 16384,
     return result
 
 
-def _path(value: object, test: bool = False) -> str:
-    try:
-        value = _text(value, 240, TEST_PATH if test else PATH)
-    except ProtocolError as error:
-        if test and str(error) == "string_pattern":
-            raise ProtocolError("invalid_test_path") from None
-        raise
+def _path(value: object) -> str:
+    value = _text(value, 240, PATH)
     if any(part in (".", "..") for part in value.split("/")):
         raise ProtocolError("unsafe_path")
     return value
@@ -310,12 +260,12 @@ def prompt_bytes(task: dict) -> bytes:
     return encode(prompt)
 
 
-def validate_output(output: dict, task: dict) -> None:
+def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
     phase = task["phase"]
-    required = {"summary", "limitations"} | {
-        "analyze": {"facts", "gaps"}, "plan": {"scenarios"}, "code": {"files", "suggested_test_ids"},
-    }[phase]
-    _object(output, required, {"unimplemented_scenarios"} if phase == "code" else frozenset())
+    if phase in ("plan", "code"):
+        adapter.validate_output(output, task)
+        return
+    _object(output, {"summary", "limitations", "facts", "gaps"})
     _text(output["summary"])
     _strings(output["limitations"])
     source = {item["path"]: item["content"] for item in task["source"]["files"]}
@@ -353,76 +303,9 @@ def validate_output(output: dict, task: dict) -> None:
             if len(encode(details)) > MAX_DIAGNOSTIC_DETAILS_BYTES:
                 details["available_source_paths"] = sorted(source)[:32]
             raise ProtocolError("invalid_citation", details=details)
-    elif phase == "plan":
-        names = set()
-        for scenario in _array(output["scenarios"], minimum=1):
-            _object(scenario, {"name", "source_paths", "test_path", "behavior", "oracle"},
-                    {"test_level", "expected_outcomes"})
-            for key in ("name", "behavior", "oracle"):
-                _text(scenario[key])
-            if scenario["name"] in names:
-                raise ProtocolError("duplicate_scenario")
-            names.add(scenario["name"])
-            level = scenario.get("test_level", "unit")
-            if level not in TEST_LEVELS:
-                raise ProtocolError("invalid_test_level")
-            _path(scenario["test_path"], test=level == "unit")
-            outcomes = scenario.get("expected_outcomes")
-            if outcomes is not None:
-                _object(outcomes, set(), {"base", "candidate"})
-                for expectation in outcomes.values():
-                    if expectation not in EXPECTED_OUTCOMES:
-                        raise ProtocolError("invalid_expected_outcome")
-            paths = _strings(scenario["source_paths"], maximum=240, unique=True)
-            if not paths or any(path not in source for path in paths):
-                raise ProtocolError("unknown_source_path")
-    else:
-        try:
-            _strings(output["suggested_test_ids"], pattern=TEST_ID, maximum=512, unique=True)
-        except ProtocolError as error:
-            if str(error) == "string_pattern":
-                raise ProtocolError("invalid_suggested_test_id") from None
-            raise
-        scenarios = None
-        if "plan" in task["prior"]:
-            validate_output(task["prior"]["plan"], {**task, "phase": "plan"})
-            scenarios = {scenario["test_path"]: scenario for scenario in task["prior"]["plan"]["scenarios"]}
-        unimplemented = output.get("unimplemented_scenarios", [])
-        if unimplemented and scenarios is None:
-            raise ProtocolError("unimplemented_without_plan")
-        accounted = set()
-        for entry in _array(unimplemented, maximum=128):
-            _object(entry, {"name", "reason"})
-            _text(entry["name"])
-            _text(entry["reason"])
-            if entry["name"] not in ({scenario["name"] for scenario in scenarios.values()} if scenarios is not None else ()):
-                raise ProtocolError("unknown_scenario")
-            if entry["name"] in accounted:
-                raise ProtocolError("duplicate_scenario")
-            accounted.add(entry["name"])
-        paths = set()
-        for item in _array(output["files"], minimum=1, maximum=32):
-            _object(item, {"path", "content"})
-            path = _path(item["path"], test=True)
-            content = _text(item["content"], 128 * 1024)
-            if len(content.encode("utf-8")) > 128 * 1024 or not content.endswith("\n"):
-                raise ProtocolError("test_content_bounds")
-            if scenarios is not None:
-                scenario = scenarios.get(path)
-                if scenario is None:
-                    raise ProtocolError("unplanned_test_path")
-                if scenario.get("test_level", "unit") != "unit":
-                    raise ProtocolError("non_unit_implementation")
-            if path in paths or path in source:
-                raise ProtocolError("test_path_collision")
-            paths.add(path)
-        if scenarios is not None:
-            for scenario in scenarios.values():
-                if scenario["test_path"] not in paths and scenario["name"] not in accounted:
-                    raise ProtocolError("unaccounted_scenario")
 
 
-def validate_result(raw: bytes, task: dict, request_digest: str) -> dict:
+def validate_result(raw: bytes, task: dict, request_digest: str, adapter: OutputAdapter) -> dict:
     result = _object(decode(raw, task["limits"]["max_output_bytes"]), RESULT_KEYS)
     for key in ("schema_version", "job_id", "run_id", "attempt", "phase", "profile_digest", "policy_digest", "harness", "model"):
         if type(result[key]) is not type(task[key]) or result[key] != task[key]:
@@ -446,7 +329,7 @@ def validate_result(raw: bytes, task: dict, request_digest: str) -> dict:
     if len(encode(details)) > MAX_DIAGNOSTIC_DETAILS_BYTES:
         raise ProtocolError("diagnostic_details_size")
     if status == "completed":
-        validate_output(result["output"], task)
+        validate_output(result["output"], task, adapter)
     elif result["output"] != {}:
         raise ProtocolError("noncompleted_output")
     usage = _object(result["usage"], USAGE_KEYS)

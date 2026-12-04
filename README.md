@@ -27,8 +27,8 @@ material. They do not define the ATG architecture or authoritative Java target.
 - `tests/README.md` - local, component, replay, and integration validation.
 - `experiments/README.md` - temporary harness and provider experiments.
 - `deploy/README.md` - development-harness and final-demo composition boundaries.
-- `deploy/development-harness/README.md` - standalone local execution, validation, and legacy demo reuse boundaries.
-- `services/generation-worker/` - bounded generation-stage module; SDK-free checks are available, live integration remains gated and unverified.
+- [Local test runbook](deploy/development-harness/README.md#choose-a-test-lane) - choose model-free, PostgreSQL, OCI, live differential, or canonical quality validation; includes prerequisites, commands, and evidence cleanup.
+- `services/generation-worker/` - bounded generation-stage module; SDK-free and pinned-SDK mock tests are separate from explicitly permitted live generation. The runbook records a verified development differential run, not general provider readiness.
 
 ## Current Target
 

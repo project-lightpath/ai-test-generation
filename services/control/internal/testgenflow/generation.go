@@ -3,15 +3,12 @@ package testgenflow
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
-
-var generationTestIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*$`)
 
 const ContextModeProfileDiscovery = "profile_discovery"
 
@@ -118,8 +115,8 @@ func (r GenerationReview) Validate() error {
 		}
 		seen := make(map[string]bool, len(r.ExpectedTestIDs))
 		for _, id := range r.ExpectedTestIDs {
-			if len(id) > 1024 || !generationTestIDPattern.MatchString(id) || seen[id] {
-				return fmt.Errorf("%w: expected test IDs must be unique bounded Java class#method identifiers", ErrInvalidEvent)
+			if strings.TrimSpace(id) == "" || len(id) > 1024 || !utf8.ValidString(id) || strings.IndexFunc(id, unicode.IsControl) >= 0 || seen[id] {
+				return fmt.Errorf("%w: expected test IDs must be unique bounded opaque identifiers", ErrInvalidEvent)
 			}
 			seen[id] = true
 		}

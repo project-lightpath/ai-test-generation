@@ -23,7 +23,7 @@ func TestSuccessfulUnitGenerationFlowPreservesAcceptedTestsAndResults(t *testing
 	run = apply(t, run, Event{Type: EventGenerationStarted}, now.Add(3*time.Second))
 	run = apply(t, run, Event{
 		Type:             EventGenerationCompleted,
-		ChangedTestPaths: []string{"src/test/java/example/GeneratedTest.java"},
+		ChangedTestPaths: []string{"tests/unit/generated_test.py"},
 		PatchDigest:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	}, now.Add(4*time.Second))
 	if run.Stage != StageFocusedTest || run.TestsAdded != 0 {
@@ -48,7 +48,7 @@ func TestSuccessfulUnitGenerationFlowPreservesAcceptedTestsAndResults(t *testing
 	if run.Status != StatusCompleted || run.Stage != StageDone || run.AttemptCount() != 1 || run.TestsAdded != 1 || run.PRURL == "" {
 		t.Fatalf("completed run = %#v", run)
 	}
-	if run.ResolvedCommit != testCommit || run.ChangedTestPaths[0] != "src/test/java/example/GeneratedTest.java" {
+	if run.ResolvedCommit != testCommit || run.ChangedTestPaths[0] != "tests/unit/generated_test.py" {
 		t.Fatalf("accepted source/test identity = %#v %#v", run.ResolvedCommit, run.ChangedTestPaths)
 	}
 	if err := run.Validate(); err != nil {
@@ -72,7 +72,7 @@ func TestSignatureVerificationIsOptionalButPrecedesBuildWhenRequested(t *testing
 	}
 }
 
-func TestRunRequiresImmutableMavenProfileIdentity(t *testing.T) {
+func TestRunRequiresImmutableExecutionProfileIdentity(t *testing.T) {
 	request := newRun(t, false, 6).Request
 	for name, mutate := range map[string]func(*Request){
 		"missing ID":      func(request *Request) { request.ProfileID = "" },
@@ -143,7 +143,7 @@ func TestCommitMismatchAndUnsafeTestPathsAreRejected(t *testing.T) {
 		t.Fatalf("wrong source error = %v, want transition error", err)
 	}
 	run = startGeneration(t, run)
-	for _, invalid := range []string{"pom.xml", "src/main/java/example/BadTest.java", "src/test/java/../main/BadTest.java", "/src/test/java/AbsoluteTest.java"} {
+	for _, invalid := range []string{"../outside/test.py", "src/test/../main/Test.java", "/tests/AbsoluteTest.py", "C:/outside/test.py", "tests\\AbsoluteTest.py", "tests//duplicate-separator.py", "."} {
 		t.Run(invalid, func(t *testing.T) {
 			_, err := run.Apply(Event{
 				ID:               "unsafe-" + string(rune('a'+len(invalid)%20)),
@@ -157,6 +157,17 @@ func TestCommitMismatchAndUnsafeTestPathsAreRejected(t *testing.T) {
 				t.Fatalf("path %q unexpectedly accepted", invalid)
 			}
 		})
+	}
+}
+
+func TestTestPathsAcceptSafeRepositoryRelativePaths(t *testing.T) {
+	paths, err := validateTestPaths([]string{"spec/widget_spec.rb", "tests/unit/test_widget.py", "checks/WidgetTests.cs"})
+	if err != nil {
+		t.Fatalf("generic repository-relative test paths rejected: %v", err)
+	}
+	want := []string{"checks/WidgetTests.cs", "spec/widget_spec.rb", "tests/unit/test_widget.py"}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("validated paths = %#v, want sorted paths %#v", paths, want)
 	}
 }
 

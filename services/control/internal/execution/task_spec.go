@@ -61,10 +61,11 @@ type GenerationRefs struct {
 }
 
 type CodeApproval struct {
-	CheckpointID             string   `json:"checkpoint_id"`
-	DecisionID               string   `json:"decision_id"`
-	Reviewer                 Reviewer `json:"reviewer"`
-	ReviewedGenerationDigest string   `json:"reviewed_generation_digest"`
+	CheckpointID               string   `json:"checkpoint_id"`
+	DecisionID                 string   `json:"decision_id"`
+	Reviewer                   Reviewer `json:"reviewer"`
+	ReviewedGenerationDigest   string   `json:"reviewed_generation_digest,omitempty"`
+	ReviewedTestArtifactDigest string   `json:"reviewed_test_artifact_digest,omitempty"`
 }
 
 type ProfileRef struct {
@@ -182,10 +183,14 @@ func (s TaskSpec) Validate() error {
 		s.Profile.Artifact.MediaType != "application/vnd.atg.execution-profile+json" {
 		return fmt.Errorf("%w: generation and profile artifacts have unsupported media types", ErrInvalidTaskSpec)
 	}
-	if !validID(s.CodeApproval.CheckpointID) || !validID(s.CodeApproval.DecisionID) || !validReviewer(s.CodeApproval.Reviewer) || !validDigest(s.CodeApproval.ReviewedGenerationDigest) {
+	if !validID(s.CodeApproval.CheckpointID) || !validID(s.CodeApproval.DecisionID) || !validReviewer(s.CodeApproval.Reviewer) {
 		return fmt.Errorf("%w: code approval is incomplete", ErrInvalidTaskSpec)
 	}
-	if s.CodeApproval.ReviewedGenerationDigest != s.Generation.Manifest.Digest {
+	if s.CodeApproval.ReviewedTestArtifactDigest != "" {
+		if s.CodeApproval.ReviewedGenerationDigest != "" || !validDigest(s.CodeApproval.ReviewedTestArtifactDigest) {
+			return fmt.Errorf("%w: observed Code approval is invalid or ambiguous", ErrInvalidTaskSpec)
+		}
+	} else if s.CodeApproval.ReviewedGenerationDigest != s.Generation.Manifest.Digest {
 		return fmt.Errorf("%w: code approval does not bind the generation manifest", ErrInvalidTaskSpec)
 	}
 	if !validID(s.Profile.ProfileID) || !semverPattern.MatchString(s.Profile.ProfileVersion) || !validID(s.ProfileApproval.DecisionID) || !validReviewer(s.ProfileApproval.Reviewer) {

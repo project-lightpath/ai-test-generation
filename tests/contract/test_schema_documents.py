@@ -40,6 +40,7 @@ EXPECTED = {
     "execution-error",
     "provider-observation",
     "quality",
+    "quality-evaluation-request",
     "provenance",
     "preflight",
     "platform-readiness",
@@ -107,6 +108,76 @@ class ContractSchemaTests(unittest.TestCase):
             with self.subTest(phase=phase, output=output), self.assertRaises(ValidationError):
                 validator.validate({**original, "phase": phase, "output": output})
 
+    def test_generation_stage_result_schema_validates_explicit_plan_quality_mapping(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        scenario = {"name": "initial balance", "source_paths": ["src/main/java/example/Account.java"],
+                    "test_path": "src/test/java/example/AccountTest.java", "behavior": "Initial balance",
+                    "oracle": "Assert zero"}
+        ids = ["example.AccountTest#zero", "example.AccountTest#empty"]
+        symbols = ["example.Account#balance"]
+        mapped = {"test_ids": ids, "target_symbols": symbols,
+                  "expected_outcomes": {"base": "fail", "candidate": "pass"}}
+
+        def document(fields):
+            return {**original, "phase": "plan", "output": {"summary": "Test initial balance",
+                    "limitations": [], "scenarios": [{**scenario, **fields}]}}
+
+        for fields in ({}, {"expected_outcomes": {"base": "any"}}, mapped):
+            validator.validate(document(fields))
+        for fields in ({"test_ids": ids}, {"target_symbols": symbols},
+                       {**mapped, "expected_outcomes": {"candidate": "pass"}},
+                       {**mapped, "test_ids": []}, {**mapped, "target_symbols": None},
+                       {**mapped, "test_ids": ids * 2}, {**mapped, "target_symbols": symbols * 2},
+                       {**mapped, "test_ids": ["AccountTest#zero"]},
+                       {**mapped, "target_symbols": ["example.Account#balance\n"]},
+                       {**mapped, "target_symbols": ["Account#balance"]},
+                       {**mapped, "target_symbols": ["example.Account#balance()"]},
+                       {**mapped, "test_ids": [f"example.AccountTest#test{i}" for i in range(129)]},
+                       {**mapped, "target_symbols": ["example.Account#" + "a" * 513]}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                validator.validate(document(fields))
+
+    def test_generation_plan_levels_paths_and_test_identity_boundaries(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        for level in (None, "unit", "integration", "functional", "end_to_end"):
+            for path in ("src/test/java/example/AccountTest.java", "src/test/java/example/AccountIT.java",
+                         "tests/api/check.yaml", "../outside", "tests/../outside", "/tmp/OutsideTest.java"):
+                scenario = {"name": "balance", "source_paths": ["pom.xml"], "test_path": path,
+                            "behavior": "balance", "oracle": "assert zero",
+                            "test_ids": ["example.Account2Test#test1"], "target_symbols": ["example.Account#balance"],
+                            "expected_outcomes": {"base": "fail", "candidate": "pass"}}
+                if level is not None:
+                    scenario["test_level"] = level
+                document = {**original, "phase": "plan", "output": {"summary": "plan", "limitations": [], "scenarios": [scenario]}}
+                valid = path == "src/test/java/example/AccountTest.java" or level in (
+                    "integration", "functional", "end_to_end") and path in ("src/test/java/example/AccountIT.java", "tests/api/check.yaml")
+                with self.subTest(level=level, path=path):
+                    self.assertEqual(validator.is_valid(document), valid)
+        code = {"summary": "code", "limitations": [],
+                "files": [{"path": "src/test/java/example/AccountTest.java", "content": "class AccountTest {}\n"}]}
+        for identity, valid in (("example.Account2Test#test1", True), ("AccountTest#test1", False),
+                                ("example.AccountTest#1test", False), ("example.Account$Test#test1", False),
+                                ("example..AccountTest#test1", False), ("example.AccountTest#test1\n", False)):
+            with self.subTest(identity=identity):
+                self.assertEqual(validator.is_valid({**original, "phase": "code", "output": {
+                    **code, "suggested_test_ids": [identity]}}), valid)
+
+    def test_stage_code_file_bound_matches_canonical_generation(self):
+        stage = json.loads((CONTRACTS / "generation-stage-result.schema.json").read_text())
+        generation = json.loads((CONTRACTS / "generation.schema.json").read_text())
+        self.assertEqual(stage["$defs"]["code"]["properties"]["files"]["maxItems"],
+                         generation["properties"]["changed_files"]["maxItems"])
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        for count in (0, 1, 10, 11, 32, 33):
+            output = {"summary": "code", "limitations": [], "suggested_test_ids": [],
+                      "files": [{"path": f"src/test/java/example/Generated{i}Test.java", "content": "class GeneratedTest {}\n"}
+                                for i in range(count)]}
+            with self.subTest(count=count):
+                self.assertEqual(validator.is_valid({**original, "phase": "code", "output": output}), 1 <= count <= 10)
+
     def test_every_contract_has_discriminator_and_version(self):
         for name in EXPECTED:
             with self.subTest(name=name):
@@ -129,6 +200,11 @@ class ContractSchemaTests(unittest.TestCase):
             "request.json": "request",
             "analysis.json": "analysis",
             "evidence.json": "evidence",
+            "evidence-quality-plan.json": "evidence",
+            "evidence-quality-tests.json": "evidence",
+            "evidence-quality-base.json": "evidence",
+            "evidence-quality-candidate.json": "evidence",
+            "evidence-quality-pair.json": "evidence",
             "objective.json": "objective",
             "plan.json": "plan",
             "feedback.json": "feedback",
@@ -152,6 +228,8 @@ class ContractSchemaTests(unittest.TestCase):
             "execution-error.json": "execution-error",
             "provider-observation.json": "provider-observation",
             "quality.json": "quality",
+            "quality-inconclusive-no-plan.json": "quality",
+            "quality-evaluation-request.json": "quality-evaluation-request",
             "provenance.json": "provenance",
             "preflight.json": "preflight",
             "platform-readiness.json": "platform-readiness",
@@ -387,6 +465,50 @@ class ContractSchemaTests(unittest.TestCase):
     def test_positive_quality_outcome_requires_a_passing_check(self):
         quality = self._load("examples", "quality.json")
         quality["checks"][0]["status"] = "inconclusive"
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+    def test_plan_coverage_accepts_java_test_identifiers_with_dollar_and_underscore(self):
+        plan = self._load("examples", "plan.json")
+        coverage = plan["coverage_matrix"][0]
+        validator = self._validator("plan")
+        for test_id in ("pkg.Cash$Test#test", "_Test#test", "$Test#test", "/Test#test", "Test#an invalid name"):
+            with self.subTest(test_id=test_id):
+                coverage["test_ids"] = [test_id]
+                coverage["expected_outcomes"][0]["test_id"] = test_id
+                if test_id.startswith("/") or " " in test_id:
+                    self.assertEqual(
+                        {tuple(error.absolute_path) for error in validator.iter_errors(plan)},
+                        {("coverage_matrix", 0, "test_ids", 0), ("coverage_matrix", 0, "expected_outcomes", 0, "test_id")},
+                    )
+                else:
+                    validator.validate(plan)
+
+    def test_non_success_quality_may_have_sparse_input_references(self):
+        validator = self._validator("quality")
+        inconclusive = self._load("examples", "quality-inconclusive-no-plan.json")
+        inconclusive["input_refs"] = []
+        validator.validate(inconclusive)
+        validate_contract_document(inconclusive, "quality")
+
+        positive = self._load("examples", "quality.json")
+        positive["input_refs"] = []
+        with self.assertRaises(ValidationError):
+            validator.validate(positive)
+
+    def test_quality_gate_result_requires_the_complete_mode_specific_check_set(self):
+        quality = self._load("examples", "quality.json")
+        quality["checks"] = [check for check in quality["checks"] if check["name"] != "execution-manifest"]
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+        quality = self._load("examples", "quality.json")
+        quality["checks"] = [check for check in quality["checks"] if check["name"] != "differential-oracle"]
+        with self.assertRaises(ValidationError):
+            self._validator("quality").validate(quality)
+
+        quality = self._load("examples", "quality.json")
+        quality["outcome"] = "reproduced"
         with self.assertRaises(ValidationError):
             self._validator("quality").validate(quality)
 

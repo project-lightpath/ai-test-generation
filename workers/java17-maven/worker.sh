@@ -108,7 +108,15 @@ set +e
   git -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
   test "$(git rev-parse HEAD)" = "$source_commit"
   git rev-parse HEAD HEAD^{tree} > /work/out/source-identity
-  git archive --format=tar.gz HEAD > /work/out/source.tar.gz
+  if test "$phase" = source; then
+    # Export attributes can hide tracked paths from an archive. Retain the
+    # actual commit and complete tree inventory for a bounded absence proof.
+    (ulimit -f 2048; git cat-file commit "$source_commit" > /work/out/source-commit)
+    (ulimit -f 8192; git ls-tree -r -t -z --full-tree "$source_commit" > /work/out/source-tree)
+    (ulimit -f 65536; git archive --format=tar.gz "$source_commit" > /work/out/source.tar.gz)
+  else
+    git archive --format=tar.gz "$source_commit" > /work/out/source.tar.gz
+  fi
   { java -version; mvn -version; git --version; uname -sm; } > /work/out/toolchain 2>&1
   printf '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"><localRepository>/work/m2</localRepository><mirrors><mirror><id>public-central</id><mirrorOf>*</mirrorOf><url>https://repo.maven.apache.org/maven2</url></mirror></mirrors></settings>\n' > /work/settings.xml
   if test "$phase" != source; then

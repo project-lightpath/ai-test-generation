@@ -19,7 +19,7 @@ import (
 )
 
 const ProtocolVersion = "1"
-const PromptVersion = "generation-stage-v4"
+const PromptVersion = "generation-stage-v5"
 const workerVersion = "0.8.0"
 const workerLabel = "generation-v8"
 const maxTaskBytes = 2 * 1024 * 1024
@@ -240,3 +240,7 @@ func strictJSON(raw []byte, target any) error {
 	}
 	return nil
 }
+
+// DecodeStrictJSON applies the worker protocol's duplicate-key, unknown-field,
+// and trailing-data checks to profile-specific payloads.
+func DecodeStrictJSON(raw []byte, target any) error { return strictJSON(raw, target) }

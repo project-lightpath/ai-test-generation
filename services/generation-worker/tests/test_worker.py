@@ -13,14 +13,20 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from atg_generation_worker import __main__ as cli
+from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1, REVIEW_LIMITATION
 from atg_generation_worker.harnesses import (
-    AIDER_LIMITATION, INSTRUCTIONS, AiderHarness, HarnessResponse, PydanticAIHarness,
+    AIDER_LIMITATION, INSTRUCTIONS, PROMPT_VERSION, AiderHarness, HarnessFailure, HarnessResponse, PydanticAIHarness,
 )
 from atg_generation_worker.protocol import (
-    MAX_TASK_BYTES, ProtocolError, REVIEW_LIMITATION, digest, encode,
+    MAX_TASK_BYTES, ProtocolError, digest, encode,
     prompt_bytes, validate_result, validate_task,
 )
-from atg_generation_worker.worker import run_task, sanitize
+from atg_generation_worker.worker import run_task as _run_task, sanitize
+
+
+def run_task(raw, **kwargs):
+    kwargs.setdefault("adapter", JAVA_JUNIT_V1)
+    return _run_task(raw, **kwargs)
 
 
 def task_for(phase="analyze", harness="pydantic_ai"):
@@ -174,11 +180,11 @@ class ProtocolTests(unittest.TestCase):
         ):
             modified = {**result, key: changed}
             with self.subTest(key=key), self.assertRaisesRegex(ProtocolError, "result_binding_mismatch"):
-                validate_result(encode(modified), task, request_digest)
+                validate_result(encode(modified), task, request_digest, JAVA_JUNIT_V1)
         for key in result:
             modified = {name: value for name, value in result.items() if name != key}
             with self.subTest(missing=key), self.assertRaises(ProtocolError):
-                validate_result(encode(modified), task, request_digest)
+                validate_result(encode(modified), task, request_digest, JAVA_JUNIT_V1)
 
 
 class WorkerTests(unittest.TestCase):
@@ -203,20 +209,60 @@ class WorkerTests(unittest.TestCase):
                     patch("socket.create_connection", side_effect=AssertionError("network forbidden")):
                 result = run_task(encode(task_for(harness=harness)), harness=adapter)
                 with self.assertRaisesRegex(RuntimeError, "model_calls_disabled"):
-                    adapter.run(task_for(), "", allow_model_calls=False)
+                    adapter.run(task_for(), "", adapter=JAVA_JUNIT_V1, allow_model_calls=False)
             self.assertEqual((result["status"], result["output"], result["diagnostic"]),
                              ("blocked", {}, "model_calls_disabled"))
             injected.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "model_calls_disabled"):
-            PydanticAIHarness._live(task_for(), "")
+            PydanticAIHarness._live(task_for(), "", adapter=JAVA_JUNIT_V1)
 
     def test_fresh_interpreter_without_site_packages_imports_cli_offline(self):
         environment = {"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1",
-                       "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+                       "PYTHONPATH": str(Path(__file__).parents[1] / "src"),
+                       "ATG_GENERATION_ADAPTER": "java-junit-v1"}
         completed = subprocess.run([sys.executable, "-S", "-m", "atg_generation_worker", "run"],
                                    input=encode(task_for()), capture_output=True, timeout=10, env=environment)
         self.assertEqual((completed.returncode, completed.stderr), (0, b""))
         self.assertEqual(json.loads(completed.stdout)["status"], "blocked")
+
+    def test_cli_fails_closed_without_or_with_unknown_generation_adapter(self):
+        for configured, expected in ((None, b"invalid_input: generation_adapter_required\n"),
+                                      ("unknown-v9", b"invalid_input: unknown_generation_adapter\n")):
+            stdin = io.TextIOWrapper(io.BytesIO(encode(task_for())))
+            stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.StringIO()
+            environment = os.environ.copy()
+            environment.pop("ATG_GENERATION_ADAPTER", None)
+            if configured is not None:
+                environment["ATG_GENERATION_ADAPTER"] = configured
+            with patch.dict(os.environ, environment, clear=True), patch("sys.stdin", stdin), \
+                    patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                code = cli.main(["run"])
+                stdout.flush()
+            self.assertEqual((code, stdout.buffer.getvalue(), stderr.getvalue().encode()), (2, b"", expected))
+
+    def test_java_policy_is_adapter_owned_and_generic_prompt_is_language_neutral(self):
+        from atg_generation_worker.harnesses import INSTRUCTIONS
+
+        self.assertIn("adapter and execution profile policy determine", INSTRUCTIONS)
+        self.assertNotIn("src/test/java", INSTRUCTIONS)
+        self.assertNotIn("package.TestClass", INSTRUCTIONS)
+        self.assertNotIn("No tools are available", INSTRUCTIONS)
+        self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
+        self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
+        self.assertNotIn("final_result", INSTRUCTIONS)
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v8")
+        self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
+        self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
+
+        calls = {}
+
+        def create_model(name, /, **kwargs):
+            calls[name] = kwargs
+            return type(name, (), {})
+
+        JAVA_JUNIT_V1.build_output_type("plan", config={}, create_model=create_model)
+        self.assertIn("test_path", calls["JavaJUnitScenario"])
+        self.assertIn("test_ids", calls["JavaJUnitScenario"])
 
     def test_live_aider_blocks_without_launching_unverified_cli(self):
         with patch("subprocess.Popen", side_effect=AssertionError("no CLI")):
@@ -266,9 +312,17 @@ class WorkerTests(unittest.TestCase):
             captured.setdefault("types", {})[model_name] = kwargs
             return type(model_name, (), {})
         modules = {
-            "openai": SimpleNamespace(AsyncOpenAI=FakeClient),
-            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, create_model=create_model),
+            "openai": SimpleNamespace(AsyncOpenAI=FakeClient, APIResponseValidationError=type("ProviderError", (Exception,), {})),
+            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, create_model=create_model,
+                                        ValidationError=type("ValidationError", (Exception,), {})),
             "pydantic_ai": SimpleNamespace(Agent=FakeAgent),
+            "pydantic_ai.exceptions": SimpleNamespace(**{
+                name: type(name, (Exception,), {}) for name in (
+                    "ContentFilterError", "IncompleteToolCall", "OutputTokenLimitExceeded",
+                    "ToolRetryError", "UnexpectedModelBehavior",
+                )
+            }),
+            "pydantic_ai.tool_manager": SimpleNamespace(_UnknownTool=type("_UnknownTool", (Exception,), {})),
             "pydantic_ai.models.openai": SimpleNamespace(OpenAIChatModel=lambda *args, **kwargs: (args, kwargs)),
             "pydantic_ai.providers.openai": SimpleNamespace(OpenAIProvider=lambda **kwargs: kwargs),
             "pydantic_ai.usage": SimpleNamespace(UsageLimits=lambda **kwargs: kwargs),
@@ -278,7 +332,8 @@ class WorkerTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), \
                 patch("atg_generation_worker.harnesses.installed_version", side_effect=version), \
                 patch("socket.create_connection", side_effect=AssertionError("fake SDK must not call network")):
-            response = PydanticAIHarness().run(task_for(), "synthetic-key", allow_model_calls=True)
+            response = PydanticAIHarness().run(task_for(), "synthetic-key", adapter=JAVA_JUNIT_V1,
+                                                allow_model_calls=True)
             result = run_task(encode(task_for()), allow_model_calls=True, credential="synthetic-key",
                               harness=PydanticAIHarness(lambda *_: response))
         self.assertEqual(result["status"], "completed")
@@ -389,6 +444,75 @@ class WorkerTests(unittest.TestCase):
         result = run_task(encode(task_for("code")), allow_model_calls=True, harness=adapter)
         self.assertEqual((result["status"], result["diagnostic"]), ("inconclusive", "invalid_test_path"))
 
+    def test_plan_and_code_identity_boundaries_match_control_and_schema(self):
+        for identity, valid in (("example.Account2Test#test1", True), ("AccountTest#test1", False),
+                                ("example.AccountTest#1test", False), ("example.Account$Test#test1", False),
+                                ("example..AccountTest#test1", False), ("example.AccountTest#test1\n", False)):
+            for phase in ("plan", "code"):
+                with self.subTest(identity=identity, phase=phase):
+                    output = output_for(phase)
+                    if phase == "plan":
+                        output["scenarios"][0].update(test_ids=[identity], target_symbols=["example.Account#balance"],
+                                                      expected_outcomes={"base": "fail", "candidate": "pass"})
+                    else:
+                        output["suggested_test_ids"] = [identity]
+                    adapter, _ = stub_for(phase, response=HarnessResponse(encode(output)))
+                    result = run_task(encode(task_for(phase)), allow_model_calls=True, harness=adapter)
+                    self.assertEqual(result["status"], "completed" if valid else "inconclusive")
+
+    def test_plan_level_path_boundaries_match_control_and_schema(self):
+        for level in (None, "unit", "integration", "functional", "end_to_end"):
+            for path in ("src/test/java/example/AccountTest.java", "src/test/java/example/AccountIT.java",
+                         "tests/api/check.yaml", "../outside", "tests/../outside", "/tmp/OutsideTest.java"):
+                with self.subTest(level=level, path=path):
+                    output = output_for("plan")
+                    output["scenarios"][0]["test_path"] = path
+                    if level is not None:
+                        output["scenarios"][0]["test_level"] = level
+                    valid = path == "src/test/java/example/AccountTest.java" or level in (
+                        "integration", "functional", "end_to_end") and path in ("src/test/java/example/AccountIT.java", "tests/api/check.yaml")
+                    adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+                    result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
+                    self.assertEqual(result["status"], "completed" if valid else "inconclusive")
+
+    def test_plan_rejects_scenarios_sharing_a_test_path(self):
+        output = output_for("plan")
+        shared = "src/test/java/example/AccountTest.java"
+        output["scenarios"].append({"name": "second scenario", "source_paths": ["src/main/java/example/Account.java"],
+                                    "test_path": shared, "behavior": "Second behavior", "oracle": "Assert again"})
+        output["scenarios"][0]["test_path"] = shared
+        adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+        result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("duplicate_test_path", result["diagnostic"])
+
+        # Distinct paths for distinct scenarios remain valid, and code can
+        # account for a non-unit scenario as a stated gap.
+        output["scenarios"][1]["test_path"] = "src/test/java/example/AccountIT.java"
+        output["scenarios"][1]["test_level"] = "integration"
+        task = task_for("code")
+        task["prior"]["plan"] = output
+        code = output_for("code")
+        code["unimplemented_scenarios"] = [{"name": "second scenario", "reason": "unit-only execution profile"}]
+        adapter, _ = stub_for("code", response=HarnessResponse(encode(code)))
+        result = run_task(encode(task), allow_model_calls=True, harness=adapter)
+        self.assertEqual(result["status"], "completed")
+
+    def test_code_file_bound_matches_canonical_generation(self):
+        for count in (0, 1, 10, 11, 32, 33):
+            with self.subTest(count=count):
+                task = task_for("code")
+                scenario = task["prior"]["plan"]["scenarios"][0]
+                output = output_for("code")
+                output["files"] = [{"path": f"src/test/java/example/Generated{i}Test.java",
+                                    "content": f"class Generated{i}Test {{}}\n"} for i in range(count)]
+                task["prior"]["plan"]["scenarios"] = [dict(scenario, name=f"scenario{i}", test_path=file["path"])
+                                                          for i, file in enumerate(output["files"])]
+                output["suggested_test_ids"] = [f"example.Generated{i}Test#test1" for i in range(count)]
+                adapter, _ = stub_for("code", response=HarnessResponse(encode(output)))
+                result = run_task(encode(task), allow_model_calls=True, harness=adapter)
+                self.assertEqual(result["status"], "completed" if 1 <= count <= 10 else "inconclusive")
+
     def test_plan_supports_test_levels_and_structured_expected_outcomes(self):
         output = output_for("plan")
         output["scenarios"][0]["expected_outcomes"] = {"base": "fail", "candidate": "pass"}
@@ -405,6 +529,56 @@ class WorkerTests(unittest.TestCase):
             adapter, _ = stub_for("plan", response=HarnessResponse(encode(bad)))
             result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
             self.assertEqual((result["status"], result["diagnostic"]), ("inconclusive", diagnostic))
+
+    def test_plan_quality_mapping_scopes_outcomes_to_unique_test_ids(self):
+        output = output_for("plan")
+        first = output["scenarios"][0]
+        first.update(test_ids=["example.AccountTest#zero", "example.AccountTest#empty"],
+                     target_symbols=["example.Account#balance"],
+                     expected_outcomes={"base": "fail", "candidate": "pass"})
+        second = {**first, "name": "alternate balance", "test_path": "src/test/java/example/AlternateTest.java",
+                  "test_ids": ["example.AccountTest#alternate"],
+                  "expected_outcomes": {"base": "any", "candidate": "pass"}}
+        output["scenarios"].append(second)
+        raw = encode(task_for("plan"))
+        adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+        result = run_task(raw, allow_model_calls=True, harness=adapter)
+        parsed = validate_result(encode(result), task_for("plan"), digest(raw), JAVA_JUNIT_V1)
+        self.assertEqual((parsed["status"], parsed["output"]["scenarios"]), ("completed", [first, second]))
+
+        second["test_ids"] = [first["test_ids"][0]]
+        adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+        result = run_task(raw, allow_model_calls=True, harness=adapter)
+        self.assertEqual((result["status"], result["diagnostic"], result["output"]),
+                         ("inconclusive", "duplicate_plan_test_id", {}))
+
+    def test_plan_rejects_partial_or_malformed_quality_mappings(self):
+        mapping = {"test_ids": ["example.AccountTest#zero"], "target_symbols": ["example.Account#balance"],
+                   "expected_outcomes": {"base": "fail", "candidate": "pass"}}
+        cases = (
+            ({"test_ids": mapping["test_ids"]}, "object_keys"),
+            ({"target_symbols": mapping["target_symbols"]}, "object_keys"),
+            ({**mapping, "expected_outcomes": {"base": "pass"}}, "object_keys"),
+            ({"expected_outcomes": {"other": "pass"}}, "object_keys"),
+            ({"expected_outcomes": None}, "object_keys"),
+            ({**mapping, "test_ids": None}, "array_bounds"),
+            ({**mapping, "target_symbols": None}, "array_bounds"),
+            ({**mapping, "test_ids": []}, "empty_quality_mapping"),
+            ({**mapping, "target_symbols": "example.Account#balance"}, "array_bounds"),
+            ({**mapping, "test_ids": ["AccountTest#zero"]}, "string_pattern"),
+            ({**mapping, "target_symbols": ["Account#balance"]}, "string_pattern"),
+            ({**mapping, "target_symbols": ["example.Account#balance()"]}, "string_pattern"),
+            ({**mapping, "test_ids": mapping["test_ids"] * 2}, "duplicate_value"),
+            ({**mapping, "target_symbols": mapping["target_symbols"] * 2}, "duplicate_value"),
+        )
+        for fields, diagnostic in cases:
+            with self.subTest(fields=fields):
+                output = output_for("plan")
+                output["scenarios"][0].update(fields)
+                adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+                result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
+                self.assertEqual((result["status"], result["diagnostic"], result["output"]),
+                                 ("inconclusive", diagnostic, {}))
 
     def test_code_implements_only_unit_scenarios_and_accounts_for_every_planned_one(self):
         task = task_for("code")
@@ -525,6 +699,26 @@ class WorkerTests(unittest.TestCase):
                               harness=PydanticAIHarness(transport))
         self.assertEqual((result["status"], stdout.getvalue(), stderr.getvalue()), ("completed", "", ""))
 
+    def test_fixed_harness_categories_are_failed_nonretryable_and_sdk_neutral(self):
+        for category in HarnessFailure.CATEGORIES:
+            with self.subTest(category=category):
+                failure = HarnessFailure(category)
+                failure.__cause__ = RuntimeError("synthetic-key raw-provider-text hidden-CoT")
+                injected = Mock(side_effect=failure)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                    result = run_task(encode(task_for("code")), allow_model_calls=True,
+                                      credential="synthetic-key", harness=PydanticAIHarness(injected))
+                self.assertEqual((result["status"], result["retryable"], result["output"], result["diagnostic_details"]),
+                                 ("failed", False, {}, {}))
+                self.assertEqual(result["diagnostic"], f"harness_failed:{category}; live_integration_not_verified")
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+                injected.assert_called_once()
+                for forbidden in ("synthetic-key", "raw-provider-text", "hidden-CoT"):
+                    self.assertNotIn(forbidden, encode(result).decode())
+        with self.assertRaisesRegex(ValueError, "^invalid_harness_failure_category$"):
+            HarnessFailure("raw-provider-text")
+
     def test_output_budget_usage_budget_and_timeout_never_produce_completed(self):
         task = task_for()
         task["limits"]["max_output_bytes"] = 4096
@@ -567,7 +761,8 @@ class CLITests(unittest.TestCase):
         input_stream = io.TextIOWrapper(io.BytesIO(raw))
         out_buffer, err_buffer = io.BytesIO(), io.BytesIO()
         output_stream, error_stream = io.TextIOWrapper(out_buffer), io.TextIOWrapper(err_buffer)
-        with patch("sys.stdin", input_stream), patch("sys.stdout", output_stream), patch("sys.stderr", error_stream):
+        with patch.dict(os.environ, {"ATG_GENERATION_ADAPTER": "java-junit-v1"}), \
+                patch("sys.stdin", input_stream), patch("sys.stdout", output_stream), patch("sys.stderr", error_stream):
             code = cli.main(argv)
             output_stream.flush()
             error_stream.flush()

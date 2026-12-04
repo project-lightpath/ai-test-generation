@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/quality"
 )
 
 const maxExecutionRequestBytes = 16 * 1024
@@ -33,10 +35,11 @@ var (
 type Permission string
 
 const (
-	PermissionCreatePair Permission = "execution_pair:create"
-	PermissionReadPair   Permission = "execution_pair:read"
-	PermissionReadTask   Permission = "execution:read"
-	PermissionCancelPair Permission = "execution_pair:cancel"
+	PermissionCreatePair      Permission = "execution_pair:create"
+	PermissionReadPair        Permission = "execution_pair:read"
+	PermissionReadTask        Permission = "execution:read"
+	PermissionCancelPair      Permission = "execution_pair:cancel"
+	PermissionEvaluateQuality Permission = "execution_pair:quality:evaluate"
 )
 
 type Principal struct {
@@ -60,6 +63,18 @@ type PairResolver interface {
 	ResolvePair(context.Context, Principal, CreatePairRequest) (execution.PairInput, error)
 }
 
+type QualityInputResolver interface {
+	// ResolveQualityEvidence must read the current run head from its authoritative
+	// state store; task-spec revisions are not a substitute for the current head.
+	ResolveQualityEvidence(context.Context, Principal, execution.PairRecord, execution.TaskRecord, execution.TaskRecord) (quality.Evidence, error)
+}
+
+type QualityRepository interface {
+	PersistQualityDecision(context.Context, string, string, int64, int64, quality.Result, time.Time) (quality.Result, bool, error)
+	GetQualityDecision(context.Context, string, string) (quality.Result, error)
+	GetQualityDecisionByIdempotency(context.Context, string, string, int64, int64, int64) (quality.Result, error)
+}
+
 type AuditRecorder interface {
 	RecordAuthorization(context.Context, AuditEvent) error
 }
@@ -81,12 +96,15 @@ type ExecutionRepository interface {
 }
 
 type ExecutionAPI struct {
-	Repository    ExecutionRepository
-	Authenticator Authenticator
-	Authorizer    Authorizer
-	Resolver      PairResolver
-	Audit         AuditRecorder
-	Clock         execution.Clock
+	Repository        ExecutionRepository
+	QualityRepository QualityRepository
+	Authenticator     Authenticator
+	Authorizer        Authorizer
+	Resolver          PairResolver
+	QualityResolver   QualityInputResolver
+	QualityAnalyzer   quality.SourceAnalyzer
+	Audit             AuditRecorder
+	Clock             execution.Clock
 }
 
 type CreatePairRequest struct {
@@ -104,6 +122,14 @@ type CreatePairRequest struct {
 type CancelRequest struct {
 	Contract                      string `json:"contract"`
 	Version                       string `json:"version"`
+	ExpectedBaseTaskRevision      int64  `json:"expected_base_task_revision"`
+	ExpectedCandidateTaskRevision int64  `json:"expected_candidate_task_revision"`
+}
+
+type EvaluateQualityRequest struct {
+	Contract                      string `json:"contract"`
+	Version                       string `json:"version"`
+	ExpectedRunRevision           int64  `json:"expected_run_revision"`
 	ExpectedBaseTaskRevision      int64  `json:"expected_base_task_revision"`
 	ExpectedCandidateTaskRevision int64  `json:"expected_candidate_task_revision"`
 }
@@ -147,14 +173,26 @@ type apiError struct {
 
 func (a *ExecutionAPI) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /execution-pairs", a.createPair)
-	mux.HandleFunc("GET /execution-pairs/{pairID}", a.getPair)
 	mux.HandleFunc("POST /execution-pairs/{pairID}/cancel", a.cancelPair)
 	mux.HandleFunc("GET /executions/{taskID}", a.getTask)
+	a.RegisterQuality(mux)
+}
+
+// RegisterQuality exposes evaluation and readback for already provisioned pairs.
+func (a *ExecutionAPI) RegisterQuality(mux *http.ServeMux) {
+	mux.HandleFunc("GET /execution-pairs/{pairID}", a.getPair)
+	mux.HandleFunc("POST /execution-pairs/{pairID}/quality", a.evaluateQuality)
+	mux.HandleFunc("GET /execution-pairs/{pairID}/quality/{qualityID}", a.getQuality)
 }
 
 func (a *ExecutionAPI) Ready() bool {
 	return a != nil && a.Repository != nil && a.Authenticator != nil && a.Authorizer != nil &&
 		a.Resolver != nil && a.Audit != nil
+}
+
+func (a *ExecutionAPI) QualityReady() bool {
+	return a != nil && a.Repository != nil && a.QualityRepository != nil && a.QualityResolver != nil &&
+		a.QualityAnalyzer != nil && a.Authenticator != nil && a.Authorizer != nil && a.Audit != nil
 }
 
 func (a *ExecutionAPI) createPair(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +261,7 @@ func (a *ExecutionAPI) createPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
-	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil {
+	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
 		unavailable(w, r)
 		return
 	}
@@ -233,6 +271,12 @@ func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.authorize(w, r, principal, PermissionReadPair, pairID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadPair, Resource: pairID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	pair, err := a.Repository.GetPair(r.Context(), pairID)
@@ -249,7 +293,7 @@ func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ExecutionAPI) getTask(w http.ResponseWriter, r *http.Request) {
-	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil {
+	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
 		unavailable(w, r)
 		return
 	}
@@ -259,6 +303,12 @@ func (a *ExecutionAPI) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.authorize(w, r, principal, PermissionReadTask, taskID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadTask, Resource: taskID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	task, err := a.Repository.GetTask(r.Context(), taskID)
@@ -314,6 +364,168 @@ func (a *ExecutionAPI) cancelPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, status, pairResponse(pair, base, candidate))
+}
+
+func (a *ExecutionAPI) evaluateQuality(w http.ResponseWriter, r *http.Request) {
+	if a == nil || a.Repository == nil || a.QualityRepository == nil || a.QualityResolver == nil || a.QualityAnalyzer == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
+		unavailable(w, r)
+		return
+	}
+	body, err := decodeJSONBody(w, r, maxExecutionRequestBytes)
+	if err != nil {
+		writeBodyError(w, err)
+		return
+	}
+	var request EvaluateQualityRequest
+	if err := decodeOneJSON(body, &request); err != nil || request.Contract != "atg.quality_evaluation_request" || request.Version != "1.0" || request.ExpectedRunRevision < 1 || request.ExpectedBaseTaskRevision < 1 || request.ExpectedCandidateTaskRevision < 1 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "quality evaluation contract or expected revision is invalid")
+		return
+	}
+	idempotencyKey, err := requiredIdempotencyKey(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "a valid Idempotency-Key header is required")
+		return
+	}
+	pairID := r.PathValue("pairID")
+	principal, ok := a.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if !a.authorize(w, r, principal, PermissionEvaluateQuality, pairID) {
+		return
+	}
+	now := a.now()
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionEvaluateQuality, Resource: pairID,
+		IdempotencyKey: idempotencyKey, RequestDigest: digestBytes(body), AuthorizedAt: now,
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
+		return
+	}
+	prior, err := a.QualityRepository.GetQualityDecisionByIdempotency(r.Context(), pairID, idempotencyKey, request.ExpectedRunRevision, request.ExpectedBaseTaskRevision, request.ExpectedCandidateTaskRevision)
+	if err == nil {
+		writeJSON(w, http.StatusOK, prior)
+		return
+	}
+	if !errors.Is(err, execution.ErrQualityNotFound) {
+		a.writeOperationError(w, err)
+		return
+	}
+	pair, err := a.Repository.GetPair(r.Context(), pairID)
+	if err != nil {
+		a.writeOperationError(w, err)
+		return
+	}
+	base, err := a.Repository.GetTask(r.Context(), pair.BaseTaskID)
+	if err != nil {
+		a.writeOperationError(w, err)
+		return
+	}
+	candidate, err := a.Repository.GetTask(r.Context(), pair.CandidateTaskID)
+	if err != nil {
+		a.writeOperationError(w, err)
+		return
+	}
+	if !pairTasksMatch(pair, base, candidate) {
+		writeAPIError(w, http.StatusConflict, "pair_conflict", "persisted pair and task identities do not match")
+		return
+	}
+	if base.Revision != request.ExpectedBaseTaskRevision || candidate.Revision != request.ExpectedCandidateTaskRevision {
+		writeAPIError(w, http.StatusConflict, "stale_revision", "quality request task revisions are stale")
+		return
+	}
+	baseSpec, err := execution.DecodeTaskSpec(base.Specification)
+	if err != nil {
+		a.writeOperationError(w, execution.ErrStoredTaskCorrupt)
+		return
+	}
+	candidateSpec, err := execution.DecodeTaskSpec(candidate.Specification)
+	if err != nil {
+		a.writeOperationError(w, execution.ErrStoredTaskCorrupt)
+		return
+	}
+	if baseSpec.ExpectedRunRevision != request.ExpectedRunRevision || candidateSpec.ExpectedRunRevision != request.ExpectedRunRevision {
+		writeAPIError(w, http.StatusConflict, "stale_revision", "quality request run revision differs from the approved execution tasks")
+		return
+	}
+	evidence, err := a.QualityResolver.ResolveQualityEvidence(r.Context(), principal, pair, base, candidate)
+	if err != nil {
+		slog.Error("resolve quality evaluation evidence", "pair_id", pairID, "error", err)
+		a.writeOperationError(w, err)
+		return
+	}
+	if evidence.CurrentRunRevision != request.ExpectedRunRevision {
+		writeAPIError(w, http.StatusConflict, "stale_revision", "quality request run revision is no longer current")
+		return
+	}
+	analysis := a.QualityAnalyzer.Analyze(
+		evidence.Generation.TestsBytes, evidence.Generation.BaselineBytes,
+		evidence.Generation.Tests.Digest, evidence.Generation.BaselineTests.Digest,
+	)
+	analysis.Identity = a.QualityAnalyzer.Identity()
+	input := quality.Input{
+		RunID: pair.RunID, PairID: pair.PairID, ExpectedRevision: request.ExpectedRunRevision,
+		CurrentRunRevision: evidence.CurrentRunRevision,
+		BaseTaskRevision:   base.Revision, CandidateTaskRevision: candidate.Revision,
+		ComparisonMode: baseSpec.ComparisonMode, Plan: evidence.Plan, Generation: evidence.Generation,
+		Base: quality.SubjectEvidence{
+			TaskID: base.TaskID, TaskStatus: base.Status, SpecificationBytes: base.Specification, ResultBytes: evidence.BaseResultBytes,
+			Reports:             evidence.BaseReports,
+			CurrentTaskRevision: base.Revision,
+		},
+		Candidate: quality.SubjectEvidence{
+			TaskID: candidate.TaskID, TaskStatus: candidate.Status, SpecificationBytes: candidate.Specification, ResultBytes: evidence.CandidateResultBytes,
+			Reports:             evidence.CandidateReports,
+			CurrentTaskRevision: candidate.Revision,
+		},
+		Analysis: analysis, PolicyID: evidence.PolicyID, PolicyDigest: evidence.PolicyDigest, EvaluatedAt: now,
+	}
+	if base.ExecutionResult != nil {
+		input.Base.ResultRef = *base.ExecutionResult
+	}
+	if candidate.ExecutionResult != nil {
+		input.Candidate.ResultRef = *candidate.ExecutionResult
+	}
+	result := quality.Evaluate(input)
+	persisted, created, err := a.QualityRepository.PersistQualityDecision(r.Context(), pairID, idempotencyKey, base.Revision, candidate.Revision, result, now)
+	if err != nil {
+		slog.Error("persist quality decision", "pair_id", pairID, "error", err)
+		a.writeOperationError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+		w.Header().Set("Location", "/execution-pairs/"+url.PathEscape(pairID)+"/quality/"+url.PathEscape(persisted.QualityID))
+	}
+	writeJSON(w, status, persisted)
+}
+
+func (a *ExecutionAPI) getQuality(w http.ResponseWriter, r *http.Request) {
+	if a == nil || a.QualityRepository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
+		unavailable(w, r)
+		return
+	}
+	pairID, qualityID := r.PathValue("pairID"), r.PathValue("qualityID")
+	principal, ok := a.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if !a.authorize(w, r, principal, PermissionReadPair, pairID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadPair, Resource: pairID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
+		return
+	}
+	result, err := a.QualityRepository.GetQualityDecision(r.Context(), pairID, qualityID)
+	if err != nil {
+		a.writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (a *ExecutionAPI) pairResponse(ctx context.Context, pair execution.PairRecord) (PairResponse, error) {
@@ -401,9 +613,9 @@ func (a *ExecutionAPI) writeOperationError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusUnauthorized, "unauthenticated", "authentication is required")
 	case errors.Is(err, ErrForbidden):
 		writeAPIError(w, http.StatusForbidden, "forbidden", "operation is not authorized")
-	case errors.Is(err, execution.ErrPairNotFound), errors.Is(err, execution.ErrTaskNotFound), errors.Is(err, ErrReferenceNotFound):
+	case errors.Is(err, execution.ErrPairNotFound), errors.Is(err, execution.ErrTaskNotFound), errors.Is(err, execution.ErrQualityNotFound), errors.Is(err, ErrReferenceNotFound):
 		writeAPIError(w, http.StatusNotFound, "not_found", "execution resource was not found")
-	case errors.Is(err, execution.ErrIdempotencyConflict), errors.Is(err, execution.ErrStaleRevision):
+	case errors.Is(err, execution.ErrIdempotencyConflict), errors.Is(err, execution.ErrStaleRevision), errors.Is(err, execution.ErrResultConflict), errors.Is(err, execution.ErrResultNotReady):
 		writeAPIError(w, http.StatusConflict, "conflict", "request conflicts with current execution state")
 	case errors.Is(err, execution.ErrInvalidTaskSpec), errors.Is(err, ErrReferenceInvalid):
 		writeAPIError(w, http.StatusUnprocessableEntity, "invalid_reference", "approved execution references are invalid")

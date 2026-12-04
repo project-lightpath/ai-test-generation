@@ -47,12 +47,20 @@
     "code_approval": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["checkpoint_id", "decision_id", "reviewer", "reviewed_generation_digest"],
+      "required": ["checkpoint_id", "decision_id", "reviewer"],
+      "oneOf": [
+        { "required": ["reviewed_generation_digest"] },
+        { "required": ["reviewed_test_artifact_digest"] }
+      ],
       "properties": {
         "checkpoint_id": { "$ref": "common.schema.json#/$defs/id" },
         "decision_id": { "$ref": "common.schema.json#/$defs/id" },
         "reviewer": { "$ref": "common.schema.json#/$defs/reviewer" },
-        "reviewed_generation_digest": { "$ref": "common.schema.json#/$defs/payload_digest" }
+        "reviewed_generation_digest": { "$ref": "common.schema.json#/$defs/payload_digest" },
+        "reviewed_test_artifact_digest": {
+          "description": "Exact approved local test artifact for terminal observed runs only; never authorizes dispatch.",
+          "$ref": "common.schema.json#/$defs/payload_digest"
+        }
       }
     },
     "profile": {

@@ -124,7 +124,7 @@ jobs:
           --tag localhost/atg-generation-pydantic-v8:local .
       - name: Probe and dependency consistency inside the image
         run: |
-          podman run --rm --entrypoint python localhost/atg-generation-pydantic-v8:local -m atg_generation_worker probe
+          podman run --rm --env ATG_GENERATION_ADAPTER=java-junit-v1 --entrypoint python localhost/atg-generation-pydantic-v8:local -m atg_generation_worker probe
           podman run --rm --entrypoint python localhost/atg-generation-pydantic-v8:local -m pip check
       - name: Run the full worker suite including pinned-SDK mock-transport tests
         run: |
@@ -183,6 +183,7 @@ jobs:
             sleep 2
           done
           echo "control service not ready"
+          curl -sS -w '\nHTTP status: %{http_code}\n' http://127.0.0.1:18080/health/ready || true
           cat "$RUNNER_TEMP/atg-control.log" || true
           exit 1
       - name: Run the black-box execution E2E
@@ -221,7 +222,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/generation-core"
           "$RUNNER_TEMP/generation-core/bin/pip" install --no-deps "$RUNNER_TEMP"/generation-wheels/atg_generation_worker-*.whl
-          "$RUNNER_TEMP/generation-core/bin/python" -m atg_generation_worker probe
+          ATG_GENERATION_ADAPTER=java-junit-v1 "$RUNNER_TEMP/generation-core/bin/python" -m atg_generation_worker probe
       # Live model calls require real credentials and remain excluded from CI;
       # the digest-pinned-base generation image build, its no-network probe,
       # and the pinned-SDK mock-transport tests run in the

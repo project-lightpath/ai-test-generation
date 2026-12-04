@@ -27,8 +27,8 @@ var changedLocalTestArtifactJSON = strings.Replace(localTestArtifactJSON, "class
 
 func TestLocalDevelopmentArtifactUploadAndDownloadPreserveExactBytes(t *testing.T) {
 	api, repository, store := newLocalDevelopmentTestAPI(t)
-	server := NewTestGenerationDevelopmentHandler(api)
-	upload := testGenerationRequest(server, http.MethodPost, "/development/test-artifacts", localTestArtifactJSON, "", api.Config.BearerToken)
+	server := NewTestGenerationHandler(api)
+	upload := testGenerationRequest(server, http.MethodPost, "/test-artifacts", localTestArtifactJSON, "", api.Config.BearerToken)
 	if upload.Code != http.StatusCreated {
 		t.Fatalf("upload status = %d, body %s", upload.Code, upload.Body.String())
 	}
@@ -40,7 +40,7 @@ func TestLocalDevelopmentArtifactUploadAndDownloadPreserveExactBytes(t *testing.
 		t.Fatal(err)
 	}
 	digest := artifact.Digest([]byte(localTestArtifactJSON))
-	location := "/development/artifacts/" + digest
+	location := "/artifacts/" + digest
 	if body.Digest != digest || body.Mode != testgenflow.InputModeArtifactInput || upload.Header().Get("Location") != location || upload.Header().Get("Content-Type") != "application/json" || upload.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("upload identity/headers = %#v, %v", body, upload.Header())
 	}
@@ -71,11 +71,11 @@ func TestLocalDevelopmentArtifactRoutesRequireAuthentication(t *testing.T) {
 	validationCalls := 0
 	validate := api.ValidateTestArtifact
 	api.ValidateTestArtifact = func(body []byte) error { validationCalls++; return validate(body) }
-	server := NewTestGenerationDevelopmentHandler(api)
+	server := NewTestGenerationHandler(api)
 	for _, token := range []string{"", "wrong-development-token"} {
 		for _, route := range []struct{ method, path, body string }{
-			{http.MethodPost, "/development/test-artifacts", changedLocalTestArtifactJSON},
-			{http.MethodGet, "/development/artifacts/" + ref.Digest, ""},
+			{http.MethodPost, "/test-artifacts", changedLocalTestArtifactJSON},
+			{http.MethodGet, "/artifacts/" + ref.Digest, ""},
 		} {
 			t.Run(route.method+"/"+token, func(t *testing.T) {
 				response := testGenerationRequest(server, route.method, route.path, route.body, "", token)
@@ -113,13 +113,13 @@ func TestLocalDevelopmentArtifactUploadRejectsInvalidBodiesBeforeRetention(t *te
 			validationCalls := 0
 			validate := api.ValidateTestArtifact
 			api.ValidateTestArtifact = func(body []byte) error { validationCalls++; return validate(body) }
-			request := httptest.NewRequest(http.MethodPost, "/development/test-artifacts", strings.NewReader(test.body))
+			request := httptest.NewRequest(http.MethodPost, "/test-artifacts", strings.NewReader(test.body))
 			request.Header.Set("Authorization", "Bearer "+api.Config.BearerToken)
 			if test.contentType != "" {
 				request.Header.Set("Content-Type", test.contentType)
 			}
 			response := httptest.NewRecorder()
-			NewTestGenerationDevelopmentHandler(api).ServeHTTP(response, request)
+			NewTestGenerationHandler(api).ServeHTTP(response, request)
 			if response.Code != test.status || response.Header().Get("Location") != "" {
 				t.Fatalf("invalid upload = %d, body %s, headers=%v", response.Code, response.Body.String(), response.Header())
 			}
@@ -138,9 +138,9 @@ func TestLocalDevelopmentArtifactUploadRejectsInvalidBodiesBeforeRetention(t *te
 
 func TestLocalDevelopmentArtifactDownloadRejectsUnknownAndMalformedDigests(t *testing.T) {
 	api, _, _ := newLocalDevelopmentTestAPI(t)
-	server := NewTestGenerationDevelopmentHandler(api)
+	server := NewTestGenerationHandler(api)
 	for _, digest := range []string{"not-a-digest", "sha256:" + strings.Repeat("e", 64)} {
-		response := testGenerationRequest(server, http.MethodGet, "/development/artifacts/"+digest, "", "", api.Config.BearerToken)
+		response := testGenerationRequest(server, http.MethodGet, "/artifacts/"+digest, "", "", api.Config.BearerToken)
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("unknown digest %q status = %d, body %s", digest, response.Code, response.Body.String())
 		}
@@ -171,7 +171,7 @@ func TestLocalDevelopmentStartRequiresStoredValidatedArtifactAndFixedOptions(t *
 				digest = ref.Digest
 			}
 			body := fmt.Sprintf(`{"input_artifact_digest":%q%s}`, digest, test.extra)
-			response := testGenerationRequest(NewTestGenerationDevelopmentHandler(api), http.MethodPost, "/development/test-generation-runs", body, "local-start", api.Config.BearerToken)
+			response := testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs", body, "local-start", api.Config.BearerToken)
 			if response.Code != http.StatusBadRequest || len(repository.runs) != 0 || len(repository.keys) != 0 || len(repository.events) != 0 {
 				t.Fatalf("invalid local start admitted state: status=%d body=%s runs=%v", response.Code, response.Body.String(), repository.runs)
 			}
@@ -187,13 +187,13 @@ func TestLocalDevelopmentStartIsArtifactBoundIdempotentAndExecutionOnly(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewTestGenerationDevelopmentHandler(api)
+	server := NewTestGenerationHandler(api)
 	requestBody := fmt.Sprintf(`{"input_artifact_digest":%q,"issue_iid":"42","base_branch":"main","subdirectory":"source","verify_commit":false}`, ref.Digest)
-	response := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", requestBody, "local-trigger:42", api.Config.BearerToken)
+	response := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", requestBody, "local-trigger:42", api.Config.BearerToken)
 	if response.Code != http.StatusCreated {
 		t.Fatalf("start status = %d, body %s", response.Code, response.Body.String())
 	}
-	var started TestGenerationDevelopmentResponse
+	var started TestGenerationResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &started); err != nil {
 		t.Fatal(err)
 	}
@@ -204,12 +204,12 @@ func TestLocalDevelopmentStartIsArtifactBoundIdempotentAndExecutionOnly(t *testi
 	if run.PRURL != "" || run.ResultArtifactRef != "" || started.PipelineResults.PRURL != "" || started.PipelineResults.ResultArtifactRef != "" || started.GenerationTaskResults.Attempts != "0" || started.PipelineResults.TerminalStatus != string(testgenflow.StatusQueued) {
 		t.Fatalf("local start invented generation/PR/publication results: %#v", started)
 	}
-	if response.Header().Get("Location") != "/development/test-generation-runs/"+run.RunID {
+	if response.Header().Get("Location") != "/test-generation-runs/"+run.RunID {
 		t.Fatalf("local run Location = %q", response.Header().Get("Location"))
 	}
 	now = now.Add(time.Hour)
-	replayed := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", requestBody, "local-trigger:42", api.Config.BearerToken)
-	var replayedBody TestGenerationDevelopmentResponse
+	replayed := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", requestBody, "local-trigger:42", api.Config.BearerToken)
+	var replayedBody TestGenerationResponse
 	if err := json.Unmarshal(replayed.Body.Bytes(), &replayedBody); err != nil || replayed.Code != http.StatusOK || !reflect.DeepEqual(replayedBody, started) {
 		t.Fatalf("idempotent artifact start = %d, %#v, err=%v", replayed.Code, replayedBody, err)
 	}
@@ -218,7 +218,7 @@ func TestLocalDevelopmentStartIsArtifactBoundIdempotentAndExecutionOnly(t *testi
 		t.Fatal(err)
 	}
 	conflictingBody := strings.Replace(requestBody, ref.Digest, changed.Digest, 1)
-	conflict := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", conflictingBody, "local-trigger:42", api.Config.BearerToken)
+	conflict := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", conflictingBody, "local-trigger:42", api.Config.BearerToken)
 	if conflict.Code != http.StatusConflict || len(repository.runs) != 1 || len(repository.keys) != 1 || len(repository.events[run.RunID]) != 0 {
 		t.Fatalf("changed artifact reused key: status=%d body=%s runs=%v", conflict.Code, conflict.Body.String(), repository.runs)
 	}
@@ -236,13 +236,13 @@ func TestLocalDevelopmentCancellationChecksRevisionAndReplaysOriginalTimestamp(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewTestGenerationDevelopmentHandler(api)
-	start := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", fmt.Sprintf(`{"input_artifact_digest":%q}`, ref.Digest), "local-cancel-start", api.Config.BearerToken)
-	var started TestGenerationDevelopmentResponse
+	server := NewTestGenerationHandler(api)
+	start := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", fmt.Sprintf(`{"input_artifact_digest":%q}`, ref.Digest), "local-cancel-start", api.Config.BearerToken)
+	var started TestGenerationResponse
 	if err := json.Unmarshal(start.Body.Bytes(), &started); err != nil || start.Code != http.StatusCreated {
 		t.Fatalf("start = %d, %s, %v", start.Code, start.Body.String(), err)
 	}
-	path := "/development/test-generation-runs/" + started.Run.RunID + "/cancel"
+	path := "/test-generation-runs/" + started.Run.RunID + "/cancel"
 	stale := testGenerationRequest(server, http.MethodPost, path, `{"expected_revision":2}`, "stale-cancel", api.Config.BearerToken)
 	if stale.Code != http.StatusConflict || len(repository.events[started.Run.RunID]) != 0 {
 		t.Fatalf("stale cancellation changed state: %d, %s", stale.Code, stale.Body.String())
@@ -253,7 +253,7 @@ func TestLocalDevelopmentCancellationChecksRevisionAndReplaysOriginalTimestamp(t
 	}
 	now = now.Add(time.Minute)
 	requested := testGenerationRequest(server, http.MethodPost, path, `{"expected_revision":1}`, "local-cancel", api.Config.BearerToken)
-	var cancelled TestGenerationDevelopmentResponse
+	var cancelled TestGenerationResponse
 	if err := json.Unmarshal(requested.Body.Bytes(), &cancelled); err != nil || requested.Code != http.StatusAccepted {
 		t.Fatalf("cancel request = %d, %s, %v", requested.Code, requested.Body.String(), err)
 	}
@@ -262,7 +262,7 @@ func TestLocalDevelopmentCancellationChecksRevisionAndReplaysOriginalTimestamp(t
 	}
 	now = now.Add(24 * time.Hour)
 	replayed := testGenerationRequest(server, http.MethodPost, path, `{"expected_revision":1}`, "local-cancel", api.Config.BearerToken)
-	var replayedBody TestGenerationDevelopmentResponse
+	var replayedBody TestGenerationResponse
 	if err := json.Unmarshal(replayed.Body.Bytes(), &replayedBody); err != nil || replayed.Code != http.StatusAccepted || !reflect.DeepEqual(replayedBody, cancelled) || len(repository.events[started.Run.RunID]) != 1 {
 		t.Fatalf("same-key old-revision cancellation was not idempotent across clock advance: %d, %s, %v", replayed.Code, replayed.Body.String(), err)
 	}
@@ -280,7 +280,7 @@ func TestLocalDevelopmentCancellationChecksRevisionAndReplaysOriginalTimestamp(t
 	}
 	now = now.Add(time.Hour)
 	terminalReplay := testGenerationRequest(server, http.MethodPost, path, `{"expected_revision":1}`, "local-cancel", api.Config.BearerToken)
-	var afterTerminal TestGenerationDevelopmentResponse
+	var afterTerminal TestGenerationResponse
 	if err := json.Unmarshal(terminalReplay.Body.Bytes(), &afterTerminal); err != nil || terminalReplay.Code != http.StatusAccepted || !reflect.DeepEqual(afterTerminal.Run, terminal) || len(repository.events[started.Run.RunID]) != 2 {
 		t.Fatalf("cancel replay after termination: %d %s %v", terminalReplay.Code, terminalReplay.Body.String(), err)
 	}
@@ -301,7 +301,7 @@ func TestLocalDevelopmentCancellationRequiresAuthenticationRevisionAndKey(t *tes
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			api, repository, _ := newLocalDevelopmentTestAPI(t)
-			response := testGenerationRequest(NewTestGenerationDevelopmentHandler(api), http.MethodPost, "/development/test-generation-runs/missing-run/cancel", test.body, test.key, test.token)
+			response := testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs/missing-run/cancel", test.body, test.key, test.token)
 			if response.Code != test.status || len(repository.runs) != 0 || len(repository.events) != 0 {
 				t.Fatalf("invalid cancellation = %d, %s, state=%v", response.Code, response.Body.String(), repository.runs)
 			}
@@ -315,26 +315,26 @@ func TestLocalCancellationRejectsInactiveProfileWithoutQueuingWork(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewTestGenerationDevelopmentHandler(api)
-	created := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs", fmt.Sprintf(`{"input_artifact_digest":%q}`, ref.Digest), "profile-bound-run", api.Config.BearerToken)
-	var body TestGenerationDevelopmentResponse
+	server := NewTestGenerationHandler(api)
+	created := testGenerationRequest(server, http.MethodPost, "/test-generation-runs", fmt.Sprintf(`{"input_artifact_digest":%q}`, ref.Digest), "profile-bound-run", api.Config.BearerToken)
+	var body TestGenerationResponse
 	if err := json.Unmarshal(created.Body.Bytes(), &body); err != nil || created.Code != http.StatusCreated {
 		t.Fatalf("create: %s %v", created.Body.String(), err)
 	}
 	api.Config.ProfileDigest = "sha256:" + strings.Repeat("a", 64)
-	response := testGenerationRequest(server, http.MethodPost, "/development/test-generation-runs/"+body.Run.RunID+"/cancel", `{"expected_revision":1}`, "inactive-profile-cancel", api.Config.BearerToken)
+	response := testGenerationRequest(server, http.MethodPost, "/test-generation-runs/"+body.Run.RunID+"/cancel", `{"expected_revision":1}`, "inactive-profile-cancel", api.Config.BearerToken)
 	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "run_profile_not_active") || len(repository.events[body.Run.RunID]) != 0 {
 		t.Fatalf("inactive-profile cancellation: %d %s", response.Code, response.Body.String())
 	}
 }
 
 func TestLegacyDevelopmentHandlerDoesNotRegisterLocalArtifactOrCancellationRoutes(t *testing.T) {
-	api, repository := newTestGenerationDevelopmentAPI()
-	server := NewTestGenerationDevelopmentHandler(api)
+	api, repository := newTestGenerationAPI()
+	server := NewTestGenerationHandler(api)
 	for _, route := range []struct{ method, path, body string }{
-		{http.MethodPost, "/development/test-artifacts", localTestArtifactJSON},
-		{http.MethodGet, "/development/artifacts/sha256:" + strings.Repeat("a", 64), ""},
-		{http.MethodPost, "/development/test-generation-runs/legacy-run/cancel", `{"expected_revision":1}`},
+		{http.MethodPost, "/test-artifacts", localTestArtifactJSON},
+		{http.MethodGet, "/artifacts/sha256:" + strings.Repeat("a", 64), ""},
+		{http.MethodPost, "/test-generation-runs/legacy-run/cancel", `{"expected_revision":1}`},
 	} {
 		response := testGenerationRequest(server, route.method, route.path, route.body, "legacy-key", api.Config.BearerToken)
 		if response.Code != http.StatusNotFound {
@@ -346,9 +346,9 @@ func TestLegacyDevelopmentHandlerDoesNotRegisterLocalArtifactOrCancellationRoute
 	}
 }
 
-func newLocalDevelopmentTestAPI(t *testing.T) (*TestGenerationDevelopmentAPI, *memoryTestGenerationRepository, *artifact.FileStore) {
+func newLocalDevelopmentTestAPI(t *testing.T) (*TestGenerationAPI, *memoryTestGenerationRepository, *artifact.FileStore) {
 	t.Helper()
-	api, repository := newTestGenerationDevelopmentAPI()
+	api, repository := newTestGenerationAPI()
 	store, err := artifact.NewFileStore(t.TempDir(), 2<<20)
 	if err != nil {
 		t.Fatal(err)

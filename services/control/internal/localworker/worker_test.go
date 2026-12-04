@@ -113,17 +113,17 @@ func TestUnitProfileNetworkModeIsExplicitAndDigestBound(t *testing.T) {
 	}
 }
 
-func TestUnitProfileRejectsBroadMavenGoal(t *testing.T) {
+func TestUnitProfileRejectsMalformedMavenGoal(t *testing.T) {
 	raw, err := os.ReadFile(unitProfilePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed := strings.Replace(string(raw), `"package": ["clean", "test"]`, `"package": ["clean", "package"]`, 1)
+	changed := strings.Replace(string(raw), `"package": ["clean", "test"]`, `"package": ["clean", "bad\nargument"]`, 1)
 	if changed == string(raw) {
 		t.Fatal("test did not mutate the unit profile's package goal")
 	}
 	if _, err := DecodeProfile([]byte(changed)); err == nil {
-		t.Fatal("unit-only profile accepted the broad package goal")
+		t.Fatal("unit-only profile accepted a malformed Maven argument")
 	}
 }
 
@@ -164,6 +164,30 @@ func pairProfile(t *testing.T) Profile {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestProfilePinsRepositoryAndTestInventoryAsData(t *testing.T) {
+	p := pairProfile(t)
+	p.ID = "java17-maven-other-target"
+	p.RepositoryURL = "https://git.example.test/ledger-service.git"
+	p.Commit = strings.Repeat("c", 40)
+	p.Subdirectory = "services/ledger"
+	p.ExecutionPair = &ExecutionPair{BaseCommit: p.Commit, CandidateCommit: strings.Repeat("d", 40)}
+	p.BaselineTests = map[string][]string{"org.example.ledger.LedgerServiceTest": {"preservesSequence", "rejectsInvalidEntry"}}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeProfile(raw)
+	if err != nil {
+		t.Fatalf("profile rejected an independent repository, revision pair, or test inventory: %v", err)
+	}
+	if decoded.RepositoryURL != p.RepositoryURL || decoded.Commit != p.Commit || decoded.Subdirectory != p.Subdirectory || !slices.Equal(decoded.ExpectedTestIDs(), []string{
+		"org.example.ledger.LedgerServiceTest#preservesSequence",
+		"org.example.ledger.LedgerServiceTest#rejectsInvalidEntry",
+	}) {
+		t.Fatalf("profile pins did not survive decoding: %#v", decoded)
+	}
 }
 
 func pairFixture(t *testing.T) (*Worker, testgenflow.WorkRequest, *memoryStore) {
@@ -225,6 +249,33 @@ func TestPairProfilePinsTwoImmutableSubjects(t *testing.T) {
 	}
 }
 
+func TestVersion110ProfilePinsAdapterAndReviewedPair(t *testing.T) {
+	path := "../../../../workers/java17-maven/profile-quality-credit-check-online.json"
+	p, err := LoadProfile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Version != "1.0.10" || p.GenerationAdapter != JavaJUnitGenerationAdapter || p.Commit != "01a18a1b40e151ffcc1d7bef86bf335f87999750" ||
+		p.ExecutionPair == nil || p.ExecutionPair.BaseCommit != p.Commit || p.ExecutionPair.CandidateCommit != SourceCommit {
+		t.Fatalf("quality profile pins the wrong behavioral pair: %#v", p)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := bytes.Replace(raw, []byte(p.Commit), []byte("not-a-git-commit"), 2)
+	if _, err := DecodeProfile(bad); err == nil {
+		t.Fatal("invalid pinned base commit was accepted")
+	}
+}
+
+func TestQualityPairProfileDeclaresGenerationAdapter(t *testing.T) {
+	p, err := LoadProfile("../../../../workers/java17-maven/profile-quality-pair-online.json")
+	if err != nil || p.Version != "1.0.10" || p.GenerationAdapter != JavaJUnitGenerationAdapter || p.ExecutionPair == nil {
+		t.Fatalf("quality pair profile cannot select generation adapter: %#v, %v", p, err)
+	}
+}
+
 func TestCVEPairProfilePinsForkRepositoryAndFixCandidate(t *testing.T) {
 	p, err := LoadProfile(cvePairProfilePath)
 	if err != nil {
@@ -262,44 +313,32 @@ func TestCVEPairProfilePinsForkRepositoryAndFixCandidate(t *testing.T) {
 	}
 }
 
-func TestCVEPairProfilePinsForkRepositoryAndFixCandidateLegacy(t *testing.T) {
+func TestPairProfileAcceptsIndependentRepositoryAndRejectsUnsafeURLs(t *testing.T) {
 	raw, err := os.ReadFile(pairProfilePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fork := bytes.Replace(raw,
-		[]byte(`"version": "1.0.7"`),
-		[]byte(`"version": "1.0.8"`), 1)
-	fork = bytes.Replace(fork,
+	independent := bytes.Replace(raw,
 		[]byte(`"repository_url": "https://github.com/lzspangler/spring-boot-example-application"`),
-		[]byte(`"repository_url": "https://github.com/example/spring-boot-example-application"`), 1)
-	fork = bytes.Replace(fork,
-		[]byte(pairCandidateCommit),
-		[]byte("518440bd30e5a2b5760861e7709e83963461fe8f"), 1)
-	p, err := DecodeProfile(fork)
+		[]byte(`"repository_url": "https://github.com/example/ledger-service"`), 1)
+	p, err := DecodeProfile(independent)
 	if err != nil {
-		t.Fatalf("CVE fix pair profile rejected: %v", err)
+		t.Fatalf("profile rejected an independent HTTPS repository: %v", err)
 	}
-	if p.Version != "1.0.8" || p.RepositoryURL != "https://github.com/example/spring-boot-example-application" || p.ExecutionPair.CandidateCommit != "518440bd30e5a2b5760861e7709e83963461fe8f" {
-		t.Fatalf("CVE fix pair profile did not retain its pins: %#v", p)
+	if p.Version != "1.0.7" || p.RepositoryURL != "https://github.com/example/ledger-service" || p.ExecutionPair.CandidateCommit != pairCandidateCommit {
+		t.Fatalf("profile did not retain the configured repository and pair: %#v", p)
 	}
 	for name, mutate := range map[string]func([]byte) []byte{
-		"fork url on old version": func(b []byte) []byte {
-			return bytes.Replace(b, []byte(`"version": "1.0.8"`), []byte(`"version": "1.0.7"`), 1)
-		},
-		"fork url without pair": func(b []byte) []byte {
-			return bytes.Replace(b, []byte(`"test_network_mode": "online",`), []byte(`"test_network_mode": "online", "execution_pair": null,`), 1)
-		},
 		"credential url": func(b []byte) []byte {
-			return bytes.Replace(b, []byte(`https://github.com/example/spring-boot-example-application`), []byte(`https://token@github.com/example/spring-boot-example-application`), 1)
+			return bytes.Replace(b, []byte(`https://github.com/example/ledger-service`), []byte(`https://token@github.com/example/ledger-service`), 1)
 		},
 		"non https url": func(b []byte) []byte {
-			return bytes.Replace(b, []byte(`https://github.com/example/spring-boot-example-application`), []byte(`http://github.com/example/spring-boot-example-application`), 1)
+			return bytes.Replace(b, []byte(`https://github.com/example/ledger-service`), []byte(`http://github.com/example/ledger-service`), 1)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := DecodeProfile(mutate(fork)); err == nil {
-				t.Fatal("CVE fix pair profile accepted an invalid fork or version combination")
+			if _, err := DecodeProfile(mutate(independent)); err == nil {
+				t.Fatal("profile accepted a credential-bearing or non-HTTPS remote")
 			}
 		})
 	}
@@ -486,7 +525,7 @@ func TestPairFocusedExecutionRecordsBothSubjects(t *testing.T) {
 		statusBySubject: map[string]string{"base": "1\n"},
 	}
 	w.exec = f.run
-	result, err := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+	result, err := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhaseFocusedTests})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +626,7 @@ func TestPairCandidateFailureFailsThePhase(t *testing.T) {
 		statusBySubject: map[string]string{"candidate": "1\n"},
 	}
 	w.exec = f.run
-	result, err := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+	result, err := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhaseFocusedTests})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +739,7 @@ func TestOCIUnitProfileRunsExactBaseline(t *testing.T) {
 			t.Logf("cleanup: %v", err)
 		}
 	}()
-	result, err := w.RunMaven(ctx, testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhasePackage})
+	result, err := w.RunExecution(ctx, testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhasePackage})
 	if err != nil {
 		t.Fatalf("baseline operation: %v", err)
 	}
@@ -1291,7 +1330,7 @@ func TestForgedExitMarkerFailsClosedAgainstRuntimeExit(t *testing.T) {
 		f := &fakeEngine{t: t, files: files}
 		f.runtimeExit = &runtime
 		w.exec = f.run
-		result, err := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+		result, err := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhaseFocusedTests})
 		if err == nil || result.Succeeded {
 			t.Fatalf("forged completion marker accepted at runtime exit %d: %+v err=%v", runtime, result, err)
 		}
@@ -1300,7 +1339,7 @@ func TestForgedExitMarkerFailsClosedAgainstRuntimeExit(t *testing.T) {
 			t.Fatalf("forged marker must fail closed as an unknown outcome, got: %v", err)
 		}
 		r.ReconcileOnly = true
-		replayed, replayErr := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: testgenflow.MavenPhaseFocusedTests})
+		replayed, replayErr := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhaseFocusedTests})
 		if replayErr == nil || replayed.Succeeded {
 			t.Fatalf("reconciliation accepted forged marker at runtime exit %d: %+v err=%v", runtime, replayed, replayErr)
 		}
@@ -1308,28 +1347,28 @@ func TestForgedExitMarkerFailsClosedAgainstRuntimeExit(t *testing.T) {
 	}
 }
 
-func TestMavenPhasesRequireExactIndependentInventory(t *testing.T) {
+func TestExecutionPhasesRequireExactIndependentInventory(t *testing.T) {
 	for _, tc := range []struct {
 		name                                 string
-		phase                                testgenflow.MavenPhase
+		phase                                testgenflow.ExecutionPhase
 		missing, skipped, failed, unexpected bool
 		exit                                 int
 		want                                 bool
 	}{
-		{name: "baseline125", phase: testgenflow.MavenPhasePackage, want: true},
-		{name: "baselineMissing", phase: testgenflow.MavenPhasePackage, missing: true},
-		{name: "baselineSkipped", phase: testgenflow.MavenPhasePackage, skipped: true},
-		{name: "baselineFailed", phase: testgenflow.MavenPhasePackage, failed: true},
-		{name: "baselineExit", phase: testgenflow.MavenPhasePackage, exit: 1},
-		{name: "focusedArtifact", phase: testgenflow.MavenPhaseFocusedTests, want: true},
-		{name: "focusedStale", phase: testgenflow.MavenPhaseFocusedTests, unexpected: true},
-		{name: "verify126", phase: testgenflow.MavenPhaseFinalVerify, want: true},
-		{name: "verifyMissingArtifact", phase: testgenflow.MavenPhaseFinalVerify, missing: true},
+		{name: "baseline125", phase: testgenflow.ExecutionPhasePackage, want: true},
+		{name: "baselineMissing", phase: testgenflow.ExecutionPhasePackage, missing: true},
+		{name: "baselineSkipped", phase: testgenflow.ExecutionPhasePackage, skipped: true},
+		{name: "baselineFailed", phase: testgenflow.ExecutionPhasePackage, failed: true},
+		{name: "baselineExit", phase: testgenflow.ExecutionPhasePackage, exit: 1},
+		{name: "focusedArtifact", phase: testgenflow.ExecutionPhaseFocusedTests, want: true},
+		{name: "focusedStale", phase: testgenflow.ExecutionPhaseFocusedTests, unexpected: true},
+		{name: "verify126", phase: testgenflow.ExecutionPhaseFinalVerify, want: true},
+		{name: "verifyMissingArtifact", phase: testgenflow.ExecutionPhaseFinalVerify, missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, r, store := fixture(t)
 			expected := w.profile.ExpectedTestIDs()
-			if tc.phase != testgenflow.MavenPhasePackage {
+			if tc.phase != testgenflow.ExecutionPhasePackage {
 				raw := []byte(unitTestArtifact)
 				ref, err := store.Put(context.Background(), raw)
 				if err != nil {
@@ -1347,7 +1386,7 @@ func TestMavenPhasesRequireExactIndependentInventory(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if tc.phase == testgenflow.MavenPhaseFocusedTests {
+				if tc.phase == testgenflow.ExecutionPhaseFocusedTests {
 					expected = a.ExpectedTestIDs
 				} else {
 					expected = append(expected, a.ExpectedTestIDs...)
@@ -1384,7 +1423,7 @@ func TestMavenPhasesRequireExactIndependentInventory(t *testing.T) {
 			if tc.exit != 0 {
 				f.status = "1\n"
 			}
-			result, err := w.RunMaven(context.Background(), testgenflow.MavenWorkRequest{WorkRequest: r, Phase: tc.phase})
+			result, err := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: tc.phase})
 			if err != nil {
 				t.Fatal(err)
 			}

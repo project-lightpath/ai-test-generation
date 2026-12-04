@@ -1,13 +1,41 @@
 {
   "contract": "atg.quality",
   "version": "1.0",
-  "quality_id": "quality-001",
+  "quality_id": "quality-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "run_id": "run-001",
+  "pair_id": "pair-001",
+  "generation_id": "generation-001",
+  "plan_id": "plan-001",
+  "plan_revision": 3,
+  "evaluated_revision": 8,
+  "decision_revision": 9,
+  "base_task_revision": 5,
+  "candidate_task_revision": 6,
+  "comparison_mode": "differential",
   "evaluated_at": "2026-11-03T17:05:00Z",
-  "execution_refs": ["execution-base-001", "execution-candidate-001"],
-  "checks": [
-    {"name": "differential-regression", "status": "pass", "evidence_refs": ["evidence-001"]}
+  "gate_version": "1.0.0",
+  "policy_id": "quality-policy-001",
+  "policy_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "input_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "input_refs": [
+    {"artifact_id":"plan-001","media_type":"application/vnd.atg.plan+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+    {"artifact_id":"generation-manifest-001","media_type":"application/vnd.atg.generation+json","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+    {"artifact_id":"tests-001","media_type":"application/vnd.atg.materialized-tests+json","digest":"sha256:3333333333333333333333333333333333333333333333333333333333333333"},
+    {"artifact_id":"baseline-tests-001","media_type":"application/vnd.atg.base-files+json","digest":"sha256:4444444444444444444444444444444444444444444444444444444444444444"},
+    {"artifact_id":"execution-base-001","media_type":"application/vnd.atg.execution-result+json","digest":"sha256:5555555555555555555555555555555555555555555555555555555555555555"},
+    {"artifact_id":"execution-candidate-001","media_type":"application/vnd.atg.execution-result+json","digest":"sha256:6666666666666666666666666666666666666666666666666666666666666666"}
   ],
-  "outcome": "validated",
+  "execution_refs": ["execution-base-001", "execution-candidate-001"],
+  "generation_worker": {"kind": "generation-worker", "id": "worker-001", "version": "0.8.0", "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+  "analyzer": {"kind": "quality-analyzer", "id": "java-source", "version": "1.0.0", "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+  "checks": [
+    {"name": "evidence-completeness", "status": "pass", "evidence_refs": ["evidence-quality-base-001", "evidence-quality-candidate-001"]},
+    {"name": "pair-binding", "status": "pass", "evidence_refs": ["evidence-quality-pair-001"]},
+    {"name": "plan-coverage", "status": "pass", "evidence_refs": ["evidence-quality-plan-001"]},
+    {"name": "generated-test-quality", "status": "pass", "evidence_refs": ["evidence-quality-tests-001"]},
+    {"name": "execution-manifest", "status": "pass", "evidence_refs": ["evidence-quality-base-001", "evidence-quality-candidate-001"]},
+    {"name": "differential-oracle", "status": "pass", "evidence_refs": ["evidence-quality-base-001", "evidence-quality-candidate-001"]}
+  ],
+  "outcome": "fixed_behavior",
   "limitations": []
 }

@@ -24,6 +24,7 @@ type Config struct {
 type Worker struct {
 	mu             sync.Mutex
 	exec           runner
+	engine         string
 	image, imageID string
 	profile        Profile
 	store          artifact.Store
@@ -69,7 +70,7 @@ func New(c Config) (*Worker, error) {
 	if c.Image == "" {
 		c.Image = DefaultImage
 	}
-	return &Worker{exec: engineRunner(c.Engine), image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1)}, nil
+	return &Worker{exec: engineRunner(c.Engine), engine: c.Engine, image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func digestJSON(v any) string { raw, _ := json.Marshal(v); return artifact.Digest(raw) }
@@ -115,19 +116,19 @@ func (e *evidenceFailure) Error() string            { return e.failure.Error() }
 func (e *evidenceFailure) Unwrap() error            { return e.failure }
 func (e *evidenceFailure) RetainedEvidence() string { return e.ref }
 
-func (w *Worker) RunMaven(ctx context.Context, r testgenflow.MavenWorkRequest) (testgenflow.MavenResult, error) {
+func (w *Worker) RunExecution(ctx context.Context, r testgenflow.ExecutionRequest) (testgenflow.ExecutionResult, error) {
 	var a TestArtifact
-	if !slices.Contains([]testgenflow.MavenPhase{testgenflow.MavenPhasePackage, testgenflow.MavenPhaseFocusedTests, testgenflow.MavenPhaseFinalVerify}, r.Phase) {
-		return testgenflow.MavenResult{}, fmt.Errorf("unsupported Maven phase")
+	if !slices.Contains([]testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}, r.Phase) {
+		return testgenflow.ExecutionResult{}, fmt.Errorf("unsupported Maven phase")
 	}
-	if r.Phase != testgenflow.MavenPhasePackage {
+	if r.Phase != testgenflow.ExecutionPhasePackage {
 		var err error
 		a, err = w.admitted(ctx, r.WorkRequest)
 		if err != nil {
-			return testgenflow.MavenResult{}, err
+			return testgenflow.ExecutionResult{}, err
 		}
 	}
-	if w.profile.ExecutionPair != nil && (r.Phase == testgenflow.MavenPhaseFocusedTests || r.Phase == testgenflow.MavenPhaseFinalVerify) {
+	if w.profile.ExecutionPair != nil && (r.Phase == testgenflow.ExecutionPhaseFocusedTests || r.Phase == testgenflow.ExecutionPhaseFinalVerify) {
 		return w.operationPair(ctx, r, string(r.Phase), a)
 	}
 	return w.operation(ctx, r.WorkRequest, string(r.Phase), a, w.profile.primarySubject())
@@ -145,13 +146,13 @@ type PairEvidence = testgenflow.PairEvidence
 // subjects. The phase succeeds when the candidate subject succeeds; the base
 // outcome is recorded either way so a base-failure/candidate-success pair is a
 // successful differential observation rather than a repair trigger.
-func (w *Worker) operationPair(ctx context.Context, r testgenflow.MavenWorkRequest, phase string, a TestArtifact) (testgenflow.MavenResult, error) {
+func (w *Worker) operationPair(ctx context.Context, r testgenflow.ExecutionRequest, phase string, a TestArtifact) (testgenflow.ExecutionResult, error) {
 	subjects := w.profile.executionSubjects()
 	outcomes := make([]SubjectOutcome, 0, len(subjects))
 	for _, subject := range subjects {
 		result, err := w.operation(ctx, r.WorkRequest, phase, a, subject)
 		if err != nil {
-			return testgenflow.MavenResult{}, err
+			return testgenflow.ExecutionResult{}, err
 		}
 		outcomes = append(outcomes, SubjectOutcome{Subject: subject.name, Commit: subject.commit, Succeeded: result.Succeeded, EvidenceRef: result.EvidenceRef, Diagnostic: result.Diagnostic})
 	}
@@ -165,35 +166,35 @@ func (w *Worker) operationPair(ctx context.Context, r testgenflow.MavenWorkReque
 	}
 	content, err := json.Marshal(document)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	ref, err := w.put(ctx, content)
 	if err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
-	return testgenflow.MavenResult{Succeeded: document.Succeeded, EvidenceRef: ref, Diagnostic: document.Diagnostic}, nil
+	return testgenflow.ExecutionResult{Succeeded: document.Succeeded, EvidenceRef: ref, Diagnostic: document.Diagnostic}, nil
 }
 
-func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase string, a TestArtifact, subject executionSubject) (testgenflow.MavenResult, error) {
+func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase string, a TestArtifact, subject executionSubject) (testgenflow.ExecutionResult, error) {
 	// Serialize workload memory, not health checks or cancellation. Acquisition
 	// observes cancellation instead of waiting indefinitely on a mutex.
 	select {
 	case w.operationGate <- struct{}{}:
 		defer func() { <-w.operationGate }()
 	case <-ctx.Done():
-		return testgenflow.MavenResult{}, ctx.Err()
+		return testgenflow.ExecutionResult{}, ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	if err := w.validateRequest(r); err != nil {
-		return testgenflow.MavenResult{}, err
+		return testgenflow.ExecutionResult{}, err
 	}
 	w.mu.Lock()
 	imageID := w.imageID
 	w.mu.Unlock()
 	if imageID == "" {
-		return testgenflow.MavenResult{}, fmt.Errorf("worker Ready must succeed before operations")
+		return testgenflow.ExecutionResult{}, fmt.Errorf("worker Ready must succeed before operations")
 	}
 	input := digestJSON(struct {
 		Request                                testgenflow.WorkRequest
@@ -202,11 +203,11 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 	name := containerName(r.IdempotencyKey + subjectContainerSuffix(subject.name))
 	state, exists, err := w.inspect(ctx, name)
 	if err != nil {
-		return testgenflow.MavenResult{}, unknown("worker inspection failed", err)
+		return testgenflow.ExecutionResult{}, unknown("worker inspection failed", err)
 	}
 	if !exists {
 		if r.ReconcileOnly {
-			return testgenflow.MavenResult{}, unknown("journaled worker is missing; refusing to recreate", nil)
+			return testgenflow.ExecutionResult{}, unknown("journaled worker is missing; refusing to recreate", nil)
 		}
 		selector := w.profile.testSelector(phase, a)
 		args := append([]string{"create"}, w.sandboxArgs(name, runLabel(r.RunID), input, "bridge", w.profile.DeadlineSeconds+w.profile.RetentionSeconds)...)
@@ -217,22 +218,22 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 		_, createErr := w.exec(ctx, nil, 4096, args...)
 		state, exists, err = w.inspect(ctx, name)
 		if err != nil || !exists {
-			return testgenflow.MavenResult{}, unknown("worker creation acknowledgement is unknown", errorsJoin(createErr, err))
+			return testgenflow.ExecutionResult{}, unknown("worker creation acknowledgement is unknown", errorsJoin(createErr, err))
 		}
 	}
 	if state.Config.Labels["io.lightpath.atg.worker"] != w.profile.WorkerRecipe || state.Config.Labels["io.lightpath.atg.run"] != runLabel(r.RunID) || state.Config.Labels["io.lightpath.atg.input"] != input || state.Config.Labels["io.lightpath.atg.subject"] != subject.name || state.Image != imageID {
-		return testgenflow.MavenResult{}, unknown("named worker input or image identity conflict", nil)
+		return testgenflow.ExecutionResult{}, unknown("named worker input or image identity conflict", nil)
 	}
 	if state.State.Status == "created" || state.State.Status == "configured" {
 		_, startErr := w.exec(ctx, nil, 4096, "start", state.ID)
 		state, exists, err = w.inspect(ctx, state.ID)
 		if err != nil || !exists || (!state.State.Running && state.State.Status != "exited") {
-			return testgenflow.MavenResult{}, unknown("worker start acknowledgement is unknown", errorsJoin(startErr, err))
+			return testgenflow.ExecutionResult{}, unknown("worker start acknowledgement is unknown", errorsJoin(startErr, err))
 		}
 	}
 	deadline := state.State.StartedAt.Add(time.Duration(w.profile.DeadlineSeconds) * time.Second)
 	if state.State.StartedAt.IsZero() {
-		return testgenflow.MavenResult{}, unknown("worker start time missing", nil)
+		return testgenflow.ExecutionResult{}, unknown("worker start time missing", nil)
 	}
 	timer := time.NewTicker(250 * time.Millisecond)
 	defer timer.Stop()
@@ -242,38 +243,38 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 		}
 		status, statusErr := w.exec(ctx, nil, 128, "exec", state.ID, "/bin/bash", "/opt/atg/worker.sh", "status")
 		if statusErr != nil {
-			return testgenflow.MavenResult{}, unknown("worker observation failed", statusErr)
+			return testgenflow.ExecutionResult{}, unknown("worker observation failed", statusErr)
 		}
 		value := strings.TrimSpace(string(status))
 		if code, parseErr := strconv.Atoi(value); parseErr == nil {
 			result, evidenceErr := w.collect(ctx, state, input, phase, code, a, r.TestArtifactDigest, false, subject)
 			if evidenceErr != nil {
-				return testgenflow.MavenResult{}, unknown("completed worker evidence retention failed", evidenceErr)
+				return testgenflow.ExecutionResult{}, unknown("completed worker evidence retention failed", evidenceErr)
 			}
 			if err := w.seal(ctx, state.ID, result.EvidenceRef, false); err != nil {
-				return testgenflow.MavenResult{}, unknown("evidence retained but worker completion acknowledgement lost", err)
+				return testgenflow.ExecutionResult{}, unknown("evidence retained but worker completion acknowledgement lost", err)
 			}
 			return result, nil
 		}
 		if value != "pending" && value != "input" {
-			return testgenflow.MavenResult{}, unknown("invalid worker protocol status", nil)
+			return testgenflow.ExecutionResult{}, unknown("invalid worker protocol status", nil)
 		}
 		if value == "input" && len(a.Files) > 0 {
 			if _, err = w.exec(ctx, a.archive(), MaxTestArtifactBytes, "exec", "-i", state.ID, "/bin/bash", "/opt/atg/worker.sh", "admit", r.TestArtifactDigest); err != nil {
-				return testgenflow.MavenResult{}, unknown("artifact admission failed or acknowledgement lost", err)
+				return testgenflow.ExecutionResult{}, unknown("artifact admission failed or acknowledgement lost", err)
 			}
 		}
 		if time.Now().After(deadline) {
-			return testgenflow.MavenResult{}, unknown("worker operation deadline exceeded", w.cancelContainer(ctx, state, input))
+			return testgenflow.ExecutionResult{}, unknown("worker operation deadline exceeded", w.cancelContainer(ctx, state, input))
 		}
 		select {
 		case <-ctx.Done():
-			return testgenflow.MavenResult{}, ctx.Err()
+			return testgenflow.ExecutionResult{}, ctx.Err()
 		case <-timer.C:
 		}
 		state, exists, err = w.inspect(ctx, state.ID)
 		if err != nil || !exists {
-			return testgenflow.MavenResult{}, unknown("worker disappeared while observing", err)
+			return testgenflow.ExecutionResult{}, unknown("worker disappeared while observing", err)
 		}
 	}
 }

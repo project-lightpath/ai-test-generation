@@ -1,0 +1,18 @@
+{
+  "contract": "atg.evidence",
+  "version": "1.0",
+  "evidence_id": "evidence-quality-plan-001",
+  "category": "review",
+  "subject": {"kind": "atg-plan", "id": "plan-001", "version": "3"},
+  "source": {
+    "identity": {"kind": "atg-plan-artifact", "id": "plan-001"},
+    "locator": "https://artifacts.example.invalid/plan-001",
+    "retrieved_at": "2026-11-03T17:05:00Z",
+    "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "observed_at": "2026-11-03T17:05:00Z",
+  "content_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "claims": ["Approved objective coverage and test associations were evaluated."],
+  "artifacts": [{"artifact_id":"plan-001","media_type":"application/vnd.atg.plan+json","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}],
+  "limitations": []
+}

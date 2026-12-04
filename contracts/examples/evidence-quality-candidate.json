@@ -1,0 +1,18 @@
+{
+  "contract": "atg.evidence",
+  "version": "1.0",
+  "evidence_id": "evidence-quality-candidate-001",
+  "category": "execution",
+  "subject": {"kind": "git-tree", "id": "candidate-tree"},
+  "source": {
+    "identity": {"kind": "atg-execution", "id": "execution-candidate-001"},
+    "locator": "https://artifacts.example.invalid/execution-candidate-001",
+    "retrieved_at": "2026-11-03T17:05:00Z",
+    "content_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "observed_at": "2026-11-03T17:05:00Z",
+  "content_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+  "claims": ["The same expected test was collected and passed on the candidate subject."],
+  "artifacts": [{"artifact_id":"execution-candidate-001","media_type":"application/vnd.atg.execution-result+json","digest":"sha256:6666666666666666666666666666666666666666666666666666666666666666"}],
+  "limitations": []
+}

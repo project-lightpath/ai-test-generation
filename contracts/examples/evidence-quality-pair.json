@@ -1,0 +1,18 @@
+{
+  "contract": "atg.evidence",
+  "version": "1.0",
+  "evidence_id": "evidence-quality-pair-001",
+  "category": "execution",
+  "subject": {"kind": "atg-execution-pair", "id": "pair-001"},
+  "source": {
+    "identity": {"kind": "atg-quality-gate", "id": "quality-gate-1.0.0"},
+    "locator": "https://artifacts.example.invalid/pair-001",
+    "retrieved_at": "2026-11-03T17:05:00Z",
+    "content_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "observed_at": "2026-11-03T17:05:00Z",
+  "content_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+  "claims": ["Base and candidate results share the approved generation, profile, test artifact, and run revision."],
+  "artifacts": [],
+  "limitations": []
+}

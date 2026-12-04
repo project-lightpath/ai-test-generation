@@ -34,7 +34,15 @@ resolver must produce matching approved task specifications. Authentication,
 authorization, resolution, and audit are required ports, and unconfigured
 operations return 503. The executable deliberately wires none of these adapters
 until their production implementations are selected. PostgreSQL integration tests
-run when `ATG_TEST_DATABASE_URL` is set. `internal/testkit` contains only
+run when `ATG_TEST_DATABASE_URL` is set. Run all database-backed control flows,
+including the HTTP quality decision/persistence/replay path, with
+`ATG_TEST_DATABASE_URL=<disposable PostgreSQL URL> make test-integration`; the
+target fails instead of silently skipping when the variable is unset. The
+[disposable PostgreSQL recipe](../../deploy/development-harness/README.md#postgresql-integration-tests)
+includes startup, readiness, CI profile/asset settings, and cleanup. The quality
+flow uses test-only authorization and evidence adapters and seeds terminal task
+records, so it verifies the API and durable decision boundary without claiming a
+production adapter composition. `internal/testkit` contains only
 deterministic development/test substitutes; the production executable does not
 import or select them. S3-compatible storage and a concrete cluster API client
 remain open. `internal/provider/tekton` supplies provisional resource rendering,
@@ -73,8 +81,9 @@ platform are selected by these framework-neutral components.
 The validated default `local-development` mode runs an **execution-only,
 artifact-input, patch-only** flow. It does not create approvals, model results,
 pushes, or PRs. The Java 17 worker/profile live in `workers/java17-maven/`.
-The additional staged-generation code below is opt-in, default-closed, and
-offline-validated only; it does not change that default.
+The additional staged-generation path below is opt-in and default-closed.
+Separate live smoke runs have validated it; they do not change the default or
+make an arbitrary endpoint/profile ready.
 
 Required settings are `ATG_DATABASE_URL`, `ATG_ARTIFACT_ROOT`,
 `ATG_LOCAL_PROFILE`, and `ATG_DEVELOPMENT_BEARER_TOKEN` (at least 24 characters).
@@ -93,33 +102,37 @@ Existing runs remain readable, but cancellation against an inactive profile
 returns `run_profile_not_active`; restart with the original profile/image binding
 to reconcile or cancel its in-flight work.
 
-The authenticated development endpoints are:
+The authenticated test-generation endpoints are:
 
-- `POST /development/test-artifacts`: validate and retain a bounded JSON artifact
-  containing new Java test files and independently supplied expected test IDs.
-- `POST /development/test-generation-runs`: admit a run with
+- `POST /test-artifacts`: validate and retain a bounded JSON artifact
+  containing new test files and independently supplied test identities; the
+  selected execution adapter owns language- and framework-specific validation.
+- `POST /test-generation-runs`: admit a run with
   `input_artifact_digest` and an `Idempotency-Key`; source/profile are server-owned.
-- `GET /development/test-generation-runs/{runID}`: persisted status and result
+- `GET /test-generation-runs/{runID}`: persisted status and result
   references, including explicit execution-only mode.
-- `GET /development/test-generation-runs/{runID}/operations`: durable nonsecret
+- `GET /test-generation-runs/{runID}/operations`: durable nonsecret
   operation identities, states, and retained-result references.
-- `POST /development/test-generation-runs/{runID}/cancel`: revision-checked
+- `POST /test-generation-runs/{runID}/cancel`: revision-checked
   cancellation with `expected_revision` and `Idempotency-Key`.
-- `POST /development/test-generation-runs/{runID}/reconcile`: revision-checked
+- `POST /test-generation-runs/{runID}/reconcile`: revision-checked
   recovery of a verified, completed Plan receipt after an unknown completion
   acknowledgement; this endpoint never starts or resubmits a model worker.
-- `GET /development/artifacts/{digest}`: bounded, digest-verified artifact bytes.
+- `GET /artifacts/{digest}`: bounded, digest-verified artifact bytes.
 
-`internal/localservice` drives configured patch-only runs using fenced PostgreSQL
-claims and a write-ahead operation journal. Worker names derive from durable
-operation keys. Restart reconciles existing workers; missing workers after an
-ambiguous submission produce `outcome_unknown`, not an automatic replacement.
+`internal/application` drives configured patch-only runs using fenced PostgreSQL
+claims and a write-ahead operation journal. The same application logic is used
+for local development; `cmd/atg-control/local.go` only composes it with local
+PostgreSQL, artifact storage, and worker dependencies. Worker names derive from
+durable operation keys. Restart reconciles existing workers; missing workers
+after an ambiguous submission produce `outcome_unknown`, not an automatic
+replacement.
 The explicit Plan-recovery path is narrower: it requires a stopped worker with a
 valid completed receipt bound to the original operation input before reopening
 the human review checkpoint. A supplied artifact is never recorded as a model
 attempt.
 
-Each source/Maven operation has a fresh bounded tmpfs checkout/cache, nonroot
+Each source/execution operation has a fresh bounded tmpfs checkout/cache, nonroot
 UID, read-only root, dropped capabilities, CPU/memory/PID/file-size/deadline
 limits, and no model/SCM/database credentials or host/socket mounts. The explicit
 development network policy permits public egress; it is not an enforced
@@ -127,9 +140,12 @@ allowlist. Maven resolves only through public Central with controlled settings.
 This is a development sandbox, not proof of adversarial-code containment.
 
 The controller retains a provisional result manifest before cleanup and a final
-manifest only after confirmed cleanup. Reports must contain the selected test
-IDs with positive counts and no missing, unexpected, failed, or skipped tests;
-exit zero alone is insufficient. Cancellation retains partial evidence and
+manifest only after confirmed cleanup. Reports must contain selected test IDs
+with positive counts and no missing, unexpected, or skipped tests. Ordinary
+execution requires passing tests; differential execution must match the approved
+per-subject oracle, including an expected assertion failure on base and pass on
+candidate. Infrastructure failure is not an expected behavior failure, and exit
+zero alone is insufficient. Cancellation retains partial evidence and
 confirms termination before the cancelled event. State and artifacts must remain
 available across controller restarts; do not delete their persistent directories
 or run database-resetting tests against the service's database.
@@ -142,24 +158,35 @@ tests require their explicit test configuration.
 
 ## Staged Generation Gate
 
+For the repeatable live run, follow the
+[control-service smoke test](../../deploy/development-harness/README.md#live-control-service-smoke-test).
+It covers provider credential setup, local service startup, black-box
+verification, and cleanup. The Go tests and pinned-SDK mock tests do not require
+live credentials.
+
 `ATG_LOCAL_INPUT_MODE=model_generation` selects controller-owned Analyze/Plan/Code
 handoffs. `ATG_ALLOW_MODEL_CALLS=true` is also required. The permission check
 precedes dependency probes, artifact creation, credential access, or database
 startup; merely selecting the mode or installing an SDK does not authorize calls.
 
 `services/generation-worker/` is an independent bounded Python worker, not a
-lifecycle controller or a dependency on the Python reference services. Its
-versioned task/result schemas are
-`contracts/v1/generation-stage-{task,result}.schema.json`. One shared
-`workers/generation/Containerfile` builds harness-specific package extras for
-local or eventual Tekton use. It requires an explicitly selected digest-pinned
-Python base. The root `.dockerignore` sends only its explicit build inputs,
-excluding local state, credentials, Git history and virtualenvs.
+lifecycle controller or a dependency on the Python reference services. The
+shared protocol delegates phase-output validation and response schemas to the
+selected adapter. The existing `contracts/v1/generation-stage-{task,result}`
+codec is Java/JUnit-specific and remains unchanged for its existing consumers;
+new codecs must use their own versioned contracts. `workers/generation/Containerfile`
+builds the worker; the execution profile selects its `generation_adapter`
+(currently `java-junit-v1`). Standalone probes require
+`ATG_GENERATION_ADAPTER=java-junit-v1`; the service passes it from the profile.
+The root `.dockerignore` sends
+only the required build inputs, excluding local state, credentials, Git history
+and virtualenvs.
 
 After separately permitted setup, model mode requires:
 
 - `ATG_GENERATION_POLICY`: nonsecret policy selecting the HTTPS OpenAI-compatible
-  endpoint/model, harness, context files and bounded request/token/output limits.
+  endpoint/model, harness, and bounded request/token/output limits. Source context
+  is discovered according to the execution profile, not model-policy file paths.
 - `ATG_GENERATION_IMAGE`: an existing local image, frozen into the policy binding.
   Readiness does not pull images or call the model.
 - `ATG_GENERATION_CREDENTIAL_FILE`: a private bounded regular nonsymlink key file.
@@ -177,7 +204,7 @@ Each phase has a durable identity and retained inputs/outputs. The run pauses as
 or restart; review metadata cannot mutate their input hashes or become model
 context. No later phase/test is dispatched before its checkpoint approval.
 
-`POST /development/test-generation-runs/{runID}/reviews` accepts
+`POST /test-generation-runs/{runID}/reviews` accepts
 `expected_revision`, `decision_id`, `checkpoint_id`, `stage`, `artifact_ref`,
 `action` (`approve`/`reject`), and nonempty `rationale`. Code approval additionally
 requires independently supplied `expected_test_ids`. The handler retains the
@@ -193,16 +220,26 @@ cleanup reconcile both worker roles; a missing ambiguous job cannot trigger a
 replacement model call. Historical failed observations remain retained.
 
 Pydantic AI 2.68.0 is installed from the Python 3.12 hash lock in the local
-generation image. SDK imports, a network-disabled mock request, `pip check`, and
-the exact rootless resource-limited worker probe pass without enabling real model
-calls. Migration
-`0005_generation_reviews.sql` is applied to the fresh disposable development
-database, and focused PostgreSQL migration/restart tests pass. The running
-service remains in artifact-input mode with `live_generation=false`.
+generation image. SDK imports, network-disabled mock requests, `pip check`, and
+the isolated worker probe can be checked without enabling real model calls.
+The [canonical runbook](../../deploy/development-harness/README.md#choose-a-test-lane)
+separates those checks from live generation, differential execution, and quality
+validation. Its [profile-driven differential workflow](../../deploy/development-harness/README.md#live-differential-execution)
+keeps application selection in the profile and objective, not the controller.
+An optional [worked example](../../deploy/development-harness/README.md#creditcheck-differential-use-case)
+records a successful 2026-12-03 EnMaaS DeepSeek run using a temporary 32,768-token
+policy, with an assertion failure on pinned base and pass on candidate. This is
+development integration evidence, not a general model-quality or availability
+guarantee. Endpoint access, budgets, review mode, and permission remain explicit
+per-run configuration. The probe's `live_integration: not_verified` describes the
+model-free probe, not the outcome of a separately verified live run.
 
-No EnMaaS request or source checkout has been made from this generation path. The
-credential-file setting, task-specific policy/context, provider request behavior,
-reasoning parameter mapping, and usage/spend budget still need explicit setup.
+Retain tasks/results, raw reports, policy/image identities, and database state
+before removing a failed run's database. See
+[troubleshooting and retention](../../deploy/development-harness/README.md#evidence-retention-and-troubleshooting)
+for safe failure categories and cleanup order. Do not infer the cause of an old
+class-only `UnexpectedModelBehavior` diagnostic or enable raw provider logging.
+
 **Live Aider remains blocked** because its hard request/token and shell/tool
 controls are unverified. Its package branch does not bypass the worker's live
 block, and readiness rejects unsupported/co-installed harness configurations.

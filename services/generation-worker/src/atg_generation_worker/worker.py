@@ -8,9 +8,10 @@ import io
 import logging
 import time
 
-from .harnesses import AiderHarness, HarnessBlocked, PydanticAIHarness, versions
+from .harnesses import AiderHarness, HarnessBlocked, HarnessFailure, PydanticAIHarness, versions
+from .output_adapter import OutputAdapter
 from .protocol import (
-    MAX_DIAGNOSTIC_BYTES, ProtocolError, REVIEW_LIMITATION, decode, encode,
+    MAX_DIAGNOSTIC_BYTES, ProtocolError, decode, encode,
     validate_output, validate_result, validate_task,
 )
 
@@ -50,7 +51,7 @@ def _contains_secret(value: object, secret: str) -> bool:
 
 
 def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_calls: bool = False,
-             credential: str = "", harness=None) -> dict:
+             credential: str = "", harness=None, adapter: OutputAdapter) -> dict:
     task, request_digest = validate_task(raw, expected_digest)
     if credential and _contains_secret(task, credential):
         raise ProtocolError("credential_present_in_task")
@@ -71,7 +72,7 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
                 raise HarnessBlocked("prior_plan_required")
             started = time.monotonic()
             with quiet_sdk():
-                response = harness.run(copy.deepcopy(task), credential, allow_model_calls=True)
+                response = harness.run(copy.deepcopy(task), credential, adapter=adapter, allow_model_calls=True)
             if time.monotonic() - started > task["limits"]["timeout_seconds"]:
                 raise TimeoutError
             if response.status not in ("completed", "blocked", "inconclusive", "failed"):
@@ -90,25 +91,28 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
                 if credential and _contains_secret(output, credential):
                     raise ProtocolError("credential_present_in_output")
                 try:
-                    validate_output(output, task)
+                    validate_output(output, task, adapter)
                 except ProtocolError as error:
                     result["retryable"] = True
                     result["diagnostic_details"] = error.details
                     raise
-                if REVIEW_LIMITATION not in output["limitations"]:
-                    output["limitations"].append(REVIEW_LIMITATION)
+                if adapter.review_limitation not in output["limitations"]:
+                    output["limitations"].append(adapter.review_limitation)
                 result["output"] = output
                 result["diagnostic"] = "unreviewed_generation_no_execution_evidence; live_integration_not_verified"
             elif response.output != b"{}":
                 result["retryable"] = True
                 raise ProtocolError("noncompleted_output")
-            validate_result(encode(result) + b"\n", task, request_digest)
+            validate_result(encode(result) + b"\n", task, request_digest, adapter)
         except HarnessBlocked as error:
             result.update(status="blocked", output={}, diagnostic=sanitize(str(error), (credential,)))
         except TimeoutError:
             result.update(status="inconclusive", output={}, diagnostic="stage_timeout")
         except ProtocolError as error:
             result.update(status="inconclusive", output={}, diagnostic=sanitize(str(error), (credential,)))
+        except HarnessFailure as error:
+            result.update(status="failed", output={}, retryable=False,
+                          diagnostic=f"harness_failed:{error.category}; live_integration_not_verified")
         except Exception as error:
             status_code = getattr(error, "status_code", None)
             http_status = f":http_{status_code}" if type(status_code) is int and 400 <= status_code <= 599 else ""
@@ -121,9 +125,9 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
         if _contains_secret(result, credential):
             raise ProtocolError("credential_present_in_metadata")
     try:
-        validate_result(encode(result) + b"\n", task, request_digest)
+        validate_result(encode(result) + b"\n", task, request_digest, adapter)
     except ProtocolError:
         result.update(status="inconclusive", output={}, diagnostic="invalid_or_oversized_result",
                       usage={"input_tokens": None, "output_tokens": None, "requests": None})
-        validate_result(encode(result) + b"\n", task, request_digest)
+        validate_result(encode(result) + b"\n", task, request_digest, adapter)
     return result

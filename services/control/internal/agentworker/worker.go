@@ -24,7 +24,9 @@ var ErrExternalOperationsDisabled = errors.New("generation external operations a
 type Config struct {
 	Engine          string
 	Image           string
+	OutputAdapterID string
 	Policy          Policy
+	PhaseOutput     PhaseOutputCodec
 	Artifacts       artifact.Store
 	SourceEvidence  func(context.Context, string) ([]string, error)
 	CredentialFile  string
@@ -35,7 +37,9 @@ type Worker struct {
 	mu                           sync.Mutex
 	exec                         commandRunner
 	image, imageID, policyDigest string
+	outputAdapterID              string
 	policy                       Policy
+	phaseOutput                  PhaseOutputCodec
 	store                        artifact.Store
 	sourceEvidence               func(context.Context, string) ([]string, error)
 	credentialFile               string
@@ -61,8 +65,8 @@ type StageResult struct {
 }
 
 func New(c Config) (*Worker, error) {
-	if c.Artifacts == nil || c.SourceEvidence == nil || len(c.Policy.raw) == 0 || artifact.Digest(c.Policy.raw) != c.Policy.Digest || strings.TrimSpace(c.Image) == "" || strings.HasPrefix(c.Image, "-") {
-		return nil, fmt.Errorf("generation requires validated policy, explicit local image, artifact store and source evidence")
+	if c.Artifacts == nil || c.SourceEvidence == nil || c.PhaseOutput == nil || c.OutputAdapterID == "" || c.PhaseOutput.AdapterID() != c.OutputAdapterID || len(c.Policy.raw) == 0 || artifact.Digest(c.Policy.raw) != c.Policy.Digest || strings.TrimSpace(c.Image) == "" || strings.HasPrefix(c.Image, "-") {
+		return nil, fmt.Errorf("generation requires validated policy, phase-output codec, explicit local image, artifact store and source evidence")
 	}
 	p, err := DecodePolicy(c.Policy.raw)
 	if err != nil {
@@ -71,7 +75,7 @@ func New(c Config) (*Worker, error) {
 	if c.Engine == "" {
 		c.Engine = "podman"
 	}
-	return &Worker{exec: (OCIBackend{Engine: c.Engine}).command, image: c.Image, policy: p, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
+	return &Worker{exec: (OCIBackend{Engine: c.Engine}).command, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func (w *Worker) allowed() error {
@@ -80,9 +84,10 @@ func (w *Worker) allowed() error {
 	}
 	return nil
 }
-func (w *Worker) PolicyDigest() string  { w.mu.Lock(); defer w.mu.Unlock(); return w.policyDigest }
-func (w *Worker) ProfileDigest() string { return w.PolicyDigest() }
-func (w *Worker) MetadataRef() string   { return w.PolicyDigest() }
+func (w *Worker) PolicyDigest() string    { w.mu.Lock(); defer w.mu.Unlock(); return w.policyDigest }
+func (w *Worker) ProfileDigest() string   { return w.PolicyDigest() }
+func (w *Worker) MetadataRef() string     { return w.PolicyDigest() }
+func (w *Worker) OutputAdapterID() string { return w.outputAdapterID }
 func containerName(key string) string {
 	return "atg-generation-" + strings.TrimPrefix(artifact.Digest([]byte(key)), "sha256:")
 }

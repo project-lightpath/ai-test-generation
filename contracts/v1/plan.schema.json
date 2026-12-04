@@ -64,7 +64,27 @@
         "properties": {
           "objective_ref": { "$ref": "common.schema.json#/$defs/id" },
           "disposition": { "enum": ["planned", "excluded", "stated_gap", "not_evaluable"] },
-          "reason": { "type": "string", "minLength": 1 }
+          "reason": { "type": "string", "minLength": 1 },
+          "test_ids": { "type": "array", "items": { "$ref": "common.schema.json#/$defs/test_id" }, "uniqueItems": true },
+          "target_symbols": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_$.]*#[A-Za-z_$][A-Za-z0-9_$]*$" },
+            "uniqueItems": true
+          },
+          "expected_outcomes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["test_id", "base", "candidate"],
+              "properties": {
+                "test_id": { "$ref": "common.schema.json#/$defs/test_id" },
+                "base": { "enum": ["pass", "fail"] },
+                "candidate": { "enum": ["pass", "fail"] }
+              }
+            },
+            "uniqueItems": true
+          }
         },
         "allOf": [{
           "if": { "properties": { "disposition": { "enum": ["excluded", "stated_gap", "not_evaluable"] } } },

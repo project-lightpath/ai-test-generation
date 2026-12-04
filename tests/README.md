@@ -12,14 +12,27 @@
 
 A passing mock or replay test does not prove platform integration. A platform failure must not be converted into a behavior pass.
 
+These directories describe the Python reference/shared-contract test layers;
+the Go control and generation-worker components have independent tests. Use the
+[canonical local runbook](../deploy/development-harness/README.md#choose-a-test-lane)
+to select a lane. It includes a complete
+[disposable PostgreSQL integration recipe](../deploy/development-harness/README.md#postgresql-integration-tests),
+[pinned-SDK image tests](../deploy/development-harness/README.md#generation-verification-gates),
+and the [profile-driven live differential workflow](../deploy/development-harness/README.md#live-differential-execution).
+Live model calls are not required for ordinary component or database tests and
+are not run by CI. Differential execution and the six-check canonical quality
+decision are separate validation steps.
+
 ## Local Contract Validation
 
-The current service components have no third-party runtime dependencies. Contract
-validation uses the optional `jsonschema` test dependency:
+The Python reference uses its own dependency manifest; contract validation needs
+the optional `jsonschema` test dependency. This does not install Go dependencies
+or the generation worker's pinned SDK:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e '.[test]'
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python scripts/validate_contracts.py
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 ```
 
