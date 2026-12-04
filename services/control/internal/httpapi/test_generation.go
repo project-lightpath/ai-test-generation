@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -302,6 +301,17 @@ func (a *TestGenerationAPI) projectQualityPair(w http.ResponseWriter, r *http.Re
 	if !ok || !access.authorize(w, r, principal, PermissionEvaluateQuality, r.PathValue("runID")) {
 		return
 	}
+	// Record authorization against the requested run before the lookup so a
+	// missing run and a store outage fail the same way while auditing is down.
+	requestDigest := digestBytes([]byte("atg.local_quality_pair_projection:1.0:" + r.PathValue("runID")))
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionEvaluateQuality, Resource: r.PathValue("runID"),
+		IdempotencyKey: "quality-pair:" + strings.TrimPrefix(requestDigest, "sha256:"),
+		RequestDigest:  requestDigest, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
+		return
+	}
 	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
 	if errors.Is(err, testgenflow.ErrRunNotFound) {
 		writeTestGenerationError(w, http.StatusNotFound, "run_not_found")
@@ -309,17 +319,6 @@ func (a *TestGenerationAPI) projectQualityPair(w http.ResponseWriter, r *http.Re
 	}
 	if err != nil {
 		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
-		return
-	}
-	// Projection has no caller-controlled input: the immutable completed run
-	// revision identifies the same operation on every retry.
-	requestDigest := digestBytes([]byte(fmt.Sprintf("atg.local_quality_pair_projection:1.0:%s:%d", run.RunID, run.Revision)))
-	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
-		Principal: principal, Permission: PermissionEvaluateQuality, Resource: run.RunID,
-		IdempotencyKey: "quality-pair:" + strings.TrimPrefix(requestDigest, "sha256:"),
-		RequestDigest:  requestDigest, AuthorizedAt: a.now(),
-	}); err != nil {
-		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	pair, err := a.ProjectQualityPair(r.Context(), run)

@@ -475,6 +475,29 @@ class WorkerTests(unittest.TestCase):
                     result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
                     self.assertEqual(result["status"], "completed" if valid else "inconclusive")
 
+    def test_plan_rejects_scenarios_sharing_a_test_path(self):
+        output = output_for("plan")
+        shared = "src/test/java/example/AccountTest.java"
+        output["scenarios"].append({"name": "second scenario", "source_paths": ["src/main/java/example/Account.java"],
+                                    "test_path": shared, "behavior": "Second behavior", "oracle": "Assert again"})
+        output["scenarios"][0]["test_path"] = shared
+        adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+        result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("duplicate_test_path", result["diagnostic"])
+
+        # Distinct paths for distinct scenarios remain valid, and code can
+        # account for a non-unit scenario as a stated gap.
+        output["scenarios"][1]["test_path"] = "src/test/java/example/AccountIT.java"
+        output["scenarios"][1]["test_level"] = "integration"
+        task = task_for("code")
+        task["prior"]["plan"] = output
+        code = output_for("code")
+        code["unimplemented_scenarios"] = [{"name": "second scenario", "reason": "unit-only execution profile"}]
+        adapter, _ = stub_for("code", response=HarnessResponse(encode(code)))
+        result = run_task(encode(task), allow_model_calls=True, harness=adapter)
+        self.assertEqual(result["status"], "completed")
+
     def test_code_file_bound_matches_canonical_generation(self):
         for count in (0, 1, 10, 11, 32, 33):
             with self.subTest(count=count):
@@ -513,7 +536,8 @@ class WorkerTests(unittest.TestCase):
         first.update(test_ids=["example.AccountTest#zero", "example.AccountTest#empty"],
                      target_symbols=["example.Account#balance"],
                      expected_outcomes={"base": "fail", "candidate": "pass"})
-        second = {**first, "name": "alternate balance", "test_ids": ["example.AccountTest#alternate"],
+        second = {**first, "name": "alternate balance", "test_path": "src/test/java/example/AlternateTest.java",
+                  "test_ids": ["example.AccountTest#alternate"],
                   "expected_outcomes": {"base": "any", "candidate": "pass"}}
         output["scenarios"].append(second)
         raw = encode(task_for("plan"))

@@ -47,15 +47,54 @@ func TestQualityPairProjectionAuditsAuthenticatedOperationBeforeWritingAndOnRepl
 		}
 		if i == 0 {
 			first = audit.last
-		} else if audit.last.IdempotencyKey != first.IdempotencyKey || audit.last.RequestDigest != first.RequestDigest {
-			t.Fatal("replay changed projection operation identity")
+		} else if audit.last.IdempotencyKey != first.IdempotencyKey || audit.last.RequestDigest != first.RequestDigest || audit.calls != 2 {
+			t.Fatal("replay changed the per-run authorization identity or dropped the retried audit record")
 		}
 	}
+	// The audit identity is bound to the requested run; revision binding of the
+	// projected operation itself is enforced by the durable pair projection.
 	run.Revision++
 	repository.runs[run.RunID] = run
 	response := testGenerationRequest(handler, http.MethodPost, "/test-generation-runs/"+run.RunID+"/quality-pair", "", "", api.Config.BearerToken)
-	if response.Code != http.StatusOK || audit.last.IdempotencyKey == first.IdempotencyKey || audit.last.RequestDigest == first.RequestDigest {
-		t.Fatalf("changed revision reused operation identity: status=%d audit=%#v", response.Code, audit.last)
+	if response.Code != http.StatusOK || response.Body.String() != "{\"pair_id\":\"pair-1\",\"run_revision\":13}\n" || audit.calls != 3 || audit.last.IdempotencyKey != first.IdempotencyKey {
+		t.Fatalf("changed revision did not project with per-run audit identity: status=%d audit=%#v", response.Code, audit.last)
+	}
+}
+
+func TestQualityPairProjectionAuditsBeforeRunLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		run    bool
+		audit  bool
+		status int
+	}{
+		{"missing run during audit outage", false, false, http.StatusServiceUnavailable},
+		{"missing run records authorization first", false, true, http.StatusNotFound},
+		{"existing run during audit outage", true, false, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, repository := newTestGenerationAPI()
+			_, _, authenticator, authorizer, _, audit, _ := newExecutionHandler()
+			api.Authenticator, api.Authorizer, api.Audit = authenticator, authorizer, audit
+			if tc.run {
+				repository.runs["run-1"] = testgenflow.Run{RunID: "run-1", Revision: 12, Status: testgenflow.StatusCompleted}
+			}
+			calls := 0
+			api.ProjectQualityPair = func(context.Context, testgenflow.Run) (execution.PairRecord, error) {
+				calls++
+				return execution.PairRecord{}, nil
+			}
+			if !tc.audit {
+				audit.err = errors.New("unavailable")
+			}
+			response := testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs/run-1/quality-pair", "", "", api.Config.BearerToken)
+			if response.Code != tc.status || calls != 0 {
+				t.Fatalf("status=%d writes=%d: %s", response.Code, calls, response.Body)
+			}
+			if audit.calls != 1 || audit.last.Resource != "run-1" {
+				t.Fatalf("authorization was not recorded against the requested run before lookup: %#v", audit.last)
+			}
+		})
 	}
 }
 

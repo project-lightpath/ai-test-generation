@@ -126,7 +126,9 @@ func TestSourceBaselineAndArtifactShareCanonicalFileBound(t *testing.T) {
 				files[i] = TestFile{Path: paths[i], Content: "class GeneratedTest {}\n"}
 				ids[i] = fmt.Sprintf("example.Generated%dTest#test1", i)
 			}
-			valid := count >= 1 && count <= 10
+			// Baseline materialization stays on the execution-lane bound so
+			// already-admitted runs with 11-32 changed paths still execute.
+			valid := count >= 1 && count <= 32
 			baseline, err := MaterializeSourceBaseline(t.Context(), reader, evidence, evidence.SourceCommit, paths)
 			if (err == nil) != valid || valid && string(baseline) != "{}" {
 				t.Fatalf("baseline for %d files: %q, %v", count, baseline, err)

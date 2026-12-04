@@ -19,7 +19,7 @@ import (
 const qualityAllowedPath = "src/test/"
 
 // contracts/v1/generation.schema.json bounds both the handoff and attempt inventory.
-const qualityGenerationMaxFiles = localworker.MaxTestArtifactFiles
+const qualityGenerationMaxFiles = localworker.MaxGeneratedTestFiles
 
 type qualityPlanDocument struct {
 	Contract         string               `json:"contract"`
@@ -109,17 +109,23 @@ func buildQualityPlan(work testgenflow.WorkRequest, materialization qualityMater
 	coveredTests := make(map[string]bool)
 	for i, scenario := range approvedPlan.Scenarios {
 		ref := fmt.Sprintf("objective-%d", i+1) // Identity retained by approvedQualityCoverage.
-		if strings.TrimSpace(scenario.Behavior) == "" || strings.TrimSpace(scenario.Oracle) == "" || !qualityDocumentTestPath.MatchString(scenario.TestPath) ||
-			(scenario.TestLevel != "" && !slices.Contains([]string{"unit", "component", "integration", "contract", "e2e"}, scenario.TestLevel)) {
+		if strings.TrimSpace(scenario.Behavior) == "" || strings.TrimSpace(scenario.Oracle) == "" {
+			return qualityPlanDocument{}, fmt.Errorf("invalid approved scenario %q", scenario.Name)
+		}
+		stepLevel, mapped := qualityDocumentTestLevel(scenario.TestLevel)
+		if !mapped {
 			return qualityPlanDocument{}, fmt.Errorf("invalid approved scenario %q", scenario.Name)
 		}
 		doc.ObjectiveRefs = append(doc.ObjectiveRefs, ref)
 		doc.Steps = append(doc.Steps, qualityPlanStep{ID: fmt.Sprintf("scenario-%d", i+1), Stage: "code", Action: scenario.Behavior,
-			TestLevel: scenario.TestLevel, Oracle: []string{scenario.Oracle}})
+			TestLevel: stepLevel, Oracle: []string{scenario.Oracle}})
 		objective, found := coverage[ref]
 		feasibility := qualityFeasibility{ObjectiveRef: ref, Strategy: "approved-test-materialization"}
 		if found {
-			if coveredPaths[scenario.TestPath] || !slices.Contains(work.ChangedTestPaths, scenario.TestPath) || !qualityScenarioMatches(scenario, objective) {
+			// Only unit scenarios can be materialized; the accepted artifact
+			// inventory is bounded to src/test/java *Test.java files.
+			if !qualityDocumentTestPath.MatchString(scenario.TestPath) || scenario.TestLevel != "" && scenario.TestLevel != "unit" ||
+				coveredPaths[scenario.TestPath] || !slices.Contains(work.ChangedTestPaths, scenario.TestPath) || !qualityScenarioMatches(scenario, objective) {
 				return qualityPlanDocument{}, fmt.Errorf("materialized objective %q differs from its reviewed scenario", ref)
 			}
 			coveredPaths[scenario.TestPath] = true
@@ -136,6 +142,20 @@ func buildQualityPlan(work testgenflow.WorkRequest, materialization qualityMater
 		} else {
 			if slices.Contains(work.ChangedTestPaths, scenario.TestPath) {
 				return qualityPlanDocument{}, fmt.Errorf("accepted test path has no materialized objective %q", ref)
+			}
+			// A gap-only scenario never materializes, so its planned path is
+			// validated with the same level rules the plan admission applies
+			// rather than the unit-only materialization pattern.
+			switch scenario.TestLevel {
+			case "", "unit":
+				if !qualityDocumentTestPath.MatchString(scenario.TestPath) {
+					return qualityPlanDocument{}, fmt.Errorf("invalid approved scenario %q", scenario.Name)
+				}
+			default:
+				if len(scenario.TestPath) > 240 || !repositoryPathPattern.MatchString(scenario.TestPath) ||
+					slices.ContainsFunc(strings.Split(scenario.TestPath, "/"), func(part string) bool { return part == "." || part == ".." }) {
+					return qualityPlanDocument{}, fmt.Errorf("invalid approved scenario %q", scenario.Name)
+				}
 			}
 			reason := "The accepted test artifact does not materialize the reviewed scenario at " + scenario.TestPath + "."
 			objective = quality.Objective{Ref: ref, Disposition: "stated_gap", Reason: reason}
@@ -398,6 +418,26 @@ func qualityDocumentApproval(work testgenflow.WorkRequest, reviews []testgenflow
 		return testgenflow.GenerationReview{}, fmt.Errorf("missing retained %s approval for accepted attempt", phase)
 	}
 	return approval, nil
+}
+
+// qualityDocumentTestLevel maps the generation-stage plan vocabulary onto the
+// atg.plan step levels. Both source-spelled vocabularies are published
+// contracts, so the mapping is explicit at this boundary: functional and
+// end_to_end scenarios exercise a deployed service interface and map to the
+// e2e step level.
+func qualityDocumentTestLevel(level string) (string, bool) {
+	switch level {
+	case "":
+		return "", true
+	case "unit":
+		return "unit", true
+	case "integration":
+		return "integration", true
+	case "functional", "end_to_end":
+		return "e2e", true
+	default:
+		return "", false
+	}
 }
 
 func qualityScenarioMatches(scenario Scenario, objective quality.Objective) bool {

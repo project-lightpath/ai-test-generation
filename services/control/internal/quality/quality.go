@@ -764,6 +764,11 @@ func analysisStatus(input Input) CheckStatus {
 				assertedCalls = append(assertedCalls, assertion.TargetCalls...)
 			}
 			if len(assertedCalls) > 0 {
+				if !fact.TargetAnalysisComplete {
+					// The analyzer could not resolve every target identity, so
+					// a missing target cannot be proven absent.
+					return CheckInconclusive
+				}
 				return CheckFail
 			}
 			if len(fact.TargetCalls) > 0 {

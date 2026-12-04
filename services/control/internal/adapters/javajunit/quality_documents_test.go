@@ -93,6 +93,52 @@ func TestQualityDocumentsProjectSelectedMaterialization(t *testing.T) {
 	}
 }
 
+func TestQualityPlanKeepsNonUnitGapsAsStatedGaps(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		level string
+		path  string
+		step  string
+		valid bool
+	}{
+		{"integration gap", "integration", "src/it/java/sample/EmptyCounterIT.java", "integration", true},
+		{"functional gap maps to e2e", "functional", "src/test/java/sample/EmptyCounterFT.java", "e2e", true},
+		{"end_to_end gap maps to e2e", "end_to_end", "tests/e2e/empty.yaml", "e2e", true},
+		{"unit gap keeps unit path", "unit", "src/test/java/sample/EmptyCounterTest.java", "unit", true},
+		{"unit gap rejects non-unit path", "unit", "src/it/java/sample/EmptyCounterIT.java", "", false},
+		{"non-unit gap rejects traversal", "integration", "src/it/../java/Sample.java", "", false},
+		{"non-unit gap rejects absolute path", "functional", "/tmp/Sample.java", "", false},
+		{"unknown level", "system", "src/it/java/sample/EmptyCounterIT.java", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newQualityDocumentFixture(t)
+			f.approvedPlan.Scenarios[1].TestLevel = tc.level
+			f.approvedPlan.Scenarios[1].TestPath = tc.path
+			plan, err := f.buildPlan()
+			if tc.valid {
+				if err != nil {
+					t.Fatalf("mixed-level plan rejected: %v", err)
+				}
+				if plan.Coverage[1].Disposition != "stated_gap" || plan.Steps[1].TestLevel != tc.step {
+					t.Fatalf("gap scenario was not retained as a stated gap with a mapped level: %+v", plan)
+				}
+				if _, err := f.buildGeneration(plan, artifact.Digest(mustMarshal(t, plan))); err != nil {
+					t.Fatalf("mixed-level plan cannot produce quality evidence: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("invalid gap scenario accepted")
+			}
+		})
+	}
+	f := newQualityDocumentFixture(t)
+	f.approvedPlan.Scenarios[0].TestLevel = "integration"
+	if _, err := f.buildPlan(); err == nil || !strings.Contains(err.Error(), "materialized objective") {
+		t.Fatalf("materialized non-unit scenario was not rejected: %v", err)
+	}
+}
+
 func TestQualityDocumentsRejectUnboundEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

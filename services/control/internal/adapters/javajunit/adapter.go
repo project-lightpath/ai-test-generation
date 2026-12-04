@@ -122,6 +122,7 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 	}
 	seen := map[string]bool{}
 	assignedTestIDs := map[string]bool{}
+	seenTestPaths := map[string]bool{}
 	for _, scenario := range plan.Scenarios {
 		if !text(scenario.Name) || !text(scenario.Behavior) || !text(scenario.Oracle) || len(scenario.TestPath) > 240 || len(scenario.SourcePaths) < 1 || len(scenario.SourcePaths) > 128 || seen[scenario.Name] {
 			return fmt.Errorf("invalid plan scenario")
@@ -139,6 +140,12 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 			return fmt.Errorf("invalid plan test level")
 		}
 		seen[scenario.Name] = true
+		// Code validates scenarios by test path; two scenarios sharing a path
+		// cannot both be accounted for as implemented or stated gaps.
+		if seenTestPaths[scenario.TestPath] {
+			return fmt.Errorf("duplicate plan test path")
+		}
+		seenTestPaths[scenario.TestPath] = true
 		for subject, outcome := range scenario.ExpectedOutcomes {
 			if (subject != "base" && subject != "candidate") || (outcome != "pass" && outcome != "fail" && outcome != "any") {
 				return fmt.Errorf("invalid plan expected outcome")
@@ -175,7 +182,7 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 
 func validateCode(task agentworker.Task, raw []byte) ([]string, error) {
 	var code codeOutput
-	if agentworker.DecodeStrictJSON(raw, &code) != nil || !text(code.Summary) || len(code.Files) < 1 || len(code.Files) > localworker.MaxTestArtifactFiles || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > 128 || !texts(code.Limitations) {
+	if agentworker.DecodeStrictJSON(raw, &code) != nil || !text(code.Summary) || len(code.Files) < 1 || len(code.Files) > localworker.MaxGeneratedTestFiles || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > 128 || !texts(code.Limitations) {
 		return nil, fmt.Errorf("invalid code output")
 	}
 	var fields map[string]json.RawMessage
@@ -285,6 +292,11 @@ func (Adapter) ReadCodeArtifact(ctx context.Context, worker agentworker.PhaseOut
 func approvedArtifact(code codeOutput, independentlyApprovedIDs []string) ([]byte, error) {
 	if len(independentlyApprovedIDs) == 0 {
 		return nil, fmt.Errorf("independent test identities are required")
+	}
+	// The model-generation lane keeps the canonical generation bound; the
+	// wider execution-lane bound applies only to retained artifact decoding.
+	if len(code.Files) > localworker.MaxGeneratedTestFiles {
+		return nil, fmt.Errorf("reviewed code exceeds the canonical generation file bound")
 	}
 	artifact := localworker.TestArtifact{SchemaVersion: "1", Files: code.Files, ExpectedTestIDs: slices.Clone(independentlyApprovedIDs)}
 	raw, err := json.Marshal(artifact)

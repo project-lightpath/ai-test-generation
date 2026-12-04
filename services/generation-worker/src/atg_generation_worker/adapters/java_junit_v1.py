@@ -99,6 +99,7 @@ class JavaJUnitV1Adapter:
     @staticmethod
     def _validate_plan(output: dict, task: dict, source: dict[str, str]) -> None:
         names = set()
+        test_paths = set()
         assigned_test_ids = set()
         for scenario in _array(output["scenarios"], minimum=1):
             _object(scenario, {"name", "source_paths", "test_path", "behavior", "oracle"},
@@ -115,6 +116,11 @@ class JavaJUnitV1Adapter:
                 _test_path(scenario["test_path"])
             else:
                 _path(scenario["test_path"])
+            # Code accounts for scenarios by test path; two scenarios sharing
+            # a path cannot both be implemented or declared as gaps.
+            if scenario["test_path"] in test_paths:
+                raise ProtocolError("duplicate_test_path")
+            test_paths.add(scenario["test_path"])
 
             mapped = "test_ids" in scenario or "target_symbols" in scenario
             subjects = {"base", "candidate"}

@@ -20,19 +20,21 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	plan := func(scenarios ...string) []byte {
 		return []byte(`{"summary":"Test balance","limitations":[],"scenarios":[` + strings.Join(scenarios, ",") + `]}`)
 	}
-	scenario := func(name, extra string) string {
-		return `{"name":` + quoted(name) + `,"source_paths":[` + quoted(source) + `],"test_path":"src/test/java/example/AccountTest.java","behavior":"Initial balance","oracle":"Assert zero"` + extra + `}`
+	scenario := func(name, path, extra string) string {
+		return `{"name":` + quoted(name) + `,"source_paths":[` + quoted(source) + `],"test_path":` + quoted(path) + `,"behavior":"Initial balance","oracle":"Assert zero"` + extra + `}`
 	}
+	const accountPath = "src/test/java/example/AccountTest.java"
+	const alternatePath = "src/test/java/example/AlternateTest.java"
 	const ids = `,"test_ids":["example.AccountTest#zero","example.AccountTest#empty"]`
 	const targets = `,"target_symbols":["example.Account#balance"]`
 	const outcomes = `,"expected_outcomes":{"base":"fail","candidate":"pass"}`
-	mapped := scenario("zero balance", ids+targets+outcomes)
+	mapped := scenario("zero balance", accountPath, ids+targets+outcomes)
 	codec := Adapter{}
 	for _, raw := range [][]byte{
-		plan(scenario("legacy", "")),
-		plan(scenario("legacy", `,"expected_outcomes":{"base":"any"}`)),
-		plan(mapped, scenario("alternate", `,"test_ids":["example.AccountTest#alternate"]`+targets+outcomes)),
-		plan(scenario("digits", `,"test_ids":["example.Account2Test#test1"]`+targets+outcomes)),
+		plan(scenario("legacy", accountPath, "")),
+		plan(scenario("legacy", accountPath, `,"expected_outcomes":{"base":"any"}`)),
+		plan(mapped, scenario("alternate", alternatePath, `,"test_ids":["example.AccountTest#alternate"]`+targets+outcomes)),
+		plan(scenario("digits", accountPath, `,"test_ids":["example.Account2Test#test1"]`+targets+outcomes)),
 	} {
 		if _, err := codec.ValidatePhaseOutput(task, raw); err != nil {
 			t.Fatalf("valid plan rejected: %v", err)
@@ -42,7 +44,7 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	if err := json.Unmarshal(plan(mapped), &mappedPlan); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(plan(scenario("zero balance", outcomes)), &unmappedPlan); err != nil {
+	if err := json.Unmarshal(plan(scenario("zero balance", accountPath, outcomes)), &unmappedPlan); err != nil {
 		t.Fatal(err)
 	}
 	if len(mappedPlan.Scenarios[0].TestIDs) != 2 || len(mappedPlan.Scenarios[0].TargetSymbols) != 1 || len(unmappedPlan.Scenarios[0].TestIDs) != 0 {
@@ -74,21 +76,24 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 		"unknown field":      `,"unsupported":"value"`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := codec.ValidatePhaseOutput(task, plan(scenario("zero balance", extra))); err == nil {
+			if _, err := codec.ValidatePhaseOutput(task, plan(scenario("zero balance", accountPath, extra))); err == nil {
 				t.Fatal("invalid scenario accepted")
 			}
 		})
 	}
-	if _, err := codec.ValidatePhaseOutput(task, plan(mapped, scenario("alternate", ids+targets+outcomes))); err == nil {
+	if _, err := codec.ValidatePhaseOutput(task, plan(mapped, scenario("alternate", alternatePath, ids+targets+outcomes))); err == nil {
 		t.Fatal("the same test ID was accepted in multiple scenarios")
 	}
-	if _, err := codec.ValidatePhaseOutput(task, plan(scenario("bad source", `,"source_paths":["README.md"]`))); err == nil {
+	if _, err := codec.ValidatePhaseOutput(task, plan(scenario("zero balance", accountPath, ""), scenario("second", accountPath, ""))); err == nil {
+		t.Fatal("two scenarios sharing a test path were accepted")
+	}
+	if _, err := codec.ValidatePhaseOutput(task, plan(scenario("bad source", accountPath, `,"source_paths":["README.md"]`))); err == nil {
 		t.Fatal("plan citation to unsupplied source was accepted")
 	}
 	badDigest := task
 	badDigest.Source.Files = append([]agentworker.SourceFile(nil), task.Source.Files...)
 	badDigest.Source.Files[0].Digest = artifact.Digest([]byte("different source"))
-	if _, err := codec.ValidatePhaseOutput(badDigest, plan(scenario("bad digest", ""))); err == nil {
+	if _, err := codec.ValidatePhaseOutput(badDigest, plan(scenario("bad digest", accountPath, ""))); err == nil {
 		t.Fatal("plan accepted source context with a mismatched digest")
 	}
 }

@@ -215,29 +215,43 @@ func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
 		name, imports, body, target string
 		want                        CheckStatus
 	}{
-		{"same package nested", "import sample.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		// Without declaration evidence the boundary between an enclosing type
+		// and a member inherited from a superclass cannot be located, so
+		// binary-spelled targets stay inconclusive and source spelling passes.
+		{"same package nested", "import sample.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
 		{"source spelled nested", "import sample.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer.Inner#value", CheckPass},
-		{"imported outer", "import other.Outer;", `assertEquals(1, new Outer.Inner().value());`, "other.Outer$Inner#value", CheckPass},
-		{"imported subpackage outer", "import sample.sub.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.sub.Outer$Inner#value", CheckPass},
+		{"imported outer", "import other.Outer;", `assertEquals(1, new Outer.Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
+		{"imported outer source spelling", "import other.Outer;", `assertEquals(1, new Outer.Inner().value());`, "other.Outer.Inner#value", CheckPass},
+		{"imported subpackage outer", "import sample.sub.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.sub.Outer$Inner#value", CheckInconclusive},
+		{"imported subpackage outer source spelling", "import sample.sub.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.sub.Outer.Inner#value", CheckPass},
 		{"imported subpackage type", "import sample.sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.sub.Counter#value", CheckPass},
 		{"imported uppercase subpackage type", "import sample.Sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.Sub.Counter#value", CheckPass},
-		{"imported uppercase subpackage not nesting", "import sample.Sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.Sub$Counter#value", CheckFail},
+		{"imported uppercase subpackage not nesting", "import sample.Sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.Sub$Counter#value", CheckInconclusive},
 		{"ambiguous imported outer source spelling", "import sample.Sub.Counter;", `assertEquals(1, new Counter.Inner().value());`, "sample.Sub.Counter.Inner#value", CheckPass},
-		{"ambiguous imported outer not hybrid binary", "import sample.Sub.Counter;", `assertEquals(1, new Counter.Inner().value());`, "sample.Sub.Counter$Inner#value", CheckFail},
-		{"imported nested outer not hybrid binary", "import other.Outer.Inner;", `assertEquals(1, new Inner.Deep().value());`, "other.Outer.Inner$Deep#value", CheckFail},
-		{"qualified nested", "import sample.Outer;", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"ambiguous imported outer not hybrid binary", "import sample.Sub.Counter;", `assertEquals(1, new Counter.Inner().value());`, "sample.Sub.Counter$Inner#value", CheckInconclusive},
+		{"imported nested outer not hybrid binary", "import other.Outer.Inner;", `assertEquals(1, new Inner.Deep().value());`, "other.Outer.Inner$Deep#value", CheckInconclusive},
+		{"qualified nested", "import sample.Outer;", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
+		{"qualified nested source spelling", "import sample.Outer;", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer.Inner#value", CheckPass},
+		// Declaration evidence in the file grounds the binary nested name.
 		{"declared outer", "class Outer { static class Inner {} }", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"declared outer source spelling", "class Outer { static class Inner {} }", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer.Inner#value", CheckPass},
 		{"declared qualified outer", "class Outer { static class Inner {} }", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
-		{"nested variable type", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer$Inner#value", CheckPass},
-		{"unrelated nested method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().other());`, "sample.Outer$Inner#value", CheckFail},
-		{"unrelated nested type", "import sample.Outer;", `assertEquals(1, new Outer.Other().value());`, "sample.Outer$Inner#value", CheckFail},
+		{"declared deep nesting", "class A { class B { class C {} } }", `assertEquals(1, new A.B.C().value());`, "sample.A$B$C#value", CheckPass},
+		{"declared deep nesting source spelling", "class A { class B { class C {} } }", `assertEquals(1, new A.B.C().value());`, "sample.A.B.C#value", CheckPass},
+		{"nested variable type", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer$Inner#value", CheckInconclusive},
+		{"nested variable type source spelling", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer.Inner#value", CheckPass},
+		{"unrelated nested method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().other());`, "sample.Outer$Inner#value", CheckInconclusive},
+		{"unrelated nested type", "import sample.Outer;", `assertEquals(1, new Outer.Other().value());`, "sample.Outer$Inner#value", CheckInconclusive},
 		{"literal dollar type", "", `assertEquals(1, new Outer$Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
 		{"imported dollar type", "import other.Outer$Inner;", `assertEquals(1, new Outer$Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
-		{"ambiguous nested import", "import other.Outer.Inner;", `assertEquals(1, new Inner().value());`, "other.Outer$Inner#value", CheckFail},
+		{"ambiguous nested import", "import other.Outer.Inner;", `assertEquals(1, new Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
+		{"ambiguous nested import source spelling", "import other.Outer.Inner;", `assertEquals(1, new Inner().value());`, "other.Outer.Inner#value", CheckPass},
 		{"unresolved relative nesting", "", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
 		{"static import is not a type boundary", "import static other.Outer.Counter;", `assertEquals(1, new Counter().value());`, "sample.Counter#value", CheckInconclusive},
-		{"literal dollar method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckPass},
-		{"dollar method is not a separator", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get.value", CheckFail},
+		{"literal dollar method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckInconclusive},
+		{"literal dollar method source spelling", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer.Inner#get$value", CheckPass},
+		{"declared dollar method", "class Outer { static class Inner {} }", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckPass},
+		{"dollar method is not a separator", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get.value", CheckInconclusive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := javaAnalyzerInput("", tc.body, "", "")
@@ -259,14 +273,15 @@ func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
 func TestJavaAnalyzerPreservesQualifiedPackageSegments(t *testing.T) {
 	for _, tc := range []struct {
 		name, members, body, actual, falseTarget string
+		falseStatus                              CheckStatus
 	}{
-		{"subpackage constructor", "", `assertEquals(1, new sample.sub.Counter().value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
-		{"uppercase subpackage constructor", "", `assertEquals(1, new sample.Sub.Counter().value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value"},
-		{"unresolved qualified nesting", "", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer.Inner#value", "sample.Outer$Inner#value"},
-		{"subpackage variable", "", `sample.sub.Counter counter = new sample.sub.Counter(); assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
-		{"uppercase subpackage variable", "", `sample.Sub.Counter counter = new sample.Sub.Counter(); assertEquals(1, counter.value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value"},
-		{"subpackage field", `sample.sub.Counter counter;`, `assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
-		{"subpackage dollar method", "", `assertEquals(1, new sample.sub.Counter().get$value());`, "sample.sub.Counter#get$value", "sample.sub$Counter#get$value"},
+		{"subpackage constructor", "", `assertEquals(1, new sample.sub.Counter().value());`, "sample.sub.Counter#value", "sample.sub$Counter#value", CheckFail},
+		{"uppercase subpackage constructor", "", `assertEquals(1, new sample.Sub.Counter().value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value", CheckInconclusive},
+		{"unresolved qualified nesting", "", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer.Inner#value", "sample.Outer$Inner#value", CheckInconclusive},
+		{"subpackage variable", "", `sample.sub.Counter counter = new sample.sub.Counter(); assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value", CheckFail},
+		{"uppercase subpackage variable", "", `sample.Sub.Counter counter = new sample.Sub.Counter(); assertEquals(1, counter.value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value", CheckInconclusive},
+		{"subpackage field", `sample.sub.Counter counter;`, `assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value", CheckFail},
+		{"subpackage dollar method", "", `assertEquals(1, new sample.sub.Counter().get$value());`, "sample.sub.Counter#get$value", "sample.sub$Counter#get$value", CheckFail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := javaAnalyzerInput(tc.members, tc.body, "", "")
@@ -282,8 +297,8 @@ func TestJavaAnalyzerPreservesQualifiedPackageSegments(t *testing.T) {
 				t.Fatalf("actual qualified target status = %s, want pass", got)
 			}
 			input.Plan.Objectives[0].TargetSymbols = []string{tc.falseTarget}
-			if got := analysisStatus(input); got != CheckFail {
-				t.Fatalf("fabricated dollar target status = %s, want fail", got)
+			if got := analysisStatus(input); got != tc.falseStatus {
+				t.Fatalf("fabricated dollar target status = %s, want %s", got, tc.falseStatus)
 			}
 		})
 	}

@@ -72,8 +72,10 @@ func TestApprovedQualityCoverageEnforcesCanonicalFileBound(t *testing.T) {
 				plan.Scenarios = append(plan.Scenarios, Scenario{TestPath: path, TestIDs: []string{id}, TargetSymbols: []string{"sample.Counter#value"}, ExpectedOutcomes: map[string]string{"base": "fail", "candidate": "pass"}})
 			}
 			decoded, err := localworker.DecodeTestArtifact(mustMarshal(t, tests))
-			if (err == nil) != (count <= 10) {
-				t.Fatalf("test artifact bound disagrees with canonical generation bound: %v", err)
+			// The decoder keeps the historical execution-lane bound so
+			// already-admitted artifacts still decode after an upgrade.
+			if err != nil {
+				t.Fatalf("test artifact decoding left the execution lane: %v", err)
 			}
 			if count > 10 {
 				decoded = tests // Defense in depth for a caller bypassing artifact admission.

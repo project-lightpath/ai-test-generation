@@ -90,9 +90,17 @@ type javaTypeScope struct {
 	name  string
 }
 
+// javaFieldType is a resolved variable or field type. grounded reports whether
+// nested-type boundaries in the declared type name are backed by declaration
+// evidence; an ungrounded name preserves its source spelling only.
+type javaFieldType struct {
+	typeName string
+	grounded bool
+}
+
 type javaLocalVariable struct {
 	name     string
-	typeName string
+	resolved javaFieldType
 	declared int
 	scopeEnd int
 }
@@ -331,11 +339,41 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		}
 		imports["@type:"+scope.name] = qualified
 	}
+	// Declaration evidence: a chain of type declarations in this file grounds
+	// the binary nested name of every declared member type. Keys are
+	// source-spelled chains; values are the corresponding binary names.
+	declared := map[string]string{}
+	for _, scope := range scopes {
+		var enclosing []javaTypeScope
+		for _, outer := range scopes {
+			if outer.start < scope.start && scope.end < outer.end {
+				enclosing = append(enclosing, outer)
+			}
+		}
+		if len(enclosing) == 0 {
+			continue
+		}
+		sort.Slice(enclosing, func(i, j int) bool { return enclosing[i].start < enclosing[j].start })
+		names := make([]string, 0, len(enclosing)+1)
+		for _, outer := range enclosing {
+			names = append(names, outer.name)
+		}
+		names = append(names, scope.name)
+		binary := names[0]
+		for _, name := range names[1:] {
+			binary += "$" + name
+		}
+		dotted := strings.Join(names, ".")
+		if packageName != "" {
+			dotted, binary = packageName+"."+dotted, packageName+"."+binary
+		}
+		declared[dotted] = binary
+	}
 	var methods []sourceMethod
 	var declarations []string
 	var contextParts []string
 	contextStart := 0
-	fieldsByType := make(map[int]map[string]string)
+	fieldsByType := make(map[int]map[string]javaFieldType)
 	for _, annotation := range javaTestRE.FindAllStringSubmatchIndex(code, -1) {
 		if code[annotation[2]:annotation[3]] != "Test" {
 			return nil, fmt.Errorf("unsupported Java test annotation in %s", path)
@@ -384,10 +422,10 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		scope := enclosing[len(enclosing)-1]
 		fields, found := fieldsByType[scope.start]
 		if !found {
-			fields = javaFieldTypes(code[scope.start+1:scope.end-1], packageName, imports)
+			fields = javaFieldTypes(code[scope.start+1:scope.end-1], packageName, imports, declared)
 			fieldsByType[scope.start] = fields
 		}
-		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, fields)
+		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, declared, fields)
 		methods = append(methods, sourceMethod{fact: facts})
 	}
 	if len(methods) > 0 {
@@ -405,7 +443,7 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 	return methods, nil
 }
 
-func summarizeJavaTest(id, path, body, originalBody, packageName string, imports, fields map[string]string) TestFact {
+func summarizeJavaTest(id, path, body, originalBody, packageName string, imports, declared map[string]string, fields map[string]javaFieldType) TestFact {
 	assertions := 0
 	trivial := 0
 	strong := 0
@@ -413,7 +451,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 	assertionAnalysisComplete := !javaControlFlowRE.MatchString(body)
 	invokedLambdas := map[int]struct{}{}
 	var assertionFacts []AssertionFact
-	locals := javaLocalVariables(body, packageName, imports)
+	locals := javaLocalVariables(body, packageName, imports, declared)
 	statements := javaAssertStmtRE.FindAllStringSubmatchIndex(body, -1)
 	if len(statements) > 0 {
 		// Java's language assert may be disabled at runtime.
@@ -472,14 +510,14 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 			if !slices.Contains(argumentIndexes, i) {
 				continue
 			}
-			calls, complete := javaTargetCalls(argument, opening+1+start, packageName, imports, fields, locals)
-			if !complete {
+			analysis := javaTargetCalls(argument, opening+1+start, packageName, imports, fields, locals, declared)
+			if !analysis.complete {
 				assertionAnalysisComplete = false
 			}
-			targetCalls = append(targetCalls, calls...)
+			targetCalls = append(targetCalls, analysis.calls...)
 		}
 		targetCalls = compactIDs(targetCalls)
-		exceptionType := expectedExceptionType(name, args, packageName, imports)
+		exceptionType := expectedExceptionType(name, args, packageName, imports, declared)
 		if name == "assertThrows" && exceptionType == "" {
 			assertionAnalysisComplete = false
 		}
@@ -512,9 +550,9 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		} else if strongJavaStatement(condition) {
 			strong++
 		}
-		targetCalls, complete := javaTargetCalls(condition, match[2], packageName, imports, fields, locals)
-		assertionAnalysisComplete = assertionAnalysisComplete && complete
-		assertionFacts = append(assertionFacts, AssertionFact{API: "assert", TargetCalls: targetCalls,
+		assertionAnalysis := javaTargetCalls(condition, match[2], packageName, imports, fields, locals, declared)
+		assertionAnalysisComplete = assertionAnalysisComplete && assertionAnalysis.complete
+		assertionFacts = append(assertionFacts, AssertionFact{API: "assert", TargetCalls: assertionAnalysis.calls,
 			ExpressionDigest: javaFingerprint(originalBody[match[2] : match[2]+len(condition)]),
 			ContextDigest:    javaFingerprint(originalBody[:match[0]])})
 	}
@@ -540,11 +578,12 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		orderedSymbols = append(orderedSymbols, symbol)
 	}
 	sort.Strings(orderedSymbols)
-	targetCalls, targetAnalysisComplete := javaTargetCalls(body, 0, packageName, imports, fields, locals)
+	targetAnalysis := javaTargetCalls(body, 0, packageName, imports, fields, locals, declared)
 	return TestFact{
 		ID: id, Path: path, Fingerprint: fingerprint, AssertionAnalysisComplete: assertionAnalysisComplete,
 		AssertionCount: assertions, TrivialAssertions: trivial, StrongAssertions: strong, Symbols: orderedSymbols,
-		Assertions: assertionFacts, TargetCalls: targetCalls, TargetAnalysisComplete: targetAnalysisComplete,
+		Assertions: assertionFacts, TargetCalls: targetAnalysis.calls,
+		TargetAnalysisComplete: targetAnalysis.complete && targetAnalysis.grounded,
 	}
 }
 
@@ -576,7 +615,7 @@ func directJavaThrowsLambda(body, owner string, assertionStart, assertionEnd int
 	return -1
 }
 
-func javaAssertionOwner(name, prefix string, imports, fields map[string]string, locals []javaLocalVariable, position int) string {
+func javaAssertionOwner(name, prefix string, imports map[string]string, fields map[string]javaFieldType, locals []javaLocalVariable, position int) string {
 	const junit5 = "org.junit.jupiter.api.Assertions"
 	const junit4 = "org.junit.Assert"
 	const assertJ = "org.assertj.core.api.Assertions"
@@ -650,7 +689,7 @@ func assertionTargetArgumentIndexes(name string, count int) ([]int, bool) {
 	}
 }
 
-func expectedExceptionType(name, args, packageName string, imports map[string]string) string {
+func expectedExceptionType(name, args, packageName string, imports, declared map[string]string) string {
 	if name != "assertThrows" {
 		return ""
 	}
@@ -663,34 +702,52 @@ func expectedExceptionType(name, args, packageName string, imports map[string]st
 	if !ok {
 		return ""
 	}
-	if resolved := resolveJavaType(className, packageName, imports); resolved != "" {
+	if resolved, _ := resolveJavaType(className, packageName, imports, declared); resolved != "" {
 		return resolved
 	}
 	return className
 }
 
-func javaFieldTypes(body, packageName string, imports map[string]string) map[string]string {
-	fields := map[string]string{}
+func javaFieldTypes(body, packageName string, imports, declared map[string]string) map[string]javaFieldType {
+	fields := map[string]javaFieldType{}
 	for _, match := range javaFieldRE.FindAllStringSubmatchIndex(body, -1) {
 		if javaBraceDepth(body, match[0]) != 0 {
 			continue
 		}
-		typeName := resolveJavaType(body[match[2]:match[3]], packageName, imports)
-		fields[body[match[4]:match[5]]] = typeName
+		typeName, grounded := resolveJavaType(body[match[2]:match[3]], packageName, imports, declared)
+		fields[body[match[4]:match[5]]] = javaFieldType{typeName: typeName, grounded: grounded}
 	}
 	return fields
 }
 
-func javaTargetCalls(body string, offset int, packageName string, imports, fields map[string]string, locals []javaLocalVariable) ([]string, bool) {
+// javaTargetAnalysis records the target calls found in one expression.
+// complete reports whether every receiver resolved to a type identity;
+// grounded reports whether every recorded nested-type boundary is backed by
+// declaration evidence. An ungrounded call keeps its source spelling, so
+// binary-spelled plan targets cannot be confirmed or refuted.
+type javaTargetAnalysis struct {
+	calls    []string
+	complete bool
+	grounded bool
+}
+
+func javaTargetCalls(body string, offset int, packageName string, imports map[string]string, fields map[string]javaFieldType, locals []javaLocalVariable, declared map[string]string) javaTargetAnalysis {
 	calls := map[string]struct{}{}
 	complete := true
-	for _, match := range javaNewCallRE.FindAllStringSubmatchIndex(body, -1) {
-		typeName := resolveJavaType(body[match[2]:match[3]], packageName, imports)
-		if typeName == "" {
+	grounded := true
+	record := func(resolved javaFieldType, method string) {
+		if resolved.typeName == "" {
 			complete = false
-		} else {
-			calls[typeName+"#"+body[match[4]:match[5]]] = struct{}{}
+			return
 		}
+		calls[resolved.typeName+"#"+method] = struct{}{}
+		if !resolved.grounded {
+			grounded = false
+		}
+	}
+	for _, match := range javaNewCallRE.FindAllStringSubmatchIndex(body, -1) {
+		typeName, typeGrounded := resolveJavaType(body[match[2]:match[3]], packageName, imports, declared)
+		record(javaFieldType{typeName: typeName, grounded: typeGrounded}, body[match[4]:match[5]])
 	}
 	for _, match := range javaReceiverRE.FindAllStringSubmatchIndex(body, -1) {
 		// A qualified constructor is handled above, not a static method call.
@@ -704,27 +761,19 @@ func javaTargetCalls(body string, offset int, packageName string, imports, field
 				complete = false
 				continue
 			}
-			if typeName, ok := fields[fieldName]; ok && typeName != "" {
-				calls[typeName+"#"+method] = struct{}{}
+			if fieldType, ok := fields[fieldName]; ok {
+				record(fieldType, method)
 			} else {
 				complete = false
 			}
 			continue
 		}
-		if typeName, ok := localJavaTypeAt(receiver, offset+match[2], locals); ok {
-			if typeName == "" {
-				complete = false
-			} else {
-				calls[typeName+"#"+method] = struct{}{}
-			}
+		if resolved, ok := localJavaTypeAt(receiver, offset+match[2], locals); ok {
+			record(resolved, method)
 			continue
 		}
-		if typeName, ok := fields[receiver]; ok {
-			if typeName == "" {
-				complete = false
-			} else {
-				calls[typeName+"#"+method] = struct{}{}
-			}
+		if fieldType, ok := fields[receiver]; ok {
+			record(fieldType, method)
 			continue
 		}
 		if strings.Contains(receiver, ".") && strings.ToLower(receiver[:1]) == receiver[:1] {
@@ -734,12 +783,8 @@ func javaTargetCalls(body string, offset int, packageName string, imports, field
 			continue
 		}
 		if isJavaTypeName(receiver) {
-			typeName := resolveJavaType(receiver, packageName, imports)
-			if typeName == "" {
-				complete = false
-			} else {
-				calls[typeName+"#"+method] = struct{}{}
-			}
+			typeName, typeGrounded := resolveJavaType(receiver, packageName, imports, declared)
+			record(javaFieldType{typeName: typeName, grounded: typeGrounded}, method)
 			continue
 		}
 		complete = false
@@ -766,30 +811,35 @@ func javaTargetCalls(body string, offset int, packageName string, imports, field
 		}
 	}
 	sort.Strings(result)
-	return result, complete
+	return javaTargetAnalysis{calls: result, complete: complete, grounded: grounded}
 }
 
-func resolveJavaType(name, packageName string, imports map[string]string) string {
+// resolveJavaType resolves a source-spelled type reference. The second return
+// reports whether nested-type boundaries are grounded by declaration evidence
+// in this file: an ungrounded result preserves the source spelling because the
+// boundary between an enclosing type and a member inherited from a superclass
+// cannot be located from spelling alone.
+func resolveJavaType(name, packageName string, imports, declared map[string]string) (string, bool) {
 	// A dollar in a source identifier is not evidence of a nested type. Without
 	// a symbol table it can collide with a binary nested name, so abstain.
 	if strings.Contains(name, "$") || strings.Contains(packageName, "$") {
-		return ""
+		return "", false
 	}
 	root, suffix, nested := strings.Cut(name, ".")
 	if resolved, ok := imports["@type:"+root]; ok {
 		if strings.Contains(resolved, "$") {
-			return ""
+			return "", false
 		}
-		if nested {
-			return nestedJavaType(resolved, suffix, packageName)
+		if !nested {
+			return resolved, javaBoundaryGrounded(resolved)
 		}
-		return resolved
+		return nestedJavaType(resolved, suffix, declared)
 	}
 	if _, imported := imports[root]; imported {
-		return "" // Static imports do not establish a type boundary.
+		return "", false // Static imports do not establish a type boundary.
 	}
 	if _, wildcard := imports["*"]; wildcard {
-		return ""
+		return "", false
 	}
 	if strings.Contains(name, ".") {
 		// Only suffixes of a known imported or declared type are nested.
@@ -802,34 +852,49 @@ func resolveJavaType(name, packageName string, imports map[string]string) string
 			}
 		}
 		if knownType != "" {
-			return nestedJavaType(knownType, strings.TrimPrefix(name, knownType+"."), packageName)
+			return nestedJavaType(knownType, strings.TrimPrefix(name, knownType+"."), declared)
 		}
 		if isJavaTypeName(root) {
-			return ""
+			return "", false
 		}
-		return name
+		return name, javaBoundaryGrounded(name)
 	}
 	if packageName != "" && isJavaTypeName(name) {
-		return packageName + "." + name
+		return packageName + "." + name, true
 	}
-	return ""
+	return "", false
 }
 
-func nestedJavaType(outer, suffix, packageName string) string {
-	prefix := outer[:strings.LastIndex(outer, ".")+1]
-	if prefix != packageName+"." {
-		for _, segment := range strings.Split(prefix, ".") {
-			if isJavaTypeName(segment) {
-				// The imported outer may itself be nested or in an uppercase package.
-				// Preserve its source spelling rather than invent a hybrid binary ID.
-				return outer + "." + suffix
-			}
+// javaBoundaryGrounded reports whether every segment before the final type
+// name is package-like. Java permits uppercase packages and lowercase classes,
+// so a type-like interior segment leaves the package/type boundary — and with
+// it any binary nested interpretation — unconfirmed without declaration
+// evidence.
+func javaBoundaryGrounded(name string) bool {
+	lastDot := strings.LastIndexByte(name, '.')
+	if lastDot < 0 {
+		return true
+	}
+	for _, segment := range strings.Split(name[:lastDot], ".") {
+		if isJavaTypeName(segment) {
+			return false
 		}
 	}
-	return outer + "$" + strings.ReplaceAll(suffix, ".", "$")
+	return true
 }
 
-func javaLocalVariables(body, packageName string, imports map[string]string) []javaLocalVariable {
+// nestedJavaType resolves a qualified nested reference against declaration
+// evidence. A chain of type declarations in this file grounds the binary
+// nested name; anything else keeps the source spelling and reports the
+// boundary as ambiguous so binary-spelled targets stay inconclusive.
+func nestedJavaType(outer, suffix string, declared map[string]string) (string, bool) {
+	if binary, ok := declared[outer+"."+suffix]; ok {
+		return binary, true
+	}
+	return outer + "." + suffix, false
+}
+
+func javaLocalVariables(body, packageName string, imports, declared map[string]string) []javaLocalVariable {
 	scopes := javaBraceRanges(body)
 	var variables []javaLocalVariable
 	for _, match := range javaVariableRE.FindAllStringSubmatchIndex(body, -1) {
@@ -842,15 +907,16 @@ func javaLocalVariables(body, packageName string, imports map[string]string) []j
 				smallestScope = scope.end - scope.start
 			}
 		}
+		typeName, grounded := resolveJavaType(body[match[2]:match[3]], packageName, imports, declared)
 		variables = append(variables, javaLocalVariable{
-			name: body[match[4]:match[5]], typeName: resolveJavaType(body[match[2]:match[3]], packageName, imports),
+			name: body[match[4]:match[5]], resolved: javaFieldType{typeName: typeName, grounded: grounded},
 			declared: declaration, scopeEnd: scopeEnd,
 		})
 	}
 	return variables
 }
 
-func localJavaTypeAt(name string, position int, variables []javaLocalVariable) (string, bool) {
+func localJavaTypeAt(name string, position int, variables []javaLocalVariable) (javaFieldType, bool) {
 	var latest *javaLocalVariable
 	for i := range variables {
 		variable := &variables[i]
@@ -859,9 +925,9 @@ func localJavaTypeAt(name string, position int, variables []javaLocalVariable) (
 		}
 	}
 	if latest == nil {
-		return "", false
+		return javaFieldType{}, false
 	}
-	return latest.typeName, true
+	return latest.resolved, true
 }
 
 type javaBlockRange struct{ start, end int }

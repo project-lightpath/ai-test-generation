@@ -17,7 +17,13 @@ import (
 
 const (
 	MaxTestArtifactBytes = 1_048_576
-	MaxTestArtifactFiles = 10
+	// MaxTestArtifactFiles is the historical execution-lane bound. Retained
+	// artifacts admitted before the canonical generation bound must keep
+	// decoding so already-admitted runs still execute after an upgrade.
+	MaxTestArtifactFiles = 32
+	// MaxGeneratedTestFiles is the canonical generation and quality bound
+	// published by contracts/v1/generation.schema.json.
+	MaxGeneratedTestFiles = 10
 )
 
 var javaPathPattern = regexp.MustCompile(`^src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Test\.java$`)
