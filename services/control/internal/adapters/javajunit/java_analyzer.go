@@ -62,6 +62,11 @@ var (
 	javaMethodRE     = regexp.MustCompile(`(?s)([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^{}]*)\)\s*(?:throws\s+[A-Za-z_$][A-Za-z0-9_$.]*(?:\s*,\s*[A-Za-z_$][A-Za-z0-9_$.]*)*)?\s*$`)
 	javaIdentRE      = regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
 	javaCallRE       = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
+	javaFileMethodRE = regexp.MustCompile(`(?m)^[ \t]*(?:[A-Za-z_$][\w$.<>\[\],\s]*?\s+)?([A-Za-z_$][\w$]*)\s*\([^;()]*\)\s*(?:throws\s+[\w$.,\s]+)?\{`)
+
+	junit5Owner      = "org.junit.jupiter.api.Assertions"
+	junit4Owner      = "org.junit.Assert"
+	assertJOwner     = "org.assertj.core.api.Assertions"
 	javaAssertRE     = regexp.MustCompile(`\b(assert[A-Za-z0-9_$]*)\s*\(`)
 	javaAssertStmtRE = regexp.MustCompile(`\bassert\b\s*([^;]+);`)
 	javaQualifierRE  = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*\.$`)
@@ -369,6 +374,14 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		}
 		declared[dotted] = binary
 	}
+	// Same-file helper methods are fully visible to the analyzer: an
+	// unqualified call to one is a known local transfer, not an unresolved
+	// target interaction. Their bodies are not attributed to the caller's
+	// assertion scope, so a helper-mediated target stays unproven.
+	localMethods := map[string]bool{}
+	for _, match := range javaFileMethodRE.FindAllStringSubmatch(code, -1) {
+		localMethods[match[1]] = true
+	}
 	var methods []sourceMethod
 	var declarations []string
 	var contextParts []string
@@ -425,7 +438,7 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 			fields = javaFieldTypes(code[scope.start+1:scope.end-1], packageName, imports, declared)
 			fieldsByType[scope.start] = fields
 		}
-		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, declared, fields)
+		facts := summarizeJavaTest(qualifiedType+"#"+method[1], path, body, source[bodyStart:end-1], packageName, imports, declared, fields, localMethods)
 		methods = append(methods, sourceMethod{fact: facts})
 	}
 	if len(methods) > 0 {
@@ -443,7 +456,7 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 	return methods, nil
 }
 
-func summarizeJavaTest(id, path, body, originalBody, packageName string, imports, declared map[string]string, fields map[string]javaFieldType) TestFact {
+func summarizeJavaTest(id, path, body, originalBody, packageName string, imports, declared map[string]string, fields map[string]javaFieldType, localMethods map[string]bool) TestFact {
 	assertions := 0
 	trivial := 0
 	strong := 0
@@ -483,7 +496,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 			}
 		}
 		arguments := splitJavaArgs(args)
-		argumentIndexes, supportedArity := assertionTargetArgumentIndexes(name, len(arguments))
+		argumentIndexes, supportedArity := assertionTargetArgumentIndexes(name, owner, len(arguments))
 		if !supportedArity {
 			assertionAnalysisComplete = false
 			continue
@@ -510,7 +523,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 			if !slices.Contains(argumentIndexes, i) {
 				continue
 			}
-			analysis := javaTargetCalls(argument, opening+1+start, packageName, imports, fields, locals, declared)
+			analysis := javaTargetCalls(argument, opening+1+start, packageName, imports, fields, locals, declared, localMethods)
 			if !analysis.complete {
 				assertionAnalysisComplete = false
 			}
@@ -550,7 +563,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		} else if strongJavaStatement(condition) {
 			strong++
 		}
-		assertionAnalysis := javaTargetCalls(condition, match[2], packageName, imports, fields, locals, declared)
+		assertionAnalysis := javaTargetCalls(condition, match[2], packageName, imports, fields, locals, declared, localMethods)
 		assertionAnalysisComplete = assertionAnalysisComplete && assertionAnalysis.complete
 		assertionFacts = append(assertionFacts, AssertionFact{API: "assert", TargetCalls: assertionAnalysis.calls,
 			ExpressionDigest: javaFingerprint(originalBody[match[2] : match[2]+len(condition)]),
@@ -578,7 +591,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 		orderedSymbols = append(orderedSymbols, symbol)
 	}
 	sort.Strings(orderedSymbols)
-	targetAnalysis := javaTargetCalls(body, 0, packageName, imports, fields, locals, declared)
+	targetAnalysis := javaTargetCalls(body, 0, packageName, imports, fields, locals, declared, localMethods)
 	return TestFact{
 		ID: id, Path: path, Fingerprint: fingerprint, AssertionAnalysisComplete: assertionAnalysisComplete,
 		AssertionCount: assertions, TrivialAssertions: trivial, StrongAssertions: strong, Symbols: orderedSymbols,
@@ -616,9 +629,6 @@ func directJavaThrowsLambda(body, owner string, assertionStart, assertionEnd int
 }
 
 func javaAssertionOwner(name, prefix string, imports map[string]string, fields map[string]javaFieldType, locals []javaLocalVariable, position int) string {
-	const junit5 = "org.junit.jupiter.api.Assertions"
-	const junit4 = "org.junit.Assert"
-	const assertJ = "org.assertj.core.api.Assertions"
 	owner := ""
 	prefix = strings.TrimRightFunc(prefix, unicode.IsSpace)
 	if strings.HasSuffix(prefix, ".") {
@@ -657,7 +667,7 @@ func javaAssertionOwner(name, prefix string, imports map[string]string, fields m
 	} else {
 		owner = imports["@static:*"]
 	}
-	if name == "assertThat" && owner == assertJ {
+	if name == "assertThat" && owner == assertJOwner {
 		return owner
 	}
 	if !slices.Contains([]string{
@@ -667,26 +677,51 @@ func javaAssertionOwner(name, prefix string, imports map[string]string, fields m
 	}, name) {
 		return ""
 	}
-	if owner == junit5 || owner == junit4 {
+	if owner == junit5Owner || owner == junit4Owner {
 		return owner
 	}
 	return ""
 }
 
-func assertionTargetArgumentIndexes(name string, count int) ([]int, bool) {
+// assertionTargetArgumentIndexes returns the assertion arguments that carry
+// target evidence. JUnit 5 places an optional trailing message after the
+// tested values; JUnit 4 places it first. The message argument is never a
+// target-evidence argument.
+func assertionTargetArgumentIndexes(name, owner string, count int) ([]int, bool) {
 	lower := strings.ToLower(name)
+	messageLast := owner == junit5Owner
 	switch lower {
 	case "assertthat", "asserttrue", "assertfalse", "assertnull", "assertnotnull", "assertdoesnotthrow":
-		return []int{0}, count == 1
-	case "assertthrows":
-		return []int{1}, count == 2
-	case "asserttimeout", "asserttimeoutpreemptively":
-		return []int{1}, count == 2
+		switch count {
+		case 1:
+			return []int{0}, true
+		case 2:
+			if messageLast {
+				return []int{0}, true
+			}
+			return []int{1}, true
+		}
+	case "assertthrows", "asserttimeout", "asserttimeoutpreemptively":
+		switch count {
+		case 2:
+			return []int{1}, true
+		case 3:
+			if messageLast {
+				return []int{1}, true
+			}
+		}
 	case "assertequals", "assertnotequals", "assertsame", "assertnotsame", "assertarrayequals", "assertiterableequals", "assertlinesmatch":
-		return []int{0, 1}, count == 2
-	default:
-		return nil, false
+		switch count {
+		case 2:
+			return []int{0, 1}, true
+		case 3:
+			if messageLast {
+				return []int{0, 1}, true
+			}
+			return []int{1, 2}, true
+		}
 	}
+	return nil, false
 }
 
 func expectedExceptionType(name, args, packageName string, imports, declared map[string]string) string {
@@ -731,7 +766,7 @@ type javaTargetAnalysis struct {
 	grounded bool
 }
 
-func javaTargetCalls(body string, offset int, packageName string, imports map[string]string, fields map[string]javaFieldType, locals []javaLocalVariable, declared map[string]string) javaTargetAnalysis {
+func javaTargetCalls(body string, offset int, packageName string, imports map[string]string, fields map[string]javaFieldType, locals []javaLocalVariable, declared map[string]string, localMethods map[string]bool) javaTargetAnalysis {
 	calls := map[string]struct{}{}
 	complete := true
 	grounded := true
@@ -796,6 +831,11 @@ func javaTargetCalls(body string, offset int, packageName string, imports map[st
 		}
 		prefix := strings.TrimSpace(body[:match[0]])
 		if strings.HasSuffix(prefix, ".") || strings.HasSuffix(prefix, "new") {
+			continue
+		}
+		// An unqualified call to a method declared in this file is a known
+		// local transfer; unknown static or instance calls stay unresolved.
+		if localMethods[name] {
 			continue
 		}
 		complete = false

@@ -210,6 +210,66 @@ func javaAnalyzerInput(members, body, baseMembers, baseBody string) Input {
 	}
 }
 
+func TestJavaAnalyzerAcceptsJUnitMessageOverloads(t *testing.T) {
+	for _, tc := range []struct {
+		name, imports, body string
+		complete            bool
+	}{
+		{"junit5 assertTrue message last", "import static org.junit.jupiter.api.Assertions.*;", `assertTrue(counter.value() > 0, "message: " + label);`, true},
+		{"junit5 assertEquals message last", "import static org.junit.jupiter.api.Assertions.*;", `assertEquals(1, counter.value(), "message");`, true},
+		{"junit4 assertTrue message first", "import static org.junit.Assert.*;", `assertTrue("message", counter.value() > 0);`, true},
+		{"junit4 assertEquals message first", "import static org.junit.Assert.*;", `assertEquals("message", 1, counter.value());`, true},
+		{"unsupported arity", "import static org.junit.jupiter.api.Assertions.*;", `assertTrue(counter.value() > 0, label, label);`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := "package sample; " + tc.imports + " class CounterTest { private Counter counter; private String label; @Test void readsCounter() { " + tc.body + " } }"
+			input := javaAnalyzerInput("", "", "", "")
+			input.Analysis = AnalyzeJava([]SourceFile{{Path: "tests/CounterTest.java", Content: []byte(source)}}, analyzerIdentity(), input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest)
+			fact := input.Analysis.Tests[0]
+			if fact.AssertionAnalysisComplete != tc.complete {
+				t.Fatalf("assertion analysis complete = %t, want %t; facts = %+v", fact.AssertionAnalysisComplete, tc.complete, fact)
+			}
+			if tc.complete && fact.AssertionCount != 1 {
+				t.Fatalf("assertion count = %d, want 1", fact.AssertionCount)
+			}
+		})
+	}
+}
+
+func TestJavaAnalyzerTreatsSameFileHelperCallsAsKnown(t *testing.T) {
+	helper := `package sample; import static org.junit.jupiter.api.Assertions.*;
+class CounterTest {
+	private Counter counter;
+	@Test void readsCounter() { assertTrue(isPositive(counter.value())); }
+	private boolean isPositive(int value) { return value > 0; }
+}`
+	unknown := `package sample; import static org.junit.jupiter.api.Assertions.*;
+class CounterTest {
+	private Counter counter;
+	@Test void readsCounter() { assertTrue(unknownStatic(counter.value())); }
+}`
+	for _, tc := range []struct {
+		name, source string
+		complete     bool
+		want         CheckStatus
+	}{
+		{"same-file helper", helper, true, CheckPass},
+		{"undeclared static call", unknown, false, CheckInconclusive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := javaAnalyzerInput("", "", "", "")
+			input.Analysis = AnalyzeJava([]SourceFile{{Path: "tests/CounterTest.java", Content: []byte(tc.source)}}, analyzerIdentity(), input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest)
+			fact := input.Analysis.Tests[0]
+			if fact.AssertionAnalysisComplete != tc.complete {
+				t.Fatalf("assertion analysis complete = %t, want %t; facts = %+v", fact.AssertionAnalysisComplete, tc.complete, fact)
+			}
+			if got := analysisStatus(input); got != tc.want {
+				t.Fatalf("status = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
 	for _, tc := range []struct {
 		name, imports, body, target string
@@ -240,8 +300,8 @@ func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
 		{"declared deep nesting source spelling", "class A { class B { class C {} } }", `assertEquals(1, new A.B.C().value());`, "sample.A.B.C#value", CheckPass},
 		{"nested variable type", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer$Inner#value", CheckInconclusive},
 		{"nested variable type source spelling", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer.Inner#value", CheckPass},
-		{"unrelated nested method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().other());`, "sample.Outer$Inner#value", CheckInconclusive},
-		{"unrelated nested type", "import sample.Outer;", `assertEquals(1, new Outer.Other().value());`, "sample.Outer$Inner#value", CheckInconclusive},
+		{"unrelated nested method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().other());`, "sample.Outer$Inner#value", CheckFail},
+		{"unrelated nested type", "import sample.Outer;", `assertEquals(1, new Outer.Other().value());`, "sample.Outer$Inner#value", CheckFail},
 		{"literal dollar type", "", `assertEquals(1, new Outer$Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
 		{"imported dollar type", "import other.Outer$Inner;", `assertEquals(1, new Outer$Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
 		{"ambiguous nested import", "import other.Outer.Inner;", `assertEquals(1, new Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
@@ -251,7 +311,7 @@ func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
 		{"literal dollar method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckInconclusive},
 		{"literal dollar method source spelling", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer.Inner#get$value", CheckPass},
 		{"declared dollar method", "class Outer { static class Inner {} }", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckPass},
-		{"dollar method is not a separator", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get.value", CheckInconclusive},
+		{"dollar method is not a separator", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get.value", CheckFail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := javaAnalyzerInput("", tc.body, "", "")

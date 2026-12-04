@@ -480,7 +480,20 @@ func TestServicePublicationRestartAfterCleanupUsesJournaledEvidence(t *testing.T
 	defer cancel()
 	h.artifacts.cancelFinal = cancel
 	h.artifacts.cancelFinalPut.Store(true)
-	if worked, err := h.service.DriveOnce(ctx); !worked || !errors.Is(err, context.Canceled) {
+	var worked bool
+	var err error
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		worked, err = h.service.DriveOnce(ctx)
+		if worked || err != nil {
+			break
+		}
+		// Scheduling uses the database clock, which can trail the test host.
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !worked || !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted final publication worked=%t err=%v", worked, err)
 	}
 	if run := h.run(t); !reflect.DeepEqual(run, before) {

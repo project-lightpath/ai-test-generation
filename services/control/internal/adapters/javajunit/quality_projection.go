@@ -86,17 +86,12 @@ func loadCompletedQualityEvidence(ctx context.Context, reader quality.ArtifactRe
 	if m.RunID != run.RunID || m.Attempt != p.Accepted || m.ProfileDigest != run.Request.ProfileDigest || m.TestDigest != p.TestDigest || m.PatchDigest != p.PatchDigest {
 		return out, errQualityProjectionUnavailable
 	}
-	var binding struct {
-		SchemaVersion string          `json:"schema_version"`
-		ProfileDigest string          `json:"profile_digest"`
-		Profile       json.RawMessage `json:"profile"`
-		Image         string          `json:"local_image_id"`
-	}
+	var binding qualityProfileBinding
 	if err := load(m.ProfileDigest, &binding); err != nil {
 		return out, fmt.Errorf("read immutable workload profile: %w", err)
 	}
-	profile, err := localworker.DecodeProfile(binding.Profile)
-	if err != nil || binding.SchemaVersion != "1" || binding.Image == "" || !qualityDocumentDigest(binding.ProfileDigest) || profile.ExecutionPair == nil ||
+	profile, err := decodeBoundProfileQuality(binding)
+	if err != nil || binding.Image == "" || !qualityDocumentDigest(binding.ProfileDigest) || profile.ExecutionPair == nil ||
 		profile.ID != run.Request.ProfileID || profile.Version != run.Request.ProfileVersion || profile.RepositoryURL != run.Request.RepositoryURL ||
 		profile.ExecutionPair.BaseCommit != run.ResolvedCommit || profile.ExecutionPair.BaseCommit != o.Subjects[0].Commit ||
 		profile.ExecutionPair.CandidateCommit != o.Subjects[1].Commit {
@@ -176,6 +171,32 @@ func projectFocusedResult(spec execution.TaskSpec, specBytes []byte, observation
 }
 
 // ProjectCompletedQualityPair is retryable and has no dispatch side effects.
+// qualityProfileBinding is the retained workload binding that pins a profile
+// file digest to the exact local worker image.
+type qualityProfileBinding struct {
+	SchemaVersion string          `json:"schema_version"`
+	ProfileDigest string          `json:"profile_digest"`
+	Profile       json.RawMessage `json:"profile"`
+	Image         string          `json:"local_image_id"`
+}
+
+// decodeBoundProfileQuality decodes the profile embedded in a retained
+// workload binding. json.Marshal compacts the embedded raw profile bytes, so a
+// digest recomputed from the decoded artifact is not byte-stable; the binding's
+// recorded profile digest is the authoritative file identity and is restored
+// onto the decoded profile.
+func decodeBoundProfileQuality(binding qualityProfileBinding) (localworker.Profile, error) {
+	if binding.SchemaVersion != "1" {
+		return localworker.Profile{}, errQualityProjectionUnavailable
+	}
+	profile, err := localworker.DecodeProfile(binding.Profile)
+	if err != nil {
+		return localworker.Profile{}, err
+	}
+	profile.Digest = binding.ProfileDigest
+	return profile, nil
+}
+
 func (q *QualityFlow) ProjectCompletedQualityPair(ctx context.Context, run testgenflow.Run) (execution.PairRecord, error) {
 	approval := q.config.ProfileApproval
 	if approval.ApprovedProfileDigest != run.Request.ProfileDigest || run.Request.Generation == nil || q.config.ExecutionAPI == nil || !q.config.ExecutionAPI.QualityReady() {

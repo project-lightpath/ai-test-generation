@@ -13,6 +13,7 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/quality"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
@@ -136,6 +137,49 @@ func TestQualityPlanKeepsNonUnitGapsAsStatedGaps(t *testing.T) {
 	f.approvedPlan.Scenarios[0].TestLevel = "integration"
 	if _, err := f.buildPlan(); err == nil || !strings.Contains(err.Error(), "materialized objective") {
 		t.Fatalf("materialized non-unit scenario was not rejected: %v", err)
+	}
+}
+
+func TestBoundProfileDigestSurvivesBindingCompaction(t *testing.T) {
+	// The shipped differential profile is indented on disk.
+	raw, err := os.ReadFile("../../../../../workers/java17-maven/profile-quality-pair-online.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := localworker.DecodeProfile(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// localworker retains the binding as a marshaled document embedding the
+	// raw profile bytes; json.Marshal compacts json.RawMessage content.
+	binding, err := json.Marshal(qualityProfileBinding{
+		SchemaVersion: "1", ProfileDigest: profile.Digest,
+		Profile: json.RawMessage(raw), Image: "sha256:" + strings.Repeat("a", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded qualityProfileBinding
+	if err := json.Unmarshal(binding, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := localworker.DecodeProfile(decoded.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compacted.Digest == profile.Digest {
+		t.Fatal("expected the embedded profile bytes to be compacted by marshaling")
+	}
+	restored, err := decodeBoundProfileQuality(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Digest != profile.Digest || restored.ID != profile.ID || restored.Version != profile.Version ||
+		restored.ExecutionPair.BaseCommit != profile.ExecutionPair.BaseCommit || restored.ExecutionPair.CandidateCommit != profile.ExecutionPair.CandidateCommit {
+		t.Fatalf("authoritative binding identity was not restored: %s != %s", restored.Digest, profile.Digest)
+	}
+	if _, err := decodeBoundProfileQuality(qualityProfileBinding{SchemaVersion: "2"}); err == nil {
+		t.Fatal("unknown binding schema was accepted")
 	}
 }
 

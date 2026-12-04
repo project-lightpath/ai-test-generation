@@ -694,6 +694,26 @@ func validOpaqueIdentity(value string) bool {
 	return true
 }
 
+// callsMayAliasTargets reports whether any recorded call could be a target
+// symbol recorded under a different nested-type spelling. A binary nested name
+// and its source spelling differ only in the type separator; when the analysis
+// could not ground that boundary, the recorded spelling cannot prove the
+// differently spelled target absent.
+func callsMayAliasTargets(calls, targets []string) bool {
+	normalized := make([]string, 0, len(calls))
+	for _, call := range calls {
+		typeName, method, _ := strings.Cut(call, "#")
+		normalized = append(normalized, strings.ReplaceAll(typeName, "$", ".")+"#"+method)
+	}
+	for _, target := range targets {
+		typeName, method, _ := strings.Cut(target, "#")
+		if slices.Contains(normalized, strings.ReplaceAll(typeName, "$", ".")+"#"+method) {
+			return true
+		}
+	}
+	return false
+}
+
 func analysisStatus(input Input) CheckStatus {
 	if input.Analysis.Unsupported != "" {
 		return CheckInconclusive
@@ -764,9 +784,9 @@ func analysisStatus(input Input) CheckStatus {
 				assertedCalls = append(assertedCalls, assertion.TargetCalls...)
 			}
 			if len(assertedCalls) > 0 {
-				if !fact.TargetAnalysisComplete {
-					// The analyzer could not resolve every target identity, so
-					// a missing target cannot be proven absent.
+				if !fact.TargetAnalysisComplete && callsMayAliasTargets(assertedCalls, objective.TargetSymbols) {
+					// A recorded call that differs from the target only by
+					// nested-type spelling cannot prove the target absent.
 					return CheckInconclusive
 				}
 				return CheckFail
