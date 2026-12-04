@@ -47,8 +47,14 @@ func (s *Scenario) UnmarshalJSON(raw []byte) error {
 			return fmt.Errorf("null plan scenario mapping field")
 		}
 	}
+	if raw, exists := fields["test_level"]; exists {
+		var level string
+		if json.Unmarshal(raw, &level) != nil || level == "" {
+			return fmt.Errorf("invalid plan test level")
+		}
+	}
 	type scenario Scenario
-	return json.Unmarshal(raw, (*scenario)(s))
+	return agentworker.DecodeStrictJSON(raw, (*scenario)(s))
 }
 
 type Plan struct {
@@ -71,9 +77,9 @@ type codeOutput struct {
 }
 
 var testPathPattern = regexp.MustCompile(`^src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Test\.java$`)
-var suggestedIDPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_.$]*#[A-Za-z_$][A-Za-z0-9_$]*$`)
-var planTestIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z_]*$`)
+var planTestIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*$`)
 var targetSymbolPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+#[A-Za-z_$][A-Za-z0-9_$]*$`)
+var repositoryPathPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$`)
 
 func text(value string) bool {
 	return strings.TrimSpace(value) != "" && len(value) <= 16384 && utf8.ValidString(value) && !strings.ContainsRune(value, 0)
@@ -117,8 +123,20 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 	seen := map[string]bool{}
 	assignedTestIDs := map[string]bool{}
 	for _, scenario := range plan.Scenarios {
-		if !text(scenario.Name) || !text(scenario.Behavior) || !text(scenario.Oracle) || !testPathPattern.MatchString(scenario.TestPath) || len(scenario.SourcePaths) < 1 || len(scenario.SourcePaths) > 128 || seen[scenario.Name] {
+		if !text(scenario.Name) || !text(scenario.Behavior) || !text(scenario.Oracle) || len(scenario.TestPath) > 240 || len(scenario.SourcePaths) < 1 || len(scenario.SourcePaths) > 128 || seen[scenario.Name] {
 			return fmt.Errorf("invalid plan scenario")
+		}
+		switch scenario.TestLevel {
+		case "", "unit":
+			if !testPathPattern.MatchString(scenario.TestPath) {
+				return fmt.Errorf("invalid unit plan test path")
+			}
+		case "integration", "functional", "end_to_end":
+			if !repositoryPathPattern.MatchString(scenario.TestPath) || slices.ContainsFunc(strings.Split(scenario.TestPath, "/"), func(part string) bool { return part == "." || part == ".." }) {
+				return fmt.Errorf("invalid non-unit plan test path")
+			}
+		default:
+			return fmt.Errorf("invalid plan test level")
 		}
 		seen[scenario.Name] = true
 		for subject, outcome := range scenario.ExpectedOutcomes {
@@ -157,34 +175,57 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 
 func validateCode(task agentworker.Task, raw []byte) ([]string, error) {
 	var code codeOutput
-	if agentworker.DecodeStrictJSON(raw, &code) != nil || !text(code.Summary) || len(code.Files) < 1 || len(code.Files) > 32 || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > 128 || !texts(code.Limitations) {
+	if agentworker.DecodeStrictJSON(raw, &code) != nil || !text(code.Summary) || len(code.Files) < 1 || len(code.Files) > localworker.MaxTestArtifactFiles || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > 128 || !texts(code.Limitations) {
 		return nil, fmt.Errorf("invalid code output")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	if bytes.Equal(bytes.TrimSpace(fields["unimplemented_scenarios"]), []byte("null")) {
+		return nil, fmt.Errorf("invalid null unimplemented scenarios")
+	}
+	sourcePaths := map[string]bool{}
 	for _, file := range task.Source.Files {
 		if artifact.Digest([]byte(file.Content)) != file.Digest {
 			return nil, fmt.Errorf("source file digest mismatch")
 		}
+		sourcePaths[file.Path] = true
 	}
 	var plan Plan
-	if agentworker.DecodeStrictJSON(task.Prior.Plan, &plan) != nil || len(plan.Scenarios) == 0 {
+	if validatePlan(task, task.Prior.Plan) != nil || agentworker.DecodeStrictJSON(task.Prior.Plan, &plan) != nil {
 		return nil, fmt.Errorf("code requires validated prior plan")
 	}
-	allowed := map[string]bool{}
+	allowed := map[string]Scenario{}
 	for _, scenario := range plan.Scenarios {
-		allowed[scenario.TestPath] = true
+		allowed[scenario.TestPath] = scenario
+	}
+	if len(code.UnimplementedScenarios) > 128 {
+		return nil, fmt.Errorf("unimplemented scenario count exceeds limit")
+	}
+	accounted := map[string]bool{}
+	for _, entry := range code.UnimplementedScenarios {
+		if !text(entry.Name) || !text(entry.Reason) || accounted[entry.Name] || !slices.ContainsFunc(plan.Scenarios, func(s Scenario) bool { return s.Name == entry.Name }) {
+			return nil, fmt.Errorf("invalid or duplicate unimplemented scenario")
+		}
+		accounted[entry.Name] = true
 	}
 	seen := map[string]bool{}
 	paths := make([]string, 0, len(code.Files))
 	for _, file := range code.Files {
-		if !testPathPattern.MatchString(file.Path) || !allowed[file.Path] || seen[file.Path] || len(file.Content) == 0 || len(file.Content) > 128*1024 || strings.ContainsRune(file.Content, 0) || !strings.HasSuffix(file.Content, "\n") {
+		scenario, planned := allowed[file.Path]
+		if len(file.Path) > 240 || !testPathPattern.MatchString(file.Path) || !planned || scenario.TestLevel != "" && scenario.TestLevel != "unit" || seen[file.Path] || sourcePaths[file.Path] || strings.TrimSpace(file.Content) == "" || len(file.Content) > 128*1024 || !utf8.ValidString(file.Content) || strings.ContainsRune(file.Content, 0) || !strings.HasSuffix(file.Content, "\n") {
 			return nil, fmt.Errorf("code must contain only unique planned bounded test files")
 		}
 		seen[file.Path] = true
 		paths = append(paths, file.Path)
 	}
+	for _, scenario := range plan.Scenarios {
+		if !seen[scenario.TestPath] && !accounted[scenario.Name] {
+			return nil, fmt.Errorf("code omitted a planned scenario without a stated gap")
+		}
+	}
 	seen = map[string]bool{}
 	for _, id := range code.SuggestedTestIDs {
-		if !suggestedIDPattern.MatchString(id) || seen[id] {
+		if len(id) > 512 || !planTestIDPattern.MatchString(id) || seen[id] {
 			return nil, fmt.Errorf("invalid suggested test identity")
 		}
 		seen[id] = true

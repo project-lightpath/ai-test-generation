@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -43,6 +44,9 @@ type TestGenerationConfig struct {
 
 type TestGenerationAPI struct {
 	ProjectQualityPair   func(context.Context, testgenflow.Run) (execution.PairRecord, error)
+	Authenticator        Authenticator
+	Authorizer           Authorizer
+	Audit                AuditRecorder
 	Repository           testgenflow.Repository
 	Config               TestGenerationConfig
 	Artifacts            artifact.Store
@@ -140,6 +144,9 @@ func (a *TestGenerationAPI) Register(mux *http.ServeMux) {
 
 func (a *TestGenerationAPI) Ready() bool {
 	if a == nil || a.Repository == nil || len(a.Config.BearerToken) < 24 || strings.ContainsAny(a.Config.BearerToken, "\x00\r\n") || a.Config.MaxAttempts < 1 || a.Config.MaxAttempts > testgenflow.DefaultMaxGenerationAttempts {
+		return false
+	}
+	if a.ProjectQualityPair != nil && (a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil) {
 		return false
 	}
 	request := testgenflow.Request{
@@ -283,7 +290,16 @@ func (a *TestGenerationAPI) getRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *TestGenerationAPI) projectQualityPair(w http.ResponseWriter, r *http.Request) {
+	if !a.Ready() || a.ProjectQualityPair == nil {
+		writeTestGenerationError(w, http.StatusServiceUnavailable, "test_generation_unconfigured")
+		return
+	}
 	if !a.authenticate(w, r) {
+		return
+	}
+	access := ExecutionAPI{Authenticator: a.Authenticator, Authorizer: a.Authorizer}
+	principal, ok := access.authenticate(w, r)
+	if !ok || !access.authorize(w, r, principal, PermissionEvaluateQuality, r.PathValue("runID")) {
 		return
 	}
 	run, err := a.Repository.GetRun(r.Context(), r.PathValue("runID"))
@@ -293,6 +309,17 @@ func (a *TestGenerationAPI) projectQualityPair(w http.ResponseWriter, r *http.Re
 	}
 	if err != nil {
 		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+		return
+	}
+	// Projection has no caller-controlled input: the immutable completed run
+	// revision identifies the same operation on every retry.
+	requestDigest := digestBytes([]byte(fmt.Sprintf("atg.local_quality_pair_projection:1.0:%s:%d", run.RunID, run.Revision)))
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionEvaluateQuality, Resource: run.RunID,
+		IdempotencyKey: "quality-pair:" + strings.TrimPrefix(requestDigest, "sha256:"),
+		RequestDigest:  requestDigest, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	pair, err := a.ProjectQualityPair(r.Context(), run)

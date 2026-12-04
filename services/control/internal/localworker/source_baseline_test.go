@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -107,6 +109,31 @@ func TestMaterializeSourceBaselineRequiresPinnedTreeAbsence(t *testing.T) {
 				if got != nil || err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
 					t.Errorf("%s: baseline = %q, error = %v; want %q", tc.path, got, err, tc.diagnostic)
 				}
+			}
+		})
+	}
+}
+
+func TestSourceBaselineAndArtifactShareCanonicalFileBound(t *testing.T) {
+	evidence, reader := gitSourceFixture(t, "sha1")
+	for _, count := range []int{0, 1, 10, 11, 32, 33} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			paths := make([]string, count)
+			files := make([]TestFile, count)
+			ids := make([]string, count)
+			for i := range count {
+				paths[i] = fmt.Sprintf("src/test/java/example/Generated%dTest.java", i)
+				files[i] = TestFile{Path: paths[i], Content: "class GeneratedTest {}\n"}
+				ids[i] = fmt.Sprintf("example.Generated%dTest#test1", i)
+			}
+			valid := count >= 1 && count <= 10
+			baseline, err := MaterializeSourceBaseline(t.Context(), reader, evidence, evidence.SourceCommit, paths)
+			if (err == nil) != valid || valid && string(baseline) != "{}" {
+				t.Fatalf("baseline for %d files: %q, %v", count, baseline, err)
+			}
+			raw, _ := json.Marshal(TestArtifact{SchemaVersion: "1", Files: files, ExpectedTestIDs: ids})
+			if _, err := DecodeTestArtifact(raw); (err == nil) != valid {
+				t.Fatalf("artifact for %d files: %v", count, err)
 			}
 		})
 	}

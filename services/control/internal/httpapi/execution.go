@@ -261,7 +261,7 @@ func (a *ExecutionAPI) createPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
-	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil {
+	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
 		unavailable(w, r)
 		return
 	}
@@ -271,6 +271,12 @@ func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.authorize(w, r, principal, PermissionReadPair, pairID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadPair, Resource: pairID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	pair, err := a.Repository.GetPair(r.Context(), pairID)
@@ -287,7 +293,7 @@ func (a *ExecutionAPI) getPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *ExecutionAPI) getTask(w http.ResponseWriter, r *http.Request) {
-	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil {
+	if a == nil || a.Repository == nil || a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil {
 		unavailable(w, r)
 		return
 	}
@@ -297,6 +303,12 @@ func (a *ExecutionAPI) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !a.authorize(w, r, principal, PermissionReadTask, taskID) {
+		return
+	}
+	if err := a.Audit.RecordAuthorization(r.Context(), AuditEvent{
+		Principal: principal, Permission: PermissionReadTask, Resource: taskID, AuthorizedAt: a.now(),
+	}); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "authorization audit is unavailable")
 		return
 	}
 	task, err := a.Repository.GetTask(r.Context(), taskID)

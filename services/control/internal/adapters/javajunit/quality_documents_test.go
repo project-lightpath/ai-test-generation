@@ -2,6 +2,7 @@ package javajunit
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -126,6 +127,39 @@ func TestQualityDocumentsRejectUnboundEvidence(t *testing.T) {
 	}
 	if _, err := f.buildGeneration(plan, f.materialization.PlanRef); err == nil || !strings.Contains(err.Error(), "canonical Plan") {
 		t.Fatalf("the worker Plan receipt must not replace the canonical Plan digest: %v", err)
+	}
+}
+
+func TestQualityDocumentFileBoundMatchesPublishedGeneration(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../contracts/v1/generation.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			ChangedFiles struct {
+				MaxItems int `json:"maxItems"`
+			} `json:"changed_files"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if schema.Properties.ChangedFiles.MaxItems != qualityGenerationMaxFiles {
+		t.Fatalf("adapter file bound %d differs from published bound %d", qualityGenerationMaxFiles, schema.Properties.ChangedFiles.MaxItems)
+	}
+	for _, count := range []int{0, 1, 10, 11, 32, 1000} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			f := newQualityDocumentFixture(t)
+			f.work.ChangedTestPaths = nil
+			for i := 0; i < count; i++ {
+				f.work.ChangedTestPaths = append(f.work.ChangedTestPaths, fmt.Sprintf("src/test/java/sample/Counter%dTest.java", i))
+			}
+			err := validateQualityDocumentInputs(f.work, f.materialization)
+			if want := count >= 1 && count <= 10; (err == nil) != want {
+				t.Fatalf("%d changed paths: error = %v, want accepted = %v", count, err, want)
+			}
+		})
 	}
 }
 

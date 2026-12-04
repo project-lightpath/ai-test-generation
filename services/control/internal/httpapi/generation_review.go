@@ -113,6 +113,10 @@ func (a *TestGenerationAPI) reviewGeneration(w http.ResponseWriter, r *http.Requ
 			writeTestGenerationError(w, http.StatusConflict, "review_decision_conflict")
 			return
 		}
+		// This exact decision is already durable. Do not synthesize a new event
+		// with the client's refreshed revision or repeat artifact retention.
+		writeTestGenerationResponse(w, http.StatusAccepted, run)
+		return
 	} else {
 		if run.Checkpoint == nil || run.Status != testgenflow.StatusWaitingReview || run.Checkpoint.ID != input.CheckpointID || run.Checkpoint.Stage != input.Stage || run.Checkpoint.ArtifactRef != input.ArtifactRef {
 			writeTestGenerationError(w, http.StatusConflict, "checkpoint_not_current")

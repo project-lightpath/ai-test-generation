@@ -3,6 +3,7 @@ package javajunit
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
@@ -206,5 +207,143 @@ func javaAnalyzerInput(members, body, baseMembers, baseBody string) Input {
 		}}},
 		Generation: quality.Generation{Tests: execution.Artifact{Digest: testsDigest}, BaselineTests: execution.Artifact{Digest: baselineDigest}},
 		Analysis:   AnalyzeJava([]SourceFile{file}, analyzerIdentity(), testsDigest, baselineDigest),
+	}
+}
+
+func TestJavaAnalyzerNestedTargetNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, imports, body, target string
+		want                        CheckStatus
+	}{
+		{"same package nested", "import sample.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"source spelled nested", "import sample.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer.Inner#value", CheckPass},
+		{"imported outer", "import other.Outer;", `assertEquals(1, new Outer.Inner().value());`, "other.Outer$Inner#value", CheckPass},
+		{"imported subpackage outer", "import sample.sub.Outer;", `assertEquals(1, new Outer.Inner().value());`, "sample.sub.Outer$Inner#value", CheckPass},
+		{"imported subpackage type", "import sample.sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.sub.Counter#value", CheckPass},
+		{"imported uppercase subpackage type", "import sample.Sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.Sub.Counter#value", CheckPass},
+		{"imported uppercase subpackage not nesting", "import sample.Sub.Counter;", `assertEquals(1, new Counter().value());`, "sample.Sub$Counter#value", CheckFail},
+		{"ambiguous imported outer source spelling", "import sample.Sub.Counter;", `assertEquals(1, new Counter.Inner().value());`, "sample.Sub.Counter.Inner#value", CheckPass},
+		{"ambiguous imported outer not hybrid binary", "import sample.Sub.Counter;", `assertEquals(1, new Counter.Inner().value());`, "sample.Sub.Counter$Inner#value", CheckFail},
+		{"imported nested outer not hybrid binary", "import other.Outer.Inner;", `assertEquals(1, new Inner.Deep().value());`, "other.Outer.Inner$Deep#value", CheckFail},
+		{"qualified nested", "import sample.Outer;", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"declared outer", "class Outer { static class Inner {} }", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"declared qualified outer", "class Outer { static class Inner {} }", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer$Inner#value", CheckPass},
+		{"nested variable type", "import other.Outer;", `Outer.Inner counter = new Outer.Inner(); assertEquals(1, counter.value());`, "other.Outer$Inner#value", CheckPass},
+		{"unrelated nested method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().other());`, "sample.Outer$Inner#value", CheckFail},
+		{"unrelated nested type", "import sample.Outer;", `assertEquals(1, new Outer.Other().value());`, "sample.Outer$Inner#value", CheckFail},
+		{"literal dollar type", "", `assertEquals(1, new Outer$Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
+		{"imported dollar type", "import other.Outer$Inner;", `assertEquals(1, new Outer$Inner().value());`, "other.Outer$Inner#value", CheckInconclusive},
+		{"ambiguous nested import", "import other.Outer.Inner;", `assertEquals(1, new Inner().value());`, "other.Outer$Inner#value", CheckFail},
+		{"unresolved relative nesting", "", `assertEquals(1, new Outer.Inner().value());`, "sample.Outer$Inner#value", CheckInconclusive},
+		{"static import is not a type boundary", "import static other.Outer.Counter;", `assertEquals(1, new Counter().value());`, "sample.Counter#value", CheckInconclusive},
+		{"literal dollar method", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get$value", CheckPass},
+		{"dollar method is not a separator", "import sample.Outer;", `assertEquals(1, new Outer.Inner().get$value());`, "sample.Outer$Inner#get.value", CheckFail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := javaAnalyzerInput("", tc.body, "", "")
+			if tc.imports != "" {
+				source := `package sample; ` + tc.imports + ` import static org.junit.jupiter.api.Assertions.*; class CounterTest { @Test void readsCounter() { ` + tc.body + ` } }`
+				input.Analysis = AnalyzeJava([]SourceFile{{Path: "tests/CounterTest.java", Content: []byte(source)}}, analyzerIdentity(), input.Generation.Tests.Digest, input.Generation.BaselineTests.Digest)
+			}
+			input.Plan.Objectives[0].TargetSymbols = []string{tc.target}
+			if got := analysisStatus(input); got != tc.want {
+				t.Fatalf("status = %s, want %s; analysis = %+v", got, tc.want, input.Analysis)
+			}
+			if tc.want == CheckPass && !slices.Contains(input.Analysis.Tests[0].Assertions[0].TargetCalls, tc.target) {
+				t.Fatalf("assertion did not retain canonical target %q: %+v", tc.target, input.Analysis)
+			}
+		})
+	}
+}
+
+func TestJavaAnalyzerPreservesQualifiedPackageSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name, members, body, actual, falseTarget string
+	}{
+		{"subpackage constructor", "", `assertEquals(1, new sample.sub.Counter().value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
+		{"uppercase subpackage constructor", "", `assertEquals(1, new sample.Sub.Counter().value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value"},
+		{"unresolved qualified nesting", "", `assertEquals(1, new sample.Outer.Inner().value());`, "sample.Outer.Inner#value", "sample.Outer$Inner#value"},
+		{"subpackage variable", "", `sample.sub.Counter counter = new sample.sub.Counter(); assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
+		{"uppercase subpackage variable", "", `sample.Sub.Counter counter = new sample.Sub.Counter(); assertEquals(1, counter.value());`, "sample.Sub.Counter#value", "sample.Sub$Counter#value"},
+		{"subpackage field", `sample.sub.Counter counter;`, `assertEquals(1, counter.value());`, "sample.sub.Counter#value", "sample.sub$Counter#value"},
+		{"subpackage dollar method", "", `assertEquals(1, new sample.sub.Counter().get$value());`, "sample.sub.Counter#get$value", "sample.sub$Counter#get$value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := javaAnalyzerInput(tc.members, tc.body, "", "")
+			if input.Analysis.Unsupported != "" || len(input.Analysis.Tests) != 1 || len(input.Analysis.Tests[0].Assertions) != 1 {
+				t.Fatalf("analysis = %+v", input.Analysis)
+			}
+			fact := input.Analysis.Tests[0]
+			if !slices.Equal(fact.TargetCalls, []string{tc.actual}) || !slices.Equal(fact.Assertions[0].TargetCalls, []string{tc.actual}) {
+				t.Fatalf("qualified target was rewritten or aliased: %+v", fact)
+			}
+			input.Plan.Objectives[0].TargetSymbols = []string{tc.actual}
+			if got := analysisStatus(input); got != CheckPass {
+				t.Fatalf("actual qualified target status = %s, want pass", got)
+			}
+			input.Plan.Objectives[0].TargetSymbols = []string{tc.falseTarget}
+			if got := analysisStatus(input); got != CheckFail {
+				t.Fatalf("fabricated dollar target status = %s, want fail", got)
+			}
+		})
+	}
+}
+
+func TestJavaExpressionNormalizationPreservesLiteralsAndTokens(t *testing.T) {
+	for _, tc := range []struct {
+		left, right string
+		equal       bool
+	}{
+		{`counter . value ( )`, `counter.value()`, true},
+		{`"a b"`, `"ab"`, false},
+		{`"a,b"`, `"ab"`, false},
+		{`"a \" b"`, `"a\"b"`, false},
+		{`"a \\ b"`, `"a\\b"`, false},
+		{`' '`, `'\t'`, false},
+		{"\"\"\"\na b\n\"\"\"", "\"\"\"\nab\n\"\"\"", false},
+		{`a + + b`, `a ++ b`, false},
+		{`new Counter()`, `newCounter()`, false},
+	} {
+		if got := normalizeJavaExpr(tc.left) == normalizeJavaExpr(tc.right); got != tc.equal {
+			t.Errorf("normalize(%q) == normalize(%q): %v, want %v", tc.left, tc.right, got, tc.equal)
+		}
+	}
+}
+
+func TestJavaAnalyzerTrivialAssertionsPreserveLiteralContents(t *testing.T) {
+	for _, tc := range []struct {
+		args string
+		want int
+	}{
+		{`"a b", "ab"`, 0},
+		{`"a b", "a b"`, 1},
+		{`"a,b", "ab"`, 0},
+		{`"a,b", "a,b"`, 1},
+		{`"a b" /* same literal */, "a b"`, 1},
+		{`"a) b", "a)b"`, 0},
+		{`"a \" b", "a\"b"`, 0},
+		{`' ', '\t'`, 0},
+		{"\"\"\"\na b\n\"\"\", \"\"\"\nab\n\"\"\"", 0},
+		{`new Counter().value(), new Counter() . value ( )`, 1},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			input := javaAnalyzerInput("", "assertEquals("+tc.args+");", "", "")
+			if input.Analysis.Unsupported != "" || len(input.Analysis.Tests) != 1 {
+				t.Fatalf("analysis = %+v", input.Analysis)
+			}
+			fact := input.Analysis.Tests[0]
+			if fact.TrivialAssertions != tc.want || fact.AssertionCount != 1 || !fact.AssertionAnalysisComplete {
+				t.Fatalf("literal classification = %+v, want %d trivial assertion", fact, tc.want)
+			}
+			if args := splitJavaArgs(tc.args); len(args) != 2 || strings.TrimSpace(args[0]) == "" {
+				t.Fatalf("literal-safe arguments = %q", args)
+			}
+		})
+	}
+	for _, body := range []string{`assertNotNull("a b");`, `assertTrue(true /* constant */);`} {
+		input := javaAnalyzerInput("", body, "", "")
+		if fact := input.Analysis.Tests[0]; fact.TrivialAssertions != 1 {
+			t.Fatalf("constant assertion was not trivial: %s: %+v", body, fact)
+		}
 	}
 }

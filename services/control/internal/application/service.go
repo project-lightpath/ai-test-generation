@@ -128,6 +128,11 @@ func New(config Config) (*Service, error) {
 		api.ReconcileGeneration = service.reconcileUnknownPlan
 		if config.QualityFlow != nil {
 			api.ProjectQualityPair = config.QualityFlow.ProjectCompletedQualityPair
+			if config.QualityAPI != nil {
+				api.Authenticator = config.QualityAPI.Authenticator
+				api.Authorizer = config.QualityAPI.Authorizer
+				api.Audit = config.QualityAPI.Audit
+			}
 		}
 	}
 	if !api.Ready() {

@@ -17,6 +17,7 @@ TEST_PATH = r"src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Te
 TEST_ID = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*"
 TARGET_SYMBOL = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+#[A-Za-z_$][A-Za-z0-9_$]*"
 TEST_LEVELS = ("unit", "integration", "functional", "end_to_end")
+MAX_TEST_FILES = 10
 EXPECTED_OUTCOMES = ("pass", "fail", "any")
 REVIEW_LIMITATION = (
     "Human review required; suggested_test_ids are non-authoritative. "
@@ -24,7 +25,7 @@ REVIEW_LIMITATION = (
 )
 
 JAVA_JUNIT_INSTRUCTIONS = (
-    "Java/JUnit policy: generated files must be new src/test/java/*Test.java files. "
+    "Java/JUnit policy: generate at most 10 new src/test/java/*Test.java files. "
     "Suggested test IDs are non-authoritative and require explicit human review. "
     "Use package.TestClass#methodName identifiers without parentheses, matching the "
     "generated file's package, class, and test method. For explicit Plan quality "
@@ -162,7 +163,7 @@ class JavaJUnitV1Adapter:
             accounted.add(entry["name"])
 
         paths = set()
-        for item in _array(output["files"], minimum=1, maximum=32):
+        for item in _array(output["files"], minimum=1, maximum=MAX_TEST_FILES):
             _object(item, {"path", "content"})
             path = _test_path(item["path"])
             content = _text(item["content"], 128 * 1024)

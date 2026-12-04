@@ -396,7 +396,7 @@
                 }
               },
               "test_path": {
-                "$ref": "generation-stage-task.schema.json#/$defs/test_path"
+                "$ref": "generation-stage-task.schema.json#/$defs/path"
               },
               "test_level": {
                 "enum": [
@@ -451,7 +451,19 @@
                   }
                 }
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {"test_level": {"const": "unit"}}
+                },
+                "then": {
+                  "properties": {
+                    "test_path": {"$ref": "generation-stage-task.schema.json#/$defs/test_path"}
+                  }
+                }
+              }
+            ]
           }
         }
       }
@@ -480,13 +492,13 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512,
-            "pattern": "^[A-Za-z_$][A-Za-z0-9_.$]*#[A-Za-z_$][A-Za-z0-9_$]*$"
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
           }
         },
         "files": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 32,
+          "maxItems": 10,
           "items": {
             "type": "object",
             "additionalProperties": false,

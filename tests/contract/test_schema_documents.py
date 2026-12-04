@@ -138,6 +138,46 @@ class ContractSchemaTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValidationError):
                 validator.validate(document(fields))
 
+    def test_generation_plan_levels_paths_and_test_identity_boundaries(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        for level in (None, "unit", "integration", "functional", "end_to_end"):
+            for path in ("src/test/java/example/AccountTest.java", "src/test/java/example/AccountIT.java",
+                         "tests/api/check.yaml", "../outside", "tests/../outside", "/tmp/OutsideTest.java"):
+                scenario = {"name": "balance", "source_paths": ["pom.xml"], "test_path": path,
+                            "behavior": "balance", "oracle": "assert zero",
+                            "test_ids": ["example.Account2Test#test1"], "target_symbols": ["example.Account#balance"],
+                            "expected_outcomes": {"base": "fail", "candidate": "pass"}}
+                if level is not None:
+                    scenario["test_level"] = level
+                document = {**original, "phase": "plan", "output": {"summary": "plan", "limitations": [], "scenarios": [scenario]}}
+                valid = path == "src/test/java/example/AccountTest.java" or level in (
+                    "integration", "functional", "end_to_end") and path in ("src/test/java/example/AccountIT.java", "tests/api/check.yaml")
+                with self.subTest(level=level, path=path):
+                    self.assertEqual(validator.is_valid(document), valid)
+        code = {"summary": "code", "limitations": [],
+                "files": [{"path": "src/test/java/example/AccountTest.java", "content": "class AccountTest {}\n"}]}
+        for identity, valid in (("example.Account2Test#test1", True), ("AccountTest#test1", False),
+                                ("example.AccountTest#1test", False), ("example.Account$Test#test1", False),
+                                ("example..AccountTest#test1", False), ("example.AccountTest#test1\n", False)):
+            with self.subTest(identity=identity):
+                self.assertEqual(validator.is_valid({**original, "phase": "code", "output": {
+                    **code, "suggested_test_ids": [identity]}}), valid)
+
+    def test_stage_code_file_bound_matches_canonical_generation(self):
+        stage = json.loads((CONTRACTS / "generation-stage-result.schema.json").read_text())
+        generation = json.loads((CONTRACTS / "generation.schema.json").read_text())
+        self.assertEqual(stage["$defs"]["code"]["properties"]["files"]["maxItems"],
+                         generation["properties"]["changed_files"]["maxItems"])
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        for count in (0, 1, 10, 11, 32, 33):
+            output = {"summary": "code", "limitations": [], "suggested_test_ids": [],
+                      "files": [{"path": f"src/test/java/example/Generated{i}Test.java", "content": "class GeneratedTest {}\n"}
+                                for i in range(count)]}
+            with self.subTest(count=count):
+                self.assertEqual(validator.is_valid({**original, "phase": "code", "output": output}), 1 <= count <= 10)
+
     def test_every_contract_has_discriminator_and_version(self):
         for name in EXPECTED:
             with self.subTest(name=name):

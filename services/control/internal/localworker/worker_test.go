@@ -269,6 +269,13 @@ func TestVersion110ProfilePinsAdapterAndReviewedPair(t *testing.T) {
 	}
 }
 
+func TestQualityPairProfileDeclaresGenerationAdapter(t *testing.T) {
+	p, err := LoadProfile("../../../../workers/java17-maven/profile-quality-pair-online.json")
+	if err != nil || p.Version != "1.0.10" || p.GenerationAdapter != JavaJUnitGenerationAdapter || p.ExecutionPair == nil {
+		t.Fatalf("quality pair profile cannot select generation adapter: %#v, %v", p, err)
+	}
+}
+
 func TestCVEPairProfilePinsForkRepositoryAndFixCandidate(t *testing.T) {
 	p, err := LoadProfile(cvePairProfilePath)
 	if err != nil {

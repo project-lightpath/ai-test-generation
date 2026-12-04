@@ -81,7 +81,7 @@ func (s *Store) RecordLocalExecutionPair(ctx context.Context, input execution.Pa
 	pair, err := scanPair(tx.QueryRowContext(ctx, `
 		INSERT INTO execution_pairs(pair_id, run_id, generation_id, comparison_mode, idempotency_key, request_digest, base_task_id, candidate_task_id, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT DO NOTHING
+		ON CONFLICT (run_id, idempotency_key) DO NOTHING
 		RETURNING pair_id, run_id, generation_id, base_task_id, candidate_task_id, request_digest, created_at`,
 		baseSpec.PairID, run.RunID, baseSpec.GenerationID, baseSpec.ComparisonMode, input.IdempotencyKey, digest,
 		baseSpec.TaskSpecID, candidateSpec.TaskSpecID, createdAt))

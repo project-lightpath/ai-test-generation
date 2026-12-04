@@ -121,25 +121,11 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 		files.Close()
 		return nil, errors.New("local PostgreSQL is unavailable; check ATG_DATABASE_URL and database migrations")
 	}
-	var qualityApproval *execution.ProfileApproval
-	if filename := getenv("ATG_LOCAL_QUALITY_PROFILE_APPROVAL"); filename != "" {
-		var admission execution.ProfileApproval
-		file, readErr := os.Open(filename)
-		if readErr == nil {
-			var raw []byte
-			raw, readErr = io.ReadAll(io.LimitReader(file, 8193))
-			_ = file.Close()
-			if readErr == nil && len(raw) <= 8192 {
-				readErr = json.Unmarshal(raw, &admission)
-			}
-		}
-		if readErr != nil || profile.ExecutionPair == nil || !settings.enabled || admission.ApprovedProfileDigest != worker.ProfileDigest() ||
-			admission.DecisionID == "" || admission.Reviewer.Identity.ID == "" || admission.Reviewer.Role == "" || admission.Reviewer.AuthorizationRef == "" {
-			store.Close()
-			files.Close()
-			return nil, errors.New("local quality projection requires an explicit approval of the exact differential profile and image binding")
-		}
-		qualityApproval = &admission
+	qualityApproval, err := loadLocalQualityApproval(getenv("ATG_LOCAL_QUALITY_PROFILE_APPROVAL"), worker.ProfileDigest(), settings.enabled, profile.ExecutionPair != nil)
+	if err != nil {
+		store.Close()
+		files.Close()
+		return nil, err
 	}
 	qualityAPI := newLocalQualityAPI(store, files, token)
 	var qualityFlow application.QualityFlowAdapter
@@ -175,6 +161,46 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 	}
 	logger.Info("local development execution configured", "profile_id", profile.ID, "profile_digest", worker.ProfileDigest(), "live_generation", settings.enabled, "publication", "patch_only")
 	return &localRuntime{service: service, store: store, artifacts: files}, nil
+}
+
+func loadLocalQualityApproval(filename, profileDigest string, generationEnabled, hasExecutionPair bool) (*execution.ProfileApproval, error) {
+	if filename == "" {
+		return nil, nil
+	}
+	// Categories are deliberately bounded: paths, document values, and raw I/O
+	// or decoding errors can contain credentials and must not reach startup logs.
+	file, err := os.Open(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("local quality approval: file missing")
+	}
+	if err != nil {
+		return nil, errors.New("local quality approval: read failed")
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 8193))
+	if err != nil {
+		return nil, errors.New("local quality approval: read failed")
+	}
+	if len(raw) > 8192 {
+		return nil, errors.New("local quality approval: size limit exceeded")
+	}
+	var admission execution.ProfileApproval
+	if err := json.Unmarshal(raw, &admission); err != nil {
+		return nil, errors.New("local quality approval: decode failed")
+	}
+	if !generationEnabled {
+		return nil, errors.New("local quality approval: model generation required")
+	}
+	if !hasExecutionPair {
+		return nil, errors.New("local quality approval: differential profile required")
+	}
+	if admission.ApprovedProfileDigest != profileDigest {
+		return nil, errors.New("local quality approval: profile digest mismatch")
+	}
+	if admission.DecisionID == "" || admission.Reviewer.Identity.ID == "" || admission.Reviewer.Role == "" || admission.Reviewer.AuthorizationRef == "" {
+		return nil, errors.New("local quality approval: attribution missing")
+	}
+	return &admission, nil
 }
 
 func (r *localRuntime) Close() {

@@ -291,6 +291,52 @@ func TestQualityReadFailsClosedWhenAuthorizationAuditIsUnavailable(t *testing.T)
 	}
 }
 
+func TestExecutionReadsRequireAttributableAuthorizationAudit(t *testing.T) {
+	for _, route := range []struct {
+		path       string
+		permission Permission
+		resource   string
+	}{
+		{"/execution-pairs/pair-1", PermissionReadPair, "pair-1"},
+		{"/executions/task-1", PermissionReadTask, "task-1"},
+	} {
+		for _, outcome := range []string{"allowed", "denied", "authorization unavailable", "audit unavailable", "missing audit"} {
+			t.Run(route.path+"/"+outcome, func(t *testing.T) {
+				api := readyExecutionAPI()
+				repository := api.Repository.(*fakeExecutionRepository)
+				audit := api.Audit.(*fakeAuditRecorder)
+				authorizer := api.Authorizer.(*fakeAuthorizer)
+				status, reads := http.StatusNotFound, 1
+				switch outcome {
+				case "denied":
+					authorizer.err = ErrForbidden
+					status, reads = http.StatusForbidden, 0
+				case "authorization unavailable":
+					authorizer.err = errors.New("unavailable")
+					status, reads = http.StatusServiceUnavailable, 0
+				case "audit unavailable":
+					audit.err = errors.New("unavailable")
+					status, reads = http.StatusServiceUnavailable, 0
+				case "missing audit":
+					api.Audit = nil
+					status, reads = http.StatusServiceUnavailable, 0
+				}
+				response := sendJSON(NewHandler(Dependencies{Execution: api}), http.MethodGet, route.path, nil, "")
+				if response.Code != status || repository.pairReads+repository.taskReads != reads {
+					t.Fatalf("status=%d pair/task reads=%d/%d: %s", response.Code, repository.pairReads, repository.taskReads, response.Body)
+				}
+				if outcome == "allowed" || outcome == "audit unavailable" {
+					if audit.calls != 1 || audit.last.Principal != api.Authenticator.(*fakeAuthenticator).principal || audit.last.Permission != route.permission || audit.last.Resource != route.resource || !audit.last.AuthorizedAt.Equal(api.now()) {
+						t.Fatalf("read authorization audit = %#v", audit)
+					}
+				} else if audit.calls != 0 {
+					t.Fatal("failed authorization recorded as authorized")
+				}
+			})
+		}
+	}
+}
+
 func TestQualityEvaluationRejectsStaleRevisionsBeforeResolution(t *testing.T) {
 	handler, repository, _, _, _, _, _ := newExecutionHandler()
 	create := sendJSON(handler, http.MethodPost, "/execution-pairs", marshalJSON(t, validCreateRequest()), "create-1")
@@ -499,12 +545,14 @@ func (a *fakeAuthenticator) Authenticate(context.Context, *http.Request) (Princi
 }
 
 type fakeAuthorizer struct {
+	principal  Principal
 	permission Permission
 	resource   string
 	err        error
 }
 
-func (a *fakeAuthorizer) Authorize(_ context.Context, _ Principal, permission Permission, resource string) error {
+func (a *fakeAuthorizer) Authorize(_ context.Context, principal Principal, permission Permission, resource string) error {
+	a.principal = principal
 	a.permission, a.resource = permission, resource
 	return a.err
 }
@@ -551,6 +599,8 @@ type fakeExecutionRepository struct {
 	qualityIdempotency    map[string]string
 	qualityCreates        int
 	qualityReads          int
+	pairReads             int
+	taskReads             int
 	qualityResolver       *fakeQualityInputResolver
 }
 
@@ -618,6 +668,7 @@ func (r *fakeExecutionRepository) CreatePair(_ context.Context, input execution.
 }
 
 func (r *fakeExecutionRepository) GetPair(_ context.Context, pairID string) (execution.PairRecord, error) {
+	r.pairReads++
 	pair, ok := r.pairs[pairID]
 	if !ok {
 		return execution.PairRecord{}, execution.ErrPairNotFound
@@ -626,6 +677,7 @@ func (r *fakeExecutionRepository) GetPair(_ context.Context, pairID string) (exe
 }
 
 func (r *fakeExecutionRepository) GetTask(_ context.Context, taskID string) (execution.TaskRecord, error) {
+	r.taskReads++
 	task, ok := r.tasks[taskID]
 	if !ok {
 		return execution.TaskRecord{}, execution.ErrTaskNotFound

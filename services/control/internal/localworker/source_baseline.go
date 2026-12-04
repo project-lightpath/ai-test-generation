@@ -38,7 +38,7 @@ func MaterializeSourceBaseline(ctx context.Context, reader testgenflow.ArtifactR
 		return nil, fmt.Errorf("completed source evidence for the pinned commit is required")
 	}
 	changed := make(map[string]bool, len(changedPaths))
-	if len(changedPaths) == 0 || len(changedPaths) > 32 {
+	if len(changedPaths) == 0 || len(changedPaths) > MaxTestArtifactFiles {
 		return nil, fmt.Errorf("invalid changed test path inventory")
 	}
 	for _, name := range changedPaths {

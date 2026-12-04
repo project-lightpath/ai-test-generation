@@ -11,11 +11,15 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/quality"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
 const qualityAllowedPath = "src/test/"
+
+// contracts/v1/generation.schema.json bounds both the handoff and attempt inventory.
+const qualityGenerationMaxFiles = localworker.MaxTestArtifactFiles
 
 type qualityPlanDocument struct {
 	Contract         string               `json:"contract"`
@@ -338,7 +342,7 @@ func validateQualityDocumentInputs(work testgenflow.WorkRequest, materialization
 			return fmt.Errorf("retained quality materialization lacks a content address")
 		}
 	}
-	if len(work.ChangedTestPaths) == 0 || len(work.ChangedTestPaths) > 10 {
+	if len(work.ChangedTestPaths) == 0 || len(work.ChangedTestPaths) > qualityGenerationMaxFiles {
 		return fmt.Errorf("accepted materialization lacks a bounded test path inventory")
 	}
 	seen := make(map[string]bool, len(work.ChangedTestPaths))

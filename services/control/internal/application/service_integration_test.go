@@ -720,6 +720,58 @@ func (h *serviceHarness) newService(t *testing.T, repository Repository) *Servic
 
 type fakeQualityFlowAdapter struct{}
 
+func TestServiceQualityProjectionRequiresAndWiresAccessDependencies(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	if !h.service.api.Ready() {
+		t.Fatal("optional quality flow made model generation unready")
+	}
+	h.config.QualityFlow = fakeQualityFlowAdapter{}
+	if _, err := New(h.config); err == nil {
+		t.Fatal("quality projection accepted missing access dependencies")
+	}
+	access := &serviceQualityAccess{}
+	h.config.QualityAPI = &httpapi.ExecutionAPI{Authenticator: access, Authorizer: access, Audit: access}
+	service, err := New(h.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.api.Authenticator != access || service.api.Authorizer != access || service.api.Audit != access || !service.api.Ready() {
+		t.Fatal("quality projection did not inherit configured quality access")
+	}
+	h.service = service
+	run := h.create(t)
+	response := h.request(http.MethodPost, "/test-generation-runs/"+run.RunID+"/quality-pair", "")
+	if response.Code != http.StatusConflict || access.calls != 1 || access.event.Resource != run.RunID || access.event.Permission != httpapi.PermissionEvaluateQuality || access.event.Principal != access.principal() {
+		t.Fatalf("quality projection access not wired: status=%d access=%#v body=%s", response.Code, access, response.Body)
+	}
+}
+
+type serviceQualityAccess struct {
+	calls int
+	event httpapi.AuditEvent
+}
+
+func (*serviceQualityAccess) principal() httpapi.Principal {
+	return httpapi.Principal{Identity: execution.Identity{Kind: "service", ID: "test-operator"}, Role: "execution-operator", AuthorizationRef: "test-auth"}
+}
+
+func (a *serviceQualityAccess) Authenticate(context.Context, *http.Request) (httpapi.Principal, error) {
+	return a.principal(), nil
+}
+
+func (a *serviceQualityAccess) Authorize(_ context.Context, p httpapi.Principal, permission httpapi.Permission, _ string) error {
+	if p != a.principal() || permission != httpapi.PermissionEvaluateQuality {
+		return httpapi.ErrForbidden
+	}
+	return nil
+}
+
+func (a *serviceQualityAccess) RecordAuthorization(_ context.Context, event httpapi.AuditEvent) error {
+	a.calls++
+	a.event = event
+	return nil
+}
+
 func (fakeQualityFlowAdapter) RetainQualityMaterialization(context.Context, testgenflow.WorkRequest, []testgenflow.GenerationReview, string, testgenflow.GenerationResult) (string, error) {
 	return "", nil
 }

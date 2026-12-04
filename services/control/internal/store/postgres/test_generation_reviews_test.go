@@ -101,6 +101,11 @@ func TestPostgresGenerationReviewSurvivesRestartAndBindsReplayedPayload(t *testi
 	if replayed, err := restarted.ApplyEvent(ctx, run.RunID, event); err != nil || !reflect.DeepEqual(replayed, approved) {
 		t.Fatalf("restarted review replay changed state: %#v, %v", replayed, err)
 	}
+	changedRevision := event
+	changedRevision.ExpectedRevision = approved.Revision
+	if _, err := restarted.ApplyEvent(ctx, run.RunID, changedRevision); !errors.Is(err, testgenflow.ErrEventConflict) {
+		t.Fatalf("raw event replay lost original revision binding: %v", err)
+	}
 	changed := review
 	changed.AuthorizationRef = "auth://different"
 	event.Review = &changed

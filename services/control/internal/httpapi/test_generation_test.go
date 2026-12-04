@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,10 +13,110 @@ import (
 	"testing"
 	"time"
 
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
 const testGenerationRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func TestQualityPairProjectionAuditsAuthenticatedOperationBeforeWritingAndOnReplay(t *testing.T) {
+	api, repository := newTestGenerationAPI()
+	_, _, authenticator, authorizer, _, audit, _ := newExecutionHandler()
+	api.Authenticator, api.Authorizer, api.Audit = authenticator, authorizer, audit
+	run := testgenflow.Run{RunID: "completed-run", Revision: 12, Status: testgenflow.StatusCompleted}
+	repository.runs[run.RunID] = run
+	calls := 0
+	api.ProjectQualityPair = func(_ context.Context, actual testgenflow.Run) (execution.PairRecord, error) {
+		calls++
+		if audit.calls != calls || audit.last.Principal != authenticator.principal || actual.RunID != run.RunID || actual.Revision != run.Revision {
+			t.Fatalf("projection before attributable audit: calls=%d audit=%#v run=%#v", calls, audit, actual)
+		}
+		return execution.PairRecord{PairID: "pair-1"}, nil
+	}
+	handler := NewTestGenerationHandler(api)
+	var first AuditEvent
+	for i := 0; i < 2; i++ {
+		response := testGenerationRequest(handler, http.MethodPost, "/test-generation-runs/"+run.RunID+"/quality-pair", "", "", api.Config.BearerToken)
+		if response.Code != http.StatusOK || response.Body.String() != "{\"pair_id\":\"pair-1\",\"run_revision\":12}\n" {
+			t.Fatalf("projection response %d: %s", response.Code, response.Body)
+		}
+		if authorizer.principal != authenticator.principal || authorizer.permission != PermissionEvaluateQuality || authorizer.resource != run.RunID ||
+			audit.last.Permission != PermissionEvaluateQuality || audit.last.Resource != run.RunID || !audit.last.AuthorizedAt.Equal(api.now()) ||
+			!apiIDPattern.MatchString(audit.last.IdempotencyKey) || !strings.HasPrefix(audit.last.RequestDigest, "sha256:") {
+			t.Fatalf("authorization/audit = %#v / %#v", authorizer, audit.last)
+		}
+		if i == 0 {
+			first = audit.last
+		} else if audit.last.IdempotencyKey != first.IdempotencyKey || audit.last.RequestDigest != first.RequestDigest {
+			t.Fatal("replay changed projection operation identity")
+		}
+	}
+	run.Revision++
+	repository.runs[run.RunID] = run
+	response := testGenerationRequest(handler, http.MethodPost, "/test-generation-runs/"+run.RunID+"/quality-pair", "", "", api.Config.BearerToken)
+	if response.Code != http.StatusOK || audit.last.IdempotencyKey == first.IdempotencyKey || audit.last.RequestDigest == first.RequestDigest {
+		t.Fatalf("changed revision reused operation identity: status=%d audit=%#v", response.Code, audit.last)
+	}
+}
+
+func TestQualityPairProjectionFailsClosed(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*TestGenerationAPI, *fakeAuthenticator, *fakeAuthorizer, *fakeAuditRecorder)
+		status int
+	}{
+		{"weak configuration", func(a *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.Config.BearerToken = "short"
+		}, http.StatusServiceUnavailable},
+		{"missing repository", func(a *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.Repository = nil
+		}, http.StatusServiceUnavailable},
+		{"missing authenticator", func(a *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.Authenticator = nil
+		}, http.StatusServiceUnavailable},
+		{"missing authorizer", func(a *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.Authorizer = nil
+		}, http.StatusServiceUnavailable},
+		{"missing audit", func(a *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.Audit = nil
+		}, http.StatusServiceUnavailable},
+		{"unauthenticated", func(_ *TestGenerationAPI, a *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.err = ErrUnauthenticated
+		}, http.StatusUnauthorized},
+		{"invalid principal", func(_ *TestGenerationAPI, a *fakeAuthenticator, _ *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.principal = Principal{}
+		}, http.StatusServiceUnavailable},
+		{"denied", func(_ *TestGenerationAPI, _ *fakeAuthenticator, a *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.err = ErrForbidden
+		}, http.StatusForbidden},
+		{"authorization unavailable", func(_ *TestGenerationAPI, _ *fakeAuthenticator, a *fakeAuthorizer, _ *fakeAuditRecorder) {
+			a.err = errors.New("unavailable")
+		}, http.StatusServiceUnavailable},
+		{"audit unavailable", func(_ *TestGenerationAPI, _ *fakeAuthenticator, _ *fakeAuthorizer, a *fakeAuditRecorder) {
+			a.err = errors.New("unavailable")
+		}, http.StatusServiceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api, repository := newTestGenerationAPI()
+			_, _, authenticator, authorizer, _, audit, _ := newExecutionHandler()
+			api.Authenticator, api.Authorizer, api.Audit = authenticator, authorizer, audit
+			repository.runs["run-1"] = testgenflow.Run{RunID: "run-1", Revision: 12, Status: testgenflow.StatusCompleted}
+			calls := 0
+			api.ProjectQualityPair = func(context.Context, testgenflow.Run) (execution.PairRecord, error) {
+				calls++
+				return execution.PairRecord{}, nil
+			}
+			test.mutate(api, authenticator, authorizer, audit)
+			response := testGenerationRequest(NewTestGenerationHandler(api), http.MethodPost, "/test-generation-runs/run-1/quality-pair", "", "", api.Config.BearerToken)
+			if response.Code != test.status || calls != 0 {
+				t.Fatalf("status=%d writes=%d: %s", response.Code, calls, response.Body)
+			}
+			if test.name != "audit unavailable" && audit.calls != 0 {
+				t.Fatal("failed authorization recorded as authorized")
+			}
+		})
+	}
+}
 
 func TestDevelopmentAPIStartsPinnedRunAndProjectsLegacyFields(t *testing.T) {
 	api, repository := newTestGenerationAPI()

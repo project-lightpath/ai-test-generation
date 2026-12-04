@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
@@ -168,12 +169,22 @@ func TestRecordLocalExecutionPairIsAtomicAndIdempotent(t *testing.T) {
 	if _, err := store.RecordLocalExecutionPair(ctx, input, base, candidate, baseRef, changedRef); !errors.Is(err, execution.ErrIdempotencyConflict) {
 		t.Fatalf("changed result reference replay = %v, want idempotency conflict", err)
 	}
+	newKey := input
+	newKey.IdempotencyKey = testID(t, "different-pair-key")
+	_, err := store.RecordLocalExecutionPair(ctx, newKey, base, candidate, baseRef, candidateRef)
+	var collision *pgconn.PgError
+	if errors.Is(err, execution.ErrIdempotencyConflict) || !errors.As(err, &collision) || collision.Code != "23505" {
+		t.Fatalf("pair-ID collision was confused with a replay-key conflict: %v", err)
+	}
+	if unchanged, err := store.GetPair(ctx, base.PairID); err != nil || unchanged != first.pair {
+		t.Fatalf("pair collision modified the prior observation: %#v, %v", unchanged, err)
+	}
 
 	// Collide on the second attempt only, after the other pair and base
 	// observations have been inserted in the new transaction.
 	other, otherBase, otherCandidate := localTestObservations(t, run, verifyRef, patch)
 	otherCandidate.AttemptID = candidate.AttemptID
-	_, err := store.RecordLocalExecutionPair(ctx, other, otherBase, otherCandidate, localTestResultRef(t, otherBase), localTestResultRef(t, otherCandidate))
+	_, err = store.RecordLocalExecutionPair(ctx, other, otherBase, otherCandidate, localTestResultRef(t, otherBase), localTestResultRef(t, otherCandidate))
 	if !errors.Is(err, execution.ErrIdempotencyConflict) {
 		t.Fatalf("conflicting candidate attempt = %v", err)
 	}

@@ -105,6 +105,9 @@ func (q *QualityFlow) RetainQualityMaterialization(ctx context.Context, work tes
 // tests from testDigest by content address, never from a request body.
 func approvedQualityCoverage(reviews []testgenflow.GenerationReview, attempt int, planRef, testDigest string,
 	plan Plan, tests localworker.TestArtifact) ([]quality.Objective, error) {
+	if len(tests.Files) == 0 || len(tests.Files) > qualityGenerationMaxFiles {
+		return nil, fmt.Errorf("materialized test inventory exceeds the canonical generation file bound")
+	}
 	var planReview, codeReview *testgenflow.GenerationReview
 	for i := range reviews {
 		review := &reviews[i]

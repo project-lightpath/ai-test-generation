@@ -306,6 +306,9 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 		}
 		parts := strings.Split(importName, ".")
 		imports[parts[len(parts)-1]] = importName
+		if !staticImport {
+			imports["@type:"+parts[len(parts)-1]] = importName
+		}
 	}
 	var scopes []javaTypeScope
 	for _, match := range javaTypeRE.FindAllStringSubmatchIndex(code, -1) {
@@ -315,6 +318,18 @@ func parseJavaTests(path, source string) ([]sourceMethod, error) {
 			return nil, fmt.Errorf("unbalanced type body in %s", path)
 		}
 		scopes = append(scopes, javaTypeScope{start: opening, end: end, name: code[match[2]:match[3]]})
+	}
+	for _, scope := range scopes {
+		if slices.ContainsFunc(scopes, func(outer javaTypeScope) bool {
+			return outer.start < scope.start && scope.end < outer.end
+		}) {
+			continue
+		}
+		qualified := scope.name
+		if packageName != "" {
+			qualified = packageName + "." + qualified
+		}
+		imports["@type:"+scope.name] = qualified
 	}
 	var methods []sourceMethod
 	var declarations []string
@@ -436,7 +451,7 @@ func summarizeJavaTest(id, path, body, originalBody, packageName string, imports
 			continue
 		}
 		assertions++
-		if trivialJavaCall(name, args) {
+		if trivialJavaCall(name, originalBody[opening+1:end-1]) {
 			trivial++
 		} else if name == "assertThat" || strongJavaCall(name, args) {
 			strong++
@@ -678,6 +693,10 @@ func javaTargetCalls(body string, offset int, packageName string, imports, field
 		}
 	}
 	for _, match := range javaReceiverRE.FindAllStringSubmatchIndex(body, -1) {
+		// A qualified constructor is handled above, not a static method call.
+		if strings.HasSuffix(strings.TrimSpace(body[:match[0]]), "new") {
+			continue
+		}
 		receiver, method := normalizeJavaExpr(body[match[2]:match[3]]), body[match[4]:match[5]]
 		if strings.HasPrefix(receiver, "this.") {
 			fieldName := strings.TrimPrefix(receiver, "this.")
@@ -738,26 +757,76 @@ func javaTargetCalls(body string, offset int, packageName string, imports, field
 	}
 	result := make([]string, 0, len(calls))
 	for call := range calls {
-		result = append(result, strings.ReplaceAll(call, "$", "."))
+		result = append(result, call)
+		// Retain source-spelled plans as well as binary-spelled nested targets.
+		// resolveJavaType excludes literal-dollar ambiguity; method names are exact.
+		typeName, method, _ := strings.Cut(call, "#")
+		if strings.Contains(typeName, "$") {
+			result = append(result, strings.ReplaceAll(typeName, "$", ".")+"#"+method)
+		}
 	}
 	sort.Strings(result)
 	return result, complete
 }
 
 func resolveJavaType(name, packageName string, imports map[string]string) string {
-	if resolved, ok := imports[name]; ok {
+	// A dollar in a source identifier is not evidence of a nested type. Without
+	// a symbol table it can collide with a binary nested name, so abstain.
+	if strings.Contains(name, "$") || strings.Contains(packageName, "$") {
+		return ""
+	}
+	root, suffix, nested := strings.Cut(name, ".")
+	if resolved, ok := imports["@type:"+root]; ok {
+		if strings.Contains(resolved, "$") {
+			return ""
+		}
+		if nested {
+			return nestedJavaType(resolved, suffix, packageName)
+		}
 		return resolved
+	}
+	if _, imported := imports[root]; imported {
+		return "" // Static imports do not establish a type boundary.
 	}
 	if _, wildcard := imports["*"]; wildcard {
 		return ""
 	}
 	if strings.Contains(name, ".") {
+		// Only suffixes of a known imported or declared type are nested.
+		// A package prefix (even an uppercase one) does not locate that boundary.
+		knownType := ""
+		for key, resolved := range imports {
+			if strings.HasPrefix(key, "@type:") && !strings.Contains(resolved, "$") &&
+				strings.HasPrefix(name, resolved+".") && len(resolved) > len(knownType) {
+				knownType = resolved
+			}
+		}
+		if knownType != "" {
+			return nestedJavaType(knownType, strings.TrimPrefix(name, knownType+"."), packageName)
+		}
+		if isJavaTypeName(root) {
+			return ""
+		}
 		return name
 	}
 	if packageName != "" && isJavaTypeName(name) {
 		return packageName + "." + name
 	}
 	return ""
+}
+
+func nestedJavaType(outer, suffix, packageName string) string {
+	prefix := outer[:strings.LastIndex(outer, ".")+1]
+	if prefix != packageName+"." {
+		for _, segment := range strings.Split(prefix, ".") {
+			if isJavaTypeName(segment) {
+				// The imported outer may itself be nested or in an uppercase package.
+				// Preserve its source spelling rather than invent a hybrid binary ID.
+				return outer + "." + suffix
+			}
+		}
+	}
+	return outer + "$" + strings.ReplaceAll(suffix, ".", "$")
 }
 
 func javaLocalVariables(body, packageName string, imports map[string]string) []javaLocalVariable {
@@ -1082,9 +1151,13 @@ func javaCallArguments(source string, opening int) (string, int) {
 }
 
 func splitJavaArgs(args string) []string {
+	code, err := maskJavaNonCode(args)
+	if err != nil {
+		return nil
+	}
 	var result []string
 	start, parens, braces, brackets := 0, 0, 0, 0
-	for i, char := range args {
+	for i, char := range code {
 		switch char {
 		case '(':
 			parens++
@@ -1113,16 +1186,21 @@ func splitJavaArgs(args string) []string {
 
 func trivialJavaCall(name, args string) bool {
 	values := splitJavaArgs(args)
+	code, err := maskJavaNonCode(args)
+	if err != nil {
+		return false
+	}
+	maskedValues := splitJavaArgs(code)
 	method := strings.ToLower(name)
 	switch {
 	case strings.HasSuffix(method, "asserttrue"), strings.HasSuffix(method, "assertfalse"):
-		return len(values) > 0 && (values[len(values)-1] == "true" || values[len(values)-1] == "false")
+		return len(maskedValues) > 0 && (maskedValues[len(maskedValues)-1] == "true" || maskedValues[len(maskedValues)-1] == "false")
 	case strings.HasSuffix(method, "assertequals"), strings.HasSuffix(method, "assertnotequals"):
-		return len(values) >= 2 && normalizeJavaExpr(values[len(values)-2]) == normalizeJavaExpr(values[len(values)-1])
+		return len(values) >= 2 && javaFingerprint(values[len(values)-2]) == javaFingerprint(values[len(values)-1])
 	case strings.HasSuffix(method, "assertnull"), strings.HasSuffix(method, "assertnotnull"):
-		return len(values) > 0 && (values[len(values)-1] == "null" || isJavaLiteral(values[len(values)-1]))
+		return len(maskedValues) > 0 && isJavaLiteral(maskedValues[len(maskedValues)-1])
 	case strings.HasSuffix(method, "assertthat"):
-		return len(values) > 0 && isJavaLiteral(values[0])
+		return len(maskedValues) > 0 && isJavaLiteral(maskedValues[0])
 	}
 	return false
 }
@@ -1209,7 +1287,47 @@ func strongJavaStatement(expression string) bool {
 	return strings.ContainsAny(expression, "<>=") || strings.Contains(expression, ".equals(") || regexp.MustCompile(`\b(?:is|has|contains|can)[A-Z][A-Za-z0-9_$]*\s*\(`).MatchString(expression)
 }
 
-func normalizeJavaExpr(value string) string { return strings.Join(strings.Fields(value), "") }
+func normalizeJavaExpr(value string) string {
+	var result strings.Builder
+	for i := 0; i < len(value); {
+		if value[i] == '\'' || value[i] == '"' {
+			start, quote, delimiter := i, value[i], 1
+			if strings.HasPrefix(value[i:], `"""`) {
+				delimiter = 3
+			}
+			i += delimiter
+			for i < len(value) {
+				if value[i] == '\\' {
+					i = min(i+2, len(value))
+					continue
+				}
+				if i+delimiter <= len(value) && allQuoteBytes([]byte(value[i:i+delimiter]), quote) {
+					i += delimiter
+					break
+				}
+				i++
+			}
+			result.WriteString(value[start:i])
+			continue
+		}
+		if unicode.IsSpace(rune(value[i])) {
+			start := i
+			for i < len(value) && unicode.IsSpace(rune(value[i])) {
+				i++
+			}
+			if start > 0 && i < len(value) {
+				left, right := value[start-1], value[i]
+				if isJavaIdentPart(left) && isJavaIdentPart(right) || strings.ContainsRune("+-<>=!&|*/", rune(left)) && strings.ContainsRune("+-<>=!&|*/", rune(right)) {
+					result.WriteByte(' ')
+				}
+			}
+			continue
+		}
+		result.WriteByte(value[i])
+		i++
+	}
+	return result.String()
+}
 
 func isJavaLiteral(value string) bool {
 	value = strings.TrimSpace(value)

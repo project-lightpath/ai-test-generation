@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -79,5 +80,46 @@ func TestLocalDevelopmentRequiresExplicitDependenciesBeforeStartup(t *testing.T)
 	settings["ATG_DEVELOPMENT_BEARER_TOKEN"] = "too-short"
 	if _, err := newLocalRuntime(context.Background(), func(name string) string { return settings[name] }, nil); err == nil || !strings.Contains(err.Error(), "bearer token") {
 		t.Fatalf("weak token: %v", err)
+	}
+}
+
+func TestLocalQualityApprovalErrorsAreBoundedCategories(t *testing.T) {
+	const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const approval = `{"approved_profile_digest":"` + digest + `","decision_id":"test-decision","reviewer":{"identity":{"kind":"person","id":"test-reviewer"},"role":"reviewer","authorization_ref":"test-auth"}}`
+	for _, test := range []struct {
+		name, body, category string
+		disabled, noPair     bool
+	}{
+		{name: "valid", body: approval},
+		{name: "missing", category: "file missing"},
+		{name: "read", category: "read failed"},
+		{name: "oversized", body: strings.Repeat("s", 8193), category: "size limit exceeded"},
+		{name: "decode", body: `{"credential":"secret-sentinel",`, category: "decode failed"},
+		{name: "mode", body: approval, disabled: true, category: "model generation required"},
+		{name: "profile", body: approval, noPair: true, category: "differential profile required"},
+		{name: "digest", body: strings.ReplaceAll(approval, digest, "secret-sentinel"), category: "profile digest mismatch"},
+		{name: "attribution", body: strings.ReplaceAll(approval, "test-decision", ""), category: "attribution missing"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "secret-path-sentinel.json")
+			if test.name == "read" {
+				filename = filepath.Dir(filename)
+			} else if test.name != "missing" {
+				if err := os.WriteFile(filename, []byte(test.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			actual, err := loadLocalQualityApproval(filename, digest, !test.disabled, !test.noPair)
+			if test.category == "" {
+				if err != nil || actual == nil || actual.DecisionID != "test-decision" || actual.ApprovedProfileDigest != digest {
+					t.Fatalf("valid approval: %#v, %v", actual, err)
+				}
+			} else if actual != nil || err == nil || err.Error() != "local quality approval: "+test.category {
+				t.Fatalf("category %q: %#v, %v", test.category, actual, err)
+			}
+		})
+	}
+	if actual, err := loadLocalQualityApproval("", digest, false, false); err != nil || actual != nil {
+		t.Fatalf("optional approval was required: %#v, %v", actual, err)
 	}
 }

@@ -250,7 +250,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v7")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v8")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 
@@ -443,6 +443,52 @@ class WorkerTests(unittest.TestCase):
         adapter, _ = stub_for("code", response=HarnessResponse(encode(output)))
         result = run_task(encode(task_for("code")), allow_model_calls=True, harness=adapter)
         self.assertEqual((result["status"], result["diagnostic"]), ("inconclusive", "invalid_test_path"))
+
+    def test_plan_and_code_identity_boundaries_match_control_and_schema(self):
+        for identity, valid in (("example.Account2Test#test1", True), ("AccountTest#test1", False),
+                                ("example.AccountTest#1test", False), ("example.Account$Test#test1", False),
+                                ("example..AccountTest#test1", False), ("example.AccountTest#test1\n", False)):
+            for phase in ("plan", "code"):
+                with self.subTest(identity=identity, phase=phase):
+                    output = output_for(phase)
+                    if phase == "plan":
+                        output["scenarios"][0].update(test_ids=[identity], target_symbols=["example.Account#balance"],
+                                                      expected_outcomes={"base": "fail", "candidate": "pass"})
+                    else:
+                        output["suggested_test_ids"] = [identity]
+                    adapter, _ = stub_for(phase, response=HarnessResponse(encode(output)))
+                    result = run_task(encode(task_for(phase)), allow_model_calls=True, harness=adapter)
+                    self.assertEqual(result["status"], "completed" if valid else "inconclusive")
+
+    def test_plan_level_path_boundaries_match_control_and_schema(self):
+        for level in (None, "unit", "integration", "functional", "end_to_end"):
+            for path in ("src/test/java/example/AccountTest.java", "src/test/java/example/AccountIT.java",
+                         "tests/api/check.yaml", "../outside", "tests/../outside", "/tmp/OutsideTest.java"):
+                with self.subTest(level=level, path=path):
+                    output = output_for("plan")
+                    output["scenarios"][0]["test_path"] = path
+                    if level is not None:
+                        output["scenarios"][0]["test_level"] = level
+                    valid = path == "src/test/java/example/AccountTest.java" or level in (
+                        "integration", "functional", "end_to_end") and path in ("src/test/java/example/AccountIT.java", "tests/api/check.yaml")
+                    adapter, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+                    result = run_task(encode(task_for("plan")), allow_model_calls=True, harness=adapter)
+                    self.assertEqual(result["status"], "completed" if valid else "inconclusive")
+
+    def test_code_file_bound_matches_canonical_generation(self):
+        for count in (0, 1, 10, 11, 32, 33):
+            with self.subTest(count=count):
+                task = task_for("code")
+                scenario = task["prior"]["plan"]["scenarios"][0]
+                output = output_for("code")
+                output["files"] = [{"path": f"src/test/java/example/Generated{i}Test.java",
+                                    "content": f"class Generated{i}Test {{}}\n"} for i in range(count)]
+                task["prior"]["plan"]["scenarios"] = [dict(scenario, name=f"scenario{i}", test_path=file["path"])
+                                                          for i, file in enumerate(output["files"])]
+                output["suggested_test_ids"] = [f"example.Generated{i}Test#test1" for i in range(count)]
+                adapter, _ = stub_for("code", response=HarnessResponse(encode(output)))
+                result = run_task(encode(task), allow_model_calls=True, harness=adapter)
+                self.assertEqual(result["status"], "completed" if 1 <= count <= 10 else "inconclusive")
 
     def test_plan_supports_test_levels_and_structured_expected_outcomes(self):
         output = output_for("plan")

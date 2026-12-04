@@ -268,6 +268,7 @@ func TestGenerationReviewRejectionIsAttributableTerminalAndReplayable(t *testing
 			}
 			beforeEvents := len(f.repository.events[run.RunID])
 			f.now = f.now.Add(72 * time.Hour)
+			body["expected_revision"] = rejected.Revision
 			replayed := f.review(t, rejected, body)
 			if !reflect.DeepEqual(replayed, rejected) || len(f.repository.events[run.RunID]) != beforeEvents || f.approvalCalls != 0 {
 				t.Fatalf("terminal rejection replay changed state: %#v", replayed)
@@ -295,6 +296,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	}
 	run = f.checkpoint(t, run, "code")
 	beforeEvents = len(f.repository.events[run.RunID])
+	planBody["expected_revision"] = run.Revision
 	if replay := f.review(t, run, planBody); !reflect.DeepEqual(replay, run) || len(f.repository.events[run.RunID]) != beforeEvents || f.approvalCalls != 0 {
 		t.Fatalf("plan replay at code checkpoint advanced state: %#v", replay)
 	}
@@ -308,6 +310,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	}
 	f.now = f.now.Add(48 * time.Hour)
 	beforeEvents = len(f.repository.events[run.RunID])
+	codeBody["expected_revision"] = run.Revision
 	if replay := f.review(t, run, codeBody); !reflect.DeepEqual(replay, run) || len(f.repository.events[run.RunID]) != beforeEvents || f.approvalCalls != 1 {
 		t.Fatalf("code replay at later stage repeated artifact retention: %#v calls=%d", replay, f.approvalCalls)
 	}
@@ -315,12 +318,13 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	run = f.apply(t, run, testgenflow.Event{Type: testgenflow.EventCancelled, TerminationConfirmed: true})
 	f.now = f.now.Add(48 * time.Hour)
 	beforeEvents = len(f.repository.events[run.RunID])
+	codeBody["expected_revision"] = run.Revision
 	if replay := f.review(t, run, codeBody); !reflect.DeepEqual(replay, run) || replay.Status != testgenflow.StatusCancelled || len(f.repository.events[run.RunID]) != beforeEvents || f.approvalCalls != 1 {
 		t.Fatalf("code replay after cancellation changed terminal state: %#v calls=%d", replay, f.approvalCalls)
 	}
 }
 
-func TestGenerationReviewDecisionIdentityBindsPayloadRevisionAndServerActor(t *testing.T) {
+func TestGenerationReviewDecisionIdentityBindsPayloadAndServerActor(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		mutate func(*generationReviewTestAPI, map[string]any)
@@ -334,9 +338,6 @@ func TestGenerationReviewDecisionIdentityBindsPayloadRevisionAndServerActor(t *t
 		}},
 		{"checkpoint", func(_ *generationReviewTestAPI, body map[string]any) {
 			body["checkpoint_id"] = artifact.Digest([]byte("different checkpoint"))
-		}},
-		{"revision", func(_ *generationReviewTestAPI, body map[string]any) {
-			body["expected_revision"] = body["expected_revision"].(int64) + 1
 		}},
 		{"reviewer", func(f *generationReviewTestAPI, _ map[string]any) { f.api.Config.ReviewerID = "other-server-reviewer" }},
 		{"authorization", func(f *generationReviewTestAPI, _ map[string]any) {

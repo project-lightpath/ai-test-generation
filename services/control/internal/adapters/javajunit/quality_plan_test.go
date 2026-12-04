@@ -1,6 +1,8 @@
 package javajunit
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +53,39 @@ func TestApprovedQualityCoverageBindsPlanCodeAndExactSourcePath(t *testing.T) {
 			want := quality.ExpectedOutcome{TestID: id, Base: "fail", Candidate: "pass"}
 			if err != nil || len(got) != 1 || len(got[0].ExpectedOutcomes) != 1 || got[0].ExpectedOutcomes[0] != want || len(got[0].TargetSymbols) != 1 || got[0].TargetSymbols[0] != target {
 				t.Fatalf("coverage=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestApprovedQualityCoverageEnforcesCanonicalFileBound(t *testing.T) {
+	for _, count := range []int{1, 10, 11, 32} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			f := newQualityDocumentFixture(t)
+			plan := Plan{Summary: "bounded canonical materialization"}
+			tests := localworker.TestArtifact{SchemaVersion: "1"}
+			for i := 0; i < count; i++ {
+				class := fmt.Sprintf("Counter%02dTest", i)
+				path, id := "src/test/java/sample/"+class+".java", "sample."+class+"#countsItems"
+				tests.Files = append(tests.Files, localworker.TestFile{Path: path, Content: "package sample; class " + class + " { @Test void countsItems() {} }\n"})
+				tests.ExpectedTestIDs = append(tests.ExpectedTestIDs, id)
+				plan.Scenarios = append(plan.Scenarios, Scenario{TestPath: path, TestIDs: []string{id}, TargetSymbols: []string{"sample.Counter#value"}, ExpectedOutcomes: map[string]string{"base": "fail", "candidate": "pass"}})
+			}
+			decoded, err := localworker.DecodeTestArtifact(mustMarshal(t, tests))
+			if (err == nil) != (count <= 10) {
+				t.Fatalf("test artifact bound disagrees with canonical generation bound: %v", err)
+			}
+			if count > 10 {
+				decoded = tests // Defense in depth for a caller bypassing artifact admission.
+			}
+			f.reviews[1].ExpectedTestIDs = decoded.ExpectedTestIDs
+			got, err := approvedQualityCoverage(f.reviews, f.work.Attempt, f.materialization.PlanRef, f.work.TestArtifactDigest, plan, decoded)
+			if count > 10 {
+				if err == nil || !strings.Contains(err.Error(), "canonical generation file bound") || len(got) != 0 {
+					t.Fatalf("oversized canonical inventory accepted: objectives=%+v err=%v", got, err)
+				}
+			} else if err != nil || len(got) != count {
+				t.Fatalf("bounded inventory rejected: objectives=%+v err=%v", got, err)
 			}
 		})
 	}

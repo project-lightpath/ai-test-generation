@@ -1,7 +1,7 @@
 {
   "schema_version": "1",
   "id": "ssc-java17-quality-pair",
-  "version": "1.0.0",
+  "version": "1.0.10",
   "repository_url": "https://github.com/lzspangler/spring-boot-example-application",
   "commit": "01a18a1b40e151ffcc1d7bef86bf335f87999750",
   "subdirectory": ".",
@@ -9,6 +9,7 @@
   "base_image": "docker.io/library/maven@sha256:7d92f4b97ceca94699c70dfe41e186115de1a9e34dd50413ab3f96ce32bc60ec",
   "worker_recipe": "java17-maven-v3",
   "test_scope": "unit",
+  "generation_adapter": "java-junit-v1",
   "test_network_mode": "online",
   "execution_pair": {
     "base_commit": "01a18a1b40e151ffcc1d7bef86bf335f87999750",
