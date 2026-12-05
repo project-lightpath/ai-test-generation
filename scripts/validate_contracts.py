@@ -10,6 +10,11 @@ from typing import Mapping
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 from referencing import Registry, Resource
 
+if __package__:
+    from .contract_integrity import CONTRACT_FIELDS, validate_documents
+else:
+    from contract_integrity import CONTRACT_FIELDS, validate_documents
+
 
 EXAMPLES = {
     "request": "request.json",
@@ -52,6 +57,9 @@ EXAMPLES = {
     "signed-differential": "signed-differential.json",
 }
 
+# This valid alternate fixture intentionally has no run or execution fixtures.
+INTEGRITY_EXCLUDED_EXAMPLES = {"quality-inconclusive-no-plan.json"}
+
 
 def load_schema_documents(schema_root: Path, override_root: Path | None = None) -> dict[str, dict]:
     """Load base schemas, replacing complete files from an explicit profile."""
@@ -87,12 +95,21 @@ def validate_contracts(
         Draft202012Validator.check_schema(schema)
         validator_for(name, schemas)
 
+    integrity_documents = []
     for name, filenames in EXAMPLES.items():
         for filename in ([filenames] if isinstance(filenames, str) else filenames):
-            validator_for(name, schemas).validate(json.loads((examples_root / filename).read_text()))
-    validator_for("compatibility", schemas).validate(
-        json.loads((compatibility_root / "v1-run-state.json").read_text())
-    )
+            document = json.loads((examples_root / filename).read_text())
+            validator_for(name, schemas).validate(document)
+            if (
+                filename not in INTEGRITY_EXCLUDED_EXAMPLES
+                and document.get("contract") in CONTRACT_FIELDS
+            ):
+                integrity_documents.append(document)
+    compatibility = json.loads((compatibility_root / "v1-run-state.json").read_text())
+    validator_for("compatibility", schemas).validate(compatibility)
+    if compatibility.get("contract") in CONTRACT_FIELDS:
+        integrity_documents.append(compatibility)
+    validate_documents(integrity_documents)
 
     invalid_fixtures = [
         ("run-event", "run-event-missing-decision.json"),

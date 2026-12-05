@@ -3,9 +3,9 @@ import json
 import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2]))
 
-from atg.domain.contract_integrity import ContractIntegrityError, validate_documents  # noqa: E402
+from scripts.contract_integrity import ContractIntegrityError, validate_documents  # noqa: E402
 
 
 def graph_documents():
