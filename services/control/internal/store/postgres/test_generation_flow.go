@@ -40,8 +40,8 @@ func (s *Store) CreateRun(ctx context.Context, run testgenflow.Run) (testgenflow
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO development_test_generation_runs(
 			run_id, idempotency_key, request_digest, state_digest, state_bytes,
-			status, stage, revision, next_action_at, cancel_requested_at, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			status, stage, revision, next_action_at, review_expires_at, cancel_requested_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12)
 		ON CONFLICT (idempotency_key) DO NOTHING`,
 		run.RunID, run.IdempotencyKey, run.RequestDigest, stateDigest, stateBytes,
 		string(run.Status), string(run.Stage), run.Revision, run.CreatedAt.UTC(), nullableTime(run.CancelRequestedAt), run.CreatedAt.UTC(), run.UpdatedAt.UTC(),
@@ -153,13 +153,17 @@ func applyTestGenerationEvent(ctx context.Context, tx *sql.Tx, runID string, eve
 	if next.Status == testgenflow.StatusQueued || next.Status == testgenflow.StatusRunning || next.Status == testgenflow.StatusCancelRequested {
 		nextActionAt = next.UpdatedAt.UTC()
 	}
+	reviewExpiresAt := any(nil)
+	if next.Status == testgenflow.StatusWaitingReview && next.Checkpoint != nil {
+		reviewExpiresAt = next.Checkpoint.ExpiresAt.UTC()
+	}
 	result, err := tx.ExecContext(ctx, `
 		UPDATE development_test_generation_runs SET
 			state_digest = $2, state_bytes = $3, status = $4, stage = $5, revision = $6,
-			next_action_at = $7, cancel_requested_at = $8, updated_at = $9
-		WHERE run_id = $1 AND revision = $10`,
+			next_action_at = $7, review_expires_at = $8, cancel_requested_at = $9, updated_at = $10
+		WHERE run_id = $1 AND revision = $11`,
 		runID, stateDigest, stateBytes, string(next.Status), string(next.Stage), next.Revision,
-		nextActionAt, nullableTime(next.CancelRequestedAt), next.UpdatedAt.UTC(), run.Revision,
+		nextActionAt, reviewExpiresAt, nullableTime(next.CancelRequestedAt), next.UpdatedAt.UTC(), run.Revision,
 	)
 	if err != nil {
 		return testgenflow.Run{}, fmt.Errorf("update test-generation run state: %w", err)
@@ -183,18 +187,18 @@ func applyTestGenerationEvent(ctx context.Context, tx *sql.Tx, runID string, eve
 
 const testGenerationRunSelect = `
 	SELECT run_id, idempotency_key, request_digest, state_digest, state_bytes,
-	       status, stage, revision, next_action_at, cancel_requested_at, created_at, updated_at
+	       status, stage, revision, next_action_at, review_expires_at, cancel_requested_at, created_at, updated_at
 	FROM development_test_generation_runs`
 
 func scanTestGenerationRun(row rowScanner) (testgenflow.Run, error) {
 	var runID, idempotencyKey, requestDigest, stateDigest, status, stage string
 	var stateBytes []byte
 	var revision int64
-	var nextActionAt, cancelRequestedAt sql.NullTime
+	var nextActionAt, reviewExpiresAt, cancelRequestedAt sql.NullTime
 	var createdAt, updatedAt time.Time
 	if err := row.Scan(
 		&runID, &idempotencyKey, &requestDigest, &stateDigest, &stateBytes,
-		&status, &stage, &revision, &nextActionAt, &cancelRequestedAt, &createdAt, &updatedAt,
+		&status, &stage, &revision, &nextActionAt, &reviewExpiresAt, &cancelRequestedAt, &createdAt, &updatedAt,
 	); err != nil {
 		return testgenflow.Run{}, err
 	}
@@ -220,6 +224,9 @@ func scanTestGenerationRun(row rowScanner) (testgenflow.Run, error) {
 		return testgenflow.Run{}, testgenflow.ErrRunCorrupt
 	}
 	if nextActionAt.Valid != (run.Status == testgenflow.StatusQueued || run.Status == testgenflow.StatusRunning || run.Status == testgenflow.StatusCancelRequested) {
+		return testgenflow.Run{}, testgenflow.ErrRunCorrupt
+	}
+	if reviewExpiresAt.Valid != (run.Status == testgenflow.StatusWaitingReview) || reviewExpiresAt.Valid && (run.Checkpoint == nil || !run.Checkpoint.ExpiresAt.UTC().Truncate(time.Microsecond).Equal(reviewExpiresAt.Time)) {
 		return testgenflow.Run{}, testgenflow.ErrRunCorrupt
 	}
 	if nextActionAt.Valid {

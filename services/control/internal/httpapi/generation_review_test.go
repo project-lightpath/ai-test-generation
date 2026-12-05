@@ -512,7 +512,8 @@ func (f *generationReviewTestAPI) checkpoint(t *testing.T, run testgenflow.Run, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := testgenflow.GenerationCheckpoint{ID: testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, ref.Digest), Stage: stage, ArtifactRef: ref.Digest, Attempt: run.AttemptCount(), ExpiresAt: f.now.Truncate(time.Microsecond).Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: stage, ArtifactRef: ref.Digest, Attempt: run.AttemptCount(), IssuedRevision: run.Revision + 1, ExpiresAt: f.now.Truncate(time.Microsecond).Add(time.Hour)}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, ref.Digest, checkpoint.IssuedRevision)
 	return f.apply(t, run, testgenflow.Event{Type: testgenflow.EventGenerationCheckpointRequested, Checkpoint: &checkpoint})
 }
 

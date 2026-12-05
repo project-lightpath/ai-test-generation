@@ -324,7 +324,7 @@ func (s *Service) decideAutomaticReview(ctx context.Context, claim testgenflow.F
 	checkpoint := *run.Checkpoint
 	decision := testgenflow.GenerationReview{
 		DecisionID:   "automatic-review:" + strings.TrimPrefix(checkpoint.ID, "sha256:"),
-		CheckpointID: checkpoint.ID, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef,
+		CheckpointID: checkpoint.ID, CheckpointRevision: checkpoint.IssuedRevision, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef,
 		Attempt: checkpoint.Attempt, Action: "approve",
 		ReviewerID: s.config.API.ReviewerID, ReviewerRole: s.config.API.ReviewerRole,
 		AuthorizationRef: s.config.API.ReviewAuthorizationRef, DecisionMode: "automatic",

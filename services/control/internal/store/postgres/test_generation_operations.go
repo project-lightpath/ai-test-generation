@@ -87,13 +87,14 @@ func (s *Store) claimNextGenerationRun(ctx context.Context, holder, profileDiges
 	}
 	defer tx.Rollback()
 	run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+`
-		WHERE status IN ('queued', 'running', 'cancel_requested')
-		  AND (next_action_at <= clock_timestamp() OR status = 'cancel_requested')
+		WHERE ((status IN ('queued', 'running', 'cancel_requested')
+		        AND (next_action_at <= clock_timestamp() OR status = 'cancel_requested'))
+		       OR (status = 'waiting_review' AND review_expires_at <= clock_timestamp()))
 		  AND (claim_lease_until IS NULL OR claim_lease_until <= clock_timestamp())
 		  AND convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'input_mode' = $2
 		  AND ($1 = '' OR convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'profile_digest' = $1)
 		  AND ($3 = '' OR convert_from(state_bytes, 'UTF8')::jsonb -> 'request' -> 'generation' ->> 'policy_digest' = $3)
-		ORDER BY next_action_at, created_at, run_id
+		ORDER BY CASE WHEN status = 'waiting_review' THEN review_expires_at ELSE next_action_at END, created_at, run_id
 		LIMIT 1 FOR UPDATE SKIP LOCKED`, profileDigest, inputMode, policyDigest))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

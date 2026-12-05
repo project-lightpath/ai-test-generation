@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,10 +110,10 @@ func TestCheckpointIdentityBindsRunRequestAttemptStageAndArtifact(t *testing.T) 
 	for name, mutate := range map[string]func(*GenerationCheckpoint){
 		"model chosen ID": func(c *GenerationCheckpoint) { c.ID = "model-approval" },
 		"different run": func(c *GenerationCheckpoint) {
-			c.ID = GenerationCheckpointID("other-run", run.RequestDigest, c.Attempt, c.Stage, c.ArtifactRef)
+			c.ID = GenerationCheckpointID("other-run", run.RequestDigest, c.Attempt, c.Stage, c.ArtifactRef, c.IssuedRevision)
 		},
 		"different request": func(c *GenerationCheckpoint) {
-			c.ID = GenerationCheckpointID(run.RunID, digest([]byte("other policy/source/profile")), c.Attempt, c.Stage, c.ArtifactRef)
+			c.ID = GenerationCheckpointID(run.RunID, digest([]byte("other policy/source/profile")), c.Attempt, c.Stage, c.ArtifactRef, c.IssuedRevision)
 		},
 		"wrong attempt":    func(c *GenerationCheckpoint) { c.Attempt++ },
 		"zero attempt":     func(c *GenerationCheckpoint) { c.Attempt = 0 },
@@ -139,6 +140,37 @@ func TestCheckpointIdentityBindsRunRequestAttemptStageAndArtifact(t *testing.T) 
 	assertGenerationEventRejected(t, waiting, Event{Type: EventGenerationStarted})
 	assertGenerationEventRejected(t, waiting, Event{Type: EventGenerationCompleted})
 	assertGenerationEventRejected(t, waiting, Event{Type: EventFocusedTestCompleted, Succeeded: true, EvidenceRef: "artifact://fabricated"})
+}
+
+func TestExpiredCheckpointReturnsToGenerationWithoutReusingApprovalScope(t *testing.T) {
+	waiting := waitingModelReview(t, startGeneration(t, modelRun(t)), "plan")
+	old := *waiting.Checkpoint
+	if _, err := waiting.Apply(Event{ID: "early-expiry", ExpectedRevision: waiting.Revision, Type: EventGenerationCheckpointExpired, CheckpointID: old.ID, OccurredAt: old.ExpiresAt.Add(-time.Microsecond)}); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("early checkpoint expiration error = %v", err)
+	}
+	expired := apply(t, waiting, Event{Type: EventGenerationCheckpointExpired, CheckpointID: old.ID}, old.ExpiresAt)
+	if expired.Status != StatusRunning || expired.Checkpoint != nil || !slices.Equal(expired.ExpiredCheckpointIDs, []string{old.ID}) {
+		t.Fatalf("expired checkpoint did not resume its stage: %#v", expired)
+	}
+	newCheckpoint := modelCheckpoint(expired, "plan")
+	if newCheckpoint.ID == old.ID || newCheckpoint.IssuedRevision != expired.Revision+1 {
+		t.Fatalf("renewed checkpoint reused old approval scope: old=%#v new=%#v", old, newCheckpoint)
+	}
+	renewed := apply(t, expired, Event{Type: EventGenerationCheckpointRequested, Checkpoint: &newCheckpoint}, expired.UpdatedAt.Add(time.Second))
+	if renewed.Status != StatusWaitingReview || renewed.Checkpoint.ID != newCheckpoint.ID || renewed.Attempts[0].Number != 1 {
+		t.Fatalf("renewing review changed generation attempt or lost checkpoint: %#v", renewed)
+	}
+	oldDecision := modelReview(renewed, "approve")
+	oldDecision.CheckpointID = old.ID
+	oldDecision.CheckpointRevision = old.IssuedRevision
+	if _, err := renewed.Apply(Event{ID: "stale-approval", ExpectedRevision: renewed.Revision, Type: EventGenerationReviewDecided, Review: &oldDecision, OccurredAt: renewed.UpdatedAt.Add(time.Second)}); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("approval for expired checkpoint error = %v", err)
+	}
+	decision := modelReview(renewed, "approve")
+	approved := apply(t, renewed, Event{Type: EventGenerationReviewDecided, Review: &decision}, decision.DecidedAt)
+	if approved.Status != StatusRunning || len(approved.ExpiredCheckpointIDs) != 1 || approved.Reviews[0].CheckpointID != newCheckpoint.ID {
+		t.Fatalf("fresh review did not authorize only its renewed checkpoint: %#v", approved)
+	}
 }
 
 func TestUnknownModelRunRecoversOnlyToEvidenceBoundPlanReview(t *testing.T) {
@@ -590,7 +622,8 @@ func modelRun(t *testing.T) Run {
 
 func modelCheckpoint(run Run, stage string) GenerationCheckpoint {
 	artifactRef := digest([]byte(stage + " artifact"))
-	return GenerationCheckpoint{ID: GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, artifactRef), Stage: stage, ArtifactRef: artifactRef, Attempt: run.AttemptCount(), ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	issuedRevision := run.Revision + 1
+	return GenerationCheckpoint{ID: GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, artifactRef, issuedRevision), Stage: stage, ArtifactRef: artifactRef, Attempt: run.AttemptCount(), IssuedRevision: issuedRevision, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
 }
 
 func waitingModelReview(t *testing.T, run Run, stage string) Run {
@@ -601,7 +634,7 @@ func waitingModelReview(t *testing.T, run Run, stage string) Run {
 
 func modelReview(run Run, action string) GenerationReview {
 	c := run.Checkpoint
-	review := GenerationReview{DecisionID: fmt.Sprintf("decision-%d-%s", c.Attempt, c.Stage), CheckpointID: c.ID, Stage: c.Stage, ArtifactRef: c.ArtifactRef, Attempt: c.Attempt, Action: action, ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://server-policy/reviewer", Rationale: "Reviewed the exact immutable artifact and expected behavior", DecidedAt: run.UpdatedAt.Add(time.Second)}
+	review := GenerationReview{DecisionID: fmt.Sprintf("decision-%d-%s", c.Attempt, c.Stage), CheckpointID: c.ID, CheckpointRevision: c.IssuedRevision, Stage: c.Stage, ArtifactRef: c.ArtifactRef, Attempt: c.Attempt, Action: action, ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://server-policy/reviewer", Rationale: "Reviewed the exact immutable artifact and expected behavior", DecidedAt: run.UpdatedAt.Add(time.Second)}
 	if c.Stage == "code" && action == "approve" {
 		review.ExpectedTestIDs = []string{"example.GeneratedTest#works"}
 		review.ApprovedTestArtifactDigest = digest([]byte("approved tests"))

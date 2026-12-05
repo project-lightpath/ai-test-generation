@@ -122,6 +122,7 @@ func (a *TestGenerationAPI) reviewGeneration(w http.ResponseWriter, r *http.Requ
 			writeTestGenerationError(w, http.StatusConflict, "checkpoint_not_current")
 			return
 		}
+		decision.CheckpointRevision = run.Checkpoint.IssuedRevision
 		decision.Attempt = run.Checkpoint.Attempt
 		if run.Revision != *input.ExpectedRevision || !decision.DecidedAt.Before(run.Checkpoint.ExpiresAt) {
 			writeTestGenerationError(w, http.StatusConflict, "review_conflict_or_expired")

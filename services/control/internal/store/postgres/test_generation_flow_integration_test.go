@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -84,6 +85,78 @@ func TestPostgresTestGenerationFlowIdempotencyRevisionFencingAndRestart(t *testi
 	persisted, err := restarted.GetRun(ctx, runID)
 	if err != nil || persisted.Revision != 2 || persisted.ResolvedCommit != request.Revision || persisted.Stage != testgenflow.StageBaseline {
 		t.Fatalf("restarted test-generation run = %#v err=%v", persisted, err)
+	}
+	rebuilt, err := restarted.RebuildTestGenerationRun(ctx, runID)
+	if err != nil || !runsEqual(rebuilt, persisted) {
+		t.Fatalf("rebuild test-generation journal = %#v err=%v; want persisted run %#v", rebuilt, err, persisted)
+	}
+}
+
+func TestPostgresTestGenerationJournalDetectsSnapshotDivergence(t *testing.T) {
+	ctx := context.Background()
+	store := integrationStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	request := testgenflow.Request{
+		RepositoryURL: "https://gitlab.example/group/spring-demo.git", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		BaseBranch: "main", Subdirectory: "source", ProfileID: "spring-java17-maven", ProfileVersion: "0.1.0",
+		ProfileDigest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+	}
+	runID := testID(t, "testgen-journal-divergence")
+	run, err := testgenflow.NewRun(runID, testID(t, "testgen-journal-key"), request, 2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := store.CreateRun(ctx, run); err != nil || !inserted {
+		t.Fatalf("create run = inserted %t, err %v", inserted, err)
+	}
+	cleanupTestGenerationFlowRun(t, store, runID)
+
+	request.BaseBranch = "release"
+	divergent, err := testgenflow.NewRun(run.RunID, run.IdempotencyKey, request, run.MaxAttempts, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBytes, err := json.Marshal(divergent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE development_test_generation_runs
+		SET request_digest = $2, state_digest = $3, state_bytes = $4
+		WHERE run_id = $1`, runID, divergent.RequestDigest, testGenerationStateDigest(stateBytes), stateBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetRun(ctx, runID); err != nil {
+		t.Fatalf("valid but divergent retained snapshot was rejected before replay: %v", err)
+	}
+	if _, err := store.RebuildTestGenerationRun(ctx, runID); !errors.Is(err, testgenflow.ErrRunCorrupt) {
+		t.Fatalf("journal/snapshot divergence error = %v, want corrupt run", err)
+	}
+}
+
+func TestPostgresTestGenerationJournalDetectsPayloadDigestCorruption(t *testing.T) {
+	ctx := context.Background()
+	store := integrationStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	request := testgenflow.Request{
+		RepositoryURL: "https://gitlab.example/group/spring-demo.git", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		BaseBranch: "main", Subdirectory: "source", ProfileID: "spring-java17-maven", ProfileVersion: "0.1.0",
+		ProfileDigest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+	}
+	runID := testID(t, "testgen-journal-payload")
+	run, err := testgenflow.NewRun(runID, testID(t, "testgen-journal-payload-key"), request, 2, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, inserted, err := store.CreateRun(ctx, run); err != nil || !inserted {
+		t.Fatalf("create run = inserted %t, err %v", inserted, err)
+	}
+	cleanupTestGenerationFlowRun(t, store, runID)
+	if _, err := store.db.ExecContext(ctx, `UPDATE development_test_generation_run_events SET payload_bytes = '{}' WHERE run_id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RebuildTestGenerationRun(ctx, runID); !errors.Is(err, testgenflow.ErrRunCorrupt) {
+		t.Fatalf("journal payload corruption error = %v, want corrupt run", err)
 	}
 }
 

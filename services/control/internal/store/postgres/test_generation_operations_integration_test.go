@@ -73,6 +73,40 @@ func TestPostgresTestGenerationConcurrentClaimsAndRenewalPreserveProjection(t *t
 	}
 }
 
+func TestPostgresClaimsAndResumesExpiredGenerationReview(t *testing.T) {
+	ctx := context.Background()
+	store := integrationStore(t)
+	now := time.Now().UTC().Truncate(time.Microsecond).Add(-2 * time.Hour)
+	request := testgenflow.Request{
+		RepositoryURL: "https://gitlab.example/group/spring-demo.git", Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		BaseBranch: "main", Subdirectory: "source", ProfileID: "spring-java17-maven", ProfileVersion: "0.1.0",
+		ProfileDigest:  "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		InputMode:      testgenflow.InputModeModelGeneration,
+		CompletionMode: testgenflow.CompletionModePatchOnly,
+		Generation:     &testgenflow.GenerationRequest{Objective: "Review the exact plan", ContextPaths: []string{"src/main/java"}, PolicyDigest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+	}
+	run := createTestGenerationRun(t, store, request, now)
+	waiting := postgresWaitingGenerationReview(t, store, run)
+	cleanupTestGenerationFlowRun(t, store, run.RunID)
+	claim, err := store.ClaimNextModelGenerationRun(ctx, "expired-review-recovery", request.ProfileDigest, request.Generation.PolicyDigest, time.Minute)
+	if err != nil || claim == nil || claim.RunID != run.RunID {
+		t.Fatalf("expired review claim = %#v, err %v", claim, err)
+	}
+	resumed, err := store.ApplyClaimedTestGenerationEvent(ctx, *claim, testgenflow.Event{
+		ID: testID(t, "expire-checkpoint"), ExpectedRevision: waiting.Revision,
+		Type: testgenflow.EventGenerationCheckpointExpired, CheckpointID: waiting.Checkpoint.ID,
+		OccurredAt: waiting.Checkpoint.ExpiresAt,
+	})
+	if err != nil || resumed.Status != testgenflow.StatusRunning || resumed.Checkpoint != nil || len(resumed.ExpiredCheckpointIDs) != 1 {
+		t.Fatalf("expired review resume = %#v, err %v", resumed, err)
+	}
+	restarted := integrationStore(t)
+	rebuilt, err := restarted.RebuildTestGenerationRun(ctx, run.RunID)
+	if err != nil || !runsEqual(rebuilt, resumed) {
+		t.Fatalf("rebuild resumed run = %#v, err %v; want %#v", rebuilt, err, resumed)
+	}
+}
+
 func TestPostgresTestGenerationClaimsSkipLockedAndIneligibleRuns(t *testing.T) {
 	ctx := context.Background()
 	store := integrationStore(t)
@@ -343,7 +377,8 @@ func TestPostgresClaimsUnknownModelRunOnlyForRevisionCheckedRecovery(t *testing.
 	if second, err := store.ClaimUnknownModelGenerationRun(ctx, run.RunID, "other-recovery", profile, policy, run.Revision, time.Minute); err != nil || second != nil {
 		t.Fatalf("concurrent recovery claim = %#v %v", second, err)
 	}
-	checkpoint := testgenflow.GenerationCheckpoint{ID: testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", testGenerationStateDigest([]byte("retained Plan"))), Stage: "plan", ArtifactRef: testGenerationStateDigest([]byte("retained Plan")), Attempt: 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: testGenerationStateDigest([]byte("retained Plan")), Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", checkpoint.ArtifactRef, checkpoint.IssuedRevision)
 	recovery := testgenflow.GenerationRecovery{OperationKey: testgenflow.WorkKey(run.RunID, "generate", 1) + ":plan", InputDigest: testGenerationStateDigest([]byte("Plan input"))}
 	event := testgenflow.Event{ID: testID(t, "generation-recovered"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationRecovered, OccurredAt: run.UpdatedAt.Add(2 * time.Millisecond), Checkpoint: &checkpoint, Recovery: &recovery}
 	recovered, err := store.ApplyClaimedTestGenerationEvent(ctx, *claim, event)
@@ -501,6 +536,13 @@ func TestPostgresLocalTestGenerationMigrationPreservesHistoricalPayload(t *testi
 	}
 	if _, err := tx.ExecContext(ctx, string(upgrade)); err != nil {
 		t.Fatalf("upgrade populated 0003 schema: %v", err)
+	}
+	expiryMigration, err := migrationFiles.ReadFile("migrations/0008_generation_checkpoint_expiry.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, string(expiryMigration)); err != nil {
+		t.Fatalf("upgrade historical schema with expiry projection: %v", err)
 	}
 	persisted, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+` WHERE run_id = $1`, run.RunID))
 	if err != nil || !reflect.DeepEqual(persisted, run) {

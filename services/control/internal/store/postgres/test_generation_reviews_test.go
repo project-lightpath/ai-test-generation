@@ -91,7 +91,7 @@ func TestPostgresGenerationReviewSurvivesRestartAndBindsReplayedPayload(t *testi
 	request.Generation = &testgenflow.GenerationRequest{Objective: "Review the exact plan", ContextPaths: []string{"src/main/java"}, PolicyDigest: testGenerationStateDigest([]byte(testID(t, "policy")))}
 	run := postgresWaitingGenerationReview(t, store, createTestGenerationRun(t, store, request, time.Now().Add(-time.Second)))
 	checkpoint := run.Checkpoint
-	review := testgenflow.GenerationReview{DecisionID: testID(t, "decision"), CheckpointID: checkpoint.ID, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef, Attempt: checkpoint.Attempt, Action: "approve", ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/review", Rationale: "Reviewed immutable plan", DecidedAt: run.UpdatedAt}
+	review := testgenflow.GenerationReview{DecisionID: testID(t, "decision"), CheckpointID: checkpoint.ID, CheckpointRevision: checkpoint.IssuedRevision, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef, Attempt: checkpoint.Attempt, Action: "approve", ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/review", Rationale: "Reviewed immutable plan", DecidedAt: run.UpdatedAt}
 	event := testgenflow.Event{ID: testID(t, "review-event"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &review, OccurredAt: review.DecidedAt}
 	approved, err := store.ApplyEvent(ctx, run.RunID, event)
 	if err != nil || approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 1 || !reflect.DeepEqual(approved.Reviews[0], review) {
@@ -162,13 +162,20 @@ func TestPostgresGenerationReviewsMigrationPreservesHistoricalBytes(t *testing.T
 	if _, err := tx.ExecContext(ctx, string(upgrade)); err != nil {
 		t.Fatal(err)
 	}
+	expiryMigration, err := migrationFiles.ReadFile("migrations/0008_generation_checkpoint_expiry.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, string(expiryMigration)); err != nil {
+		t.Fatal(err)
+	}
 	var persisted []byte
 	var persistedDigest string
 	if err := tx.QueryRowContext(ctx, `SELECT state_bytes,state_digest FROM development_test_generation_runs WHERE run_id=$1`, run.RunID).Scan(&persisted, &persistedDigest); err != nil || string(persisted) != string(payload) || persistedDigest != digest {
 		t.Fatalf("status migration rewrote historical payload: %s, %s, %v", persisted, persistedDigest, err)
 	}
 	for _, status := range []string{"waiting_review", "rejected", "blocked"} {
-		if _, err := tx.ExecContext(ctx, `UPDATE development_test_generation_runs SET status=$2 WHERE run_id=$1`, run.RunID, status); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE development_test_generation_runs SET status=$2, review_expires_at=CASE WHEN $2='waiting_review' THEN clock_timestamp() ELSE NULL END WHERE run_id=$1`, run.RunID, status); err != nil {
 			t.Fatalf("migration rejected status %s: %v", status, err)
 		}
 	}
@@ -189,7 +196,8 @@ func postgresWaitingGenerationReview(t *testing.T, store *Store, run testgenflow
 		}
 	}
 	ref := testGenerationStateDigest([]byte("immutable plan"))
-	checkpoint := testgenflow.GenerationCheckpoint{ID: testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", ref), Stage: "plan", ArtifactRef: ref, Attempt: 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: ref, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", ref, checkpoint.IssuedRevision)
 	waiting, err := store.ApplyEvent(context.Background(), run.RunID, testgenflow.Event{ID: testID(t, "checkpoint"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationCheckpointRequested, Checkpoint: &checkpoint, OccurredAt: run.UpdatedAt})
 	if err != nil {
 		t.Fatal(err)

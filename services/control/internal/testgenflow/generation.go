@@ -21,11 +21,12 @@ type GenerationRequest struct {
 }
 
 type GenerationCheckpoint struct {
-	ID          string    `json:"id"`
-	Stage       string    `json:"stage"`
-	ArtifactRef string    `json:"artifact_ref"`
-	Attempt     int       `json:"attempt"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	ID             string    `json:"id"`
+	Stage          string    `json:"stage"`
+	ArtifactRef    string    `json:"artifact_ref"`
+	Attempt        int       `json:"attempt"`
+	IssuedRevision int64     `json:"issued_revision,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at"`
 }
 
 type GenerationRecovery struct {
@@ -36,6 +37,7 @@ type GenerationRecovery struct {
 type GenerationReview struct {
 	DecisionID                 string    `json:"decision_id"`
 	CheckpointID               string    `json:"checkpoint_id"`
+	CheckpointRevision         int64     `json:"checkpoint_revision,omitempty"`
 	Stage                      string    `json:"stage"`
 	ArtifactRef                string    `json:"artifact_ref"`
 	Attempt                    int       `json:"attempt"`
@@ -79,9 +81,17 @@ func (g GenerationRequest) Validate() error {
 	return nil
 }
 
-// GenerationCheckpointID binds the approval scope to the immutable source,
-// profile and policy in RequestDigest, never to an identity chosen by a model.
-func GenerationCheckpointID(runID, requestDigest string, attempt int, stage, artifactRef string) string {
+// GenerationCheckpointID binds the approval scope to immutable run inputs and
+// this checkpoint issuance, never to an identity chosen by a model.
+func GenerationCheckpointID(runID, requestDigest string, attempt int, stage, artifactRef string, issuedRevision int64) string {
+	if issuedRevision == 0 {
+		return legacyGenerationCheckpointID(runID, requestDigest, attempt, stage, artifactRef)
+	}
+	data, _ := json.Marshal([]any{runID, requestDigest, attempt, stage, artifactRef, issuedRevision})
+	return digest(data)
+}
+
+func legacyGenerationCheckpointID(runID, requestDigest string, attempt int, stage, artifactRef string) string {
 	data, _ := json.Marshal([]any{runID, requestDigest, attempt, stage, artifactRef})
 	return digest(data)
 }
@@ -90,14 +100,18 @@ func (c GenerationCheckpoint) Validate(run Run) error {
 	if run.Request.InputMode != InputModeModelGeneration || c.Attempt < 1 || c.Attempt != len(run.Attempts) || run.Attempts[c.Attempt-1].Status != AttemptRunning || run.Stage != StageGenerate {
 		return fmt.Errorf("%w: checkpoint must bind the currently running model generation attempt", ErrInvalidEvent)
 	}
-	if c.Stage != "plan" && c.Stage != "code" || !sha256Pattern.MatchString(c.ArtifactRef) || c.ID != GenerationCheckpointID(run.RunID, run.RequestDigest, c.Attempt, c.Stage, c.ArtifactRef) || c.ExpiresAt.IsZero() {
+	validID := c.ID == legacyGenerationCheckpointID(run.RunID, run.RequestDigest, c.Attempt, c.Stage, c.ArtifactRef)
+	if c.IssuedRevision > 0 {
+		validID = c.ID == GenerationCheckpointID(run.RunID, run.RequestDigest, c.Attempt, c.Stage, c.ArtifactRef, c.IssuedRevision)
+	}
+	if c.Stage != "plan" && c.Stage != "code" || !sha256Pattern.MatchString(c.ArtifactRef) || !validID || c.ExpiresAt.IsZero() || c.IssuedRevision < 0 || c.IssuedRevision > run.Revision+1 {
 		return fmt.Errorf("%w: checkpoint identity, stage, content-addressed artifact, or expiry is invalid", ErrInvalidEvent)
 	}
 	return nil
 }
 
 func (r GenerationReview) Validate() error {
-	if !validFlowIdent(r.DecisionID) || !validFlowIdent(r.CheckpointID) || r.Attempt < 1 || r.Stage != "plan" && r.Stage != "code" || !sha256Pattern.MatchString(r.ArtifactRef) || r.Action != "approve" && r.Action != "reject" || r.DecidedAt.IsZero() {
+	if !validFlowIdent(r.DecisionID) || !validFlowIdent(r.CheckpointID) || r.Attempt < 1 || r.Stage != "plan" && r.Stage != "code" || !sha256Pattern.MatchString(r.ArtifactRef) || r.Action != "approve" && r.Action != "reject" || r.DecidedAt.IsZero() || r.CheckpointRevision < 0 {
 		return fmt.Errorf("%w: review identity, scope, action, or time is invalid", ErrInvalidEvent)
 	}
 	if r.DecisionMode != "" && r.DecisionMode != "manual" && r.DecisionMode != "automatic" {
@@ -137,7 +151,7 @@ func (r Run) ValidateGenerationReview(review GenerationReview, occurredAt time.T
 	if err := c.Validate(r); err != nil {
 		return err
 	}
-	if review.CheckpointID != c.ID || review.Stage != c.Stage || review.ArtifactRef != c.ArtifactRef || review.Attempt != c.Attempt || !review.DecidedAt.Equal(occurredAt) || occurredAt.Before(r.UpdatedAt) || !occurredAt.Before(c.ExpiresAt) {
+	if review.CheckpointID != c.ID || review.CheckpointRevision != c.IssuedRevision || review.Stage != c.Stage || review.ArtifactRef != c.ArtifactRef || review.Attempt != c.Attempt || !review.DecidedAt.Equal(occurredAt) || occurredAt.Before(r.UpdatedAt) || !occurredAt.Before(c.ExpiresAt) {
 		return fmt.Errorf("%w: decision must bind the current unexpired checkpoint and event time", ErrInvalidEvent)
 	}
 	for _, prior := range r.Reviews {
@@ -158,10 +172,10 @@ func (r Run) generationApproval(attempt int, stage string) *GenerationReview {
 }
 
 func (r Run) validateGenerationEvent(event Event) error {
-	if event.Checkpoint != nil && event.Type != EventGenerationCheckpointRequested && event.Type != EventGenerationRecovered || event.Recovery != nil && event.Type != EventGenerationRecovered || event.Review != nil && event.Type != EventGenerationReviewDecided || event.Outcome != "" && event.Type != EventGenerationStopped {
+	if event.Checkpoint != nil && event.Type != EventGenerationCheckpointRequested && event.Type != EventGenerationRecovered || event.CheckpointID != "" && event.Type != EventGenerationCheckpointExpired || event.Recovery != nil && event.Type != EventGenerationRecovered || event.Review != nil && event.Type != EventGenerationReviewDecided || event.Outcome != "" && event.Type != EventGenerationStopped {
 		return fmt.Errorf("%w: generation payload is not valid for this event type", ErrInvalidEvent)
 	}
-	if event.Type == EventGenerationCheckpointRequested || event.Type == EventGenerationRecovered || event.Type == EventGenerationReviewDecided || event.Type == EventGenerationStopped {
+	if event.Type == EventGenerationCheckpointRequested || event.Type == EventGenerationCheckpointExpired || event.Type == EventGenerationRecovered || event.Type == EventGenerationReviewDecided || event.Type == EventGenerationStopped {
 		if event.ResolvedCommit != "" || event.Succeeded || len(event.ChangedTestPaths) != 0 || event.PatchDigest != "" || event.TestArtifactDigest != "" || event.ResultArtifactRef != "" || event.PRURL != "" || event.TerminationConfirmed {
 			return fmt.Errorf("%w: generation review or stop cannot carry execution or publication results", ErrInvalidEvent)
 		}
@@ -172,7 +186,7 @@ func (r Run) validateGenerationEvent(event Event) error {
 			return fmt.Errorf("%w: generation recovery must bind the current Plan operation and checkpoint", ErrInvalidEvent)
 		}
 	}
-	if r.Status == StatusWaitingReview && event.Type != EventGenerationReviewDecided && event.Type != EventCancelRequested {
+	if r.Status == StatusWaitingReview && event.Type != EventGenerationReviewDecided && event.Type != EventGenerationCheckpointExpired && event.Type != EventCancelRequested {
 		return fmt.Errorf("%w: pending generation review permits only a decision or cancellation", ErrInvalidTransition)
 	}
 	// Check expiry against the supplied instant before projection timestamps are
@@ -207,17 +221,24 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 		if err := checkpoint.Validate(r); err != nil {
 			return err
 		}
-		if !checkpoint.ExpiresAt.After(event.OccurredAt) || r.generationApproval(checkpoint.Attempt, checkpoint.Stage) != nil || checkpoint.Stage == "code" && r.generationApproval(checkpoint.Attempt, "plan") == nil {
+		if checkpoint.IssuedRevision != 0 && checkpoint.IssuedRevision != event.ExpectedRevision+1 || !checkpoint.ExpiresAt.After(event.OccurredAt) || r.generationApproval(checkpoint.Attempt, checkpoint.Stage) != nil || checkpoint.Stage == "code" && r.generationApproval(checkpoint.Attempt, "plan") == nil || slices.Contains(r.ExpiredCheckpointIDs, checkpoint.ID) {
 			return fmt.Errorf("%w: checkpoint must be fresh and follow this attempt's plan approval", ErrInvalidTransition)
 		}
 		next.Checkpoint = &checkpoint
 		next.Status = StatusWaitingReview
+	case EventGenerationCheckpointExpired:
+		if r.Status != StatusWaitingReview || r.Checkpoint == nil || event.CheckpointID == "" || event.CheckpointID != r.Checkpoint.ID || event.OccurredAt.Before(r.Checkpoint.ExpiresAt) {
+			return fmt.Errorf("%w: only the current expired checkpoint may be resumed", ErrInvalidTransition)
+		}
+		next.ExpiredCheckpointIDs = append(slices.Clone(r.ExpiredCheckpointIDs), event.CheckpointID)
+		next.Checkpoint = nil
+		next.Status = StatusRunning
 	case EventGenerationRecovered:
 		if r.Status != StatusOutcomeUnknown || r.Checkpoint != nil || event.Checkpoint == nil {
 			return fmt.Errorf("%w: only an unknown run without a checkpoint can recover a completed Plan", ErrInvalidTransition)
 		}
 		checkpoint := *event.Checkpoint
-		if checkpoint.Stage != "plan" || checkpoint.Validate(r) != nil || !checkpoint.ExpiresAt.After(event.OccurredAt) {
+		if checkpoint.Stage != "plan" || checkpoint.Validate(r) != nil || checkpoint.IssuedRevision != 0 && checkpoint.IssuedRevision != event.ExpectedRevision+1 || !checkpoint.ExpiresAt.After(event.OccurredAt) || slices.Contains(r.ExpiredCheckpointIDs, checkpoint.ID) {
 			return fmt.Errorf("%w: recovered Plan checkpoint is invalid", ErrInvalidTransition)
 		}
 		next.Checkpoint = &checkpoint
@@ -263,7 +284,7 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 
 func (r Run) validateGenerationState() error {
 	if r.Request.InputMode != InputModeModelGeneration {
-		if r.Checkpoint != nil || len(r.Reviews) != 0 || r.GenerationOutcome != "" || r.Status == StatusWaitingReview || r.Status == StatusRejected || r.Status == StatusBlocked {
+		if r.Checkpoint != nil || len(r.ExpiredCheckpointIDs) != 0 || len(r.Reviews) != 0 || r.GenerationOutcome != "" || r.Status == StatusWaitingReview || r.Status == StatusRejected || r.Status == StatusBlocked {
 			return fmt.Errorf("%w: generation reviews and outcomes require model generation mode", ErrInvalidRun)
 		}
 		for _, attempt := range r.Attempts {
@@ -283,9 +304,19 @@ func (r Run) validateGenerationState() error {
 		if err := r.Checkpoint.Validate(r); err != nil {
 			return fmt.Errorf("%w: invalid pending checkpoint: %v", ErrInvalidRun, err)
 		}
+		if r.Checkpoint.IssuedRevision > 0 && r.Checkpoint.IssuedRevision != r.Revision || slices.Contains(r.ExpiredCheckpointIDs, r.Checkpoint.ID) {
+			return fmt.Errorf("%w: active checkpoint revision or expiration history is invalid", ErrInvalidRun)
+		}
 		if !r.Checkpoint.ExpiresAt.After(r.UpdatedAt) || r.generationApproval(r.Checkpoint.Attempt, r.Checkpoint.Stage) != nil || r.Checkpoint.Stage == "code" && r.generationApproval(r.Checkpoint.Attempt, "plan") == nil {
 			return fmt.Errorf("%w: checkpoint is expired, decided, or precedes plan approval", ErrInvalidRun)
 		}
+	}
+	seenExpired := make(map[string]bool, len(r.ExpiredCheckpointIDs))
+	for _, checkpointID := range r.ExpiredCheckpointIDs {
+		if !validFlowIdent(checkpointID) || seenExpired[checkpointID] {
+			return fmt.Errorf("%w: expired checkpoint history is invalid", ErrInvalidRun)
+		}
+		seenExpired[checkpointID] = true
 	}
 	if r.GenerationOutcome != "" && r.GenerationOutcome != "blocked" && r.GenerationOutcome != "inconclusive" || (r.Status == StatusBlocked) != (r.GenerationOutcome != "") {
 		return fmt.Errorf("%w: blocked generation requires an explicit outcome", ErrInvalidRun)
@@ -309,7 +340,11 @@ func (r Run) validateGenerationState() error {
 	previousAttempt := 0
 	for _, review := range r.Reviews {
 		key := fmt.Sprint(review.Attempt) + ":" + review.Stage
-		if err := review.Validate(); err != nil || rejected || seen[review.DecisionID] || stages[key] || review.Attempt > len(r.Attempts) || review.Attempt < previousAttempt || review.DecidedAt.Before(previousAt) || review.DecidedAt.After(r.UpdatedAt) || review.CheckpointID != GenerationCheckpointID(r.RunID, r.RequestDigest, review.Attempt, review.Stage, review.ArtifactRef) {
+		checkpointID := legacyGenerationCheckpointID(r.RunID, r.RequestDigest, review.Attempt, review.Stage, review.ArtifactRef)
+		if review.CheckpointRevision > 0 {
+			checkpointID = GenerationCheckpointID(r.RunID, r.RequestDigest, review.Attempt, review.Stage, review.ArtifactRef, review.CheckpointRevision)
+		}
+		if err := review.Validate(); err != nil || rejected || seen[review.DecisionID] || stages[key] || review.Attempt > len(r.Attempts) || review.Attempt < previousAttempt || review.DecidedAt.Before(previousAt) || review.DecidedAt.After(r.UpdatedAt) || review.CheckpointID != checkpointID {
 			return fmt.Errorf("%w: generation review history is invalid or unbound", ErrInvalidRun)
 		}
 		attempt := r.Attempts[review.Attempt-1]

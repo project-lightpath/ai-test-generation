@@ -165,9 +165,10 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 		at = run.UpdatedAt
 	}
 	checkpoint := &testgenflow.GenerationCheckpoint{
-		ID:    testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", result.ArtifactRef),
-		Stage: "plan", ArtifactRef: result.ArtifactRef, Attempt: 1, ExpiresAt: at.Add(s.config.ReviewTTL),
+		Stage: "plan", ArtifactRef: result.ArtifactRef, Attempt: 1,
+		IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
 	}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", result.ArtifactRef, checkpoint.IssuedRevision)
 	eventDigest := artifact.Digest([]byte(key + "\x00" + inputDigest + "\x00" + result.ArtifactRef))
 	event := testgenflow.Event{
 		ID: "generation-recovered:" + strings.TrimPrefix(eventDigest, "sha256:"), ExpectedRevision: run.Revision,
@@ -340,9 +341,10 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 				at = run.UpdatedAt
 			}
 			checkpoint := &testgenflow.GenerationCheckpoint{
-				ID:    testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, work.Attempt, phase, result.ArtifactRef),
-				Stage: phase, ArtifactRef: result.ArtifactRef, Attempt: work.Attempt, ExpiresAt: at.Add(s.config.ReviewTTL),
+				Stage: phase, ArtifactRef: result.ArtifactRef, Attempt: work.Attempt,
+				IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
 			}
+			checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, work.Attempt, phase, result.ArtifactRef, checkpoint.IssuedRevision)
 			return testgenflow.GenerationResult{Checkpoint: checkpoint}, nil
 		}
 		if phase == "plan" {

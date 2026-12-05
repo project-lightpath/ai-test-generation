@@ -295,8 +295,8 @@ func newQualityDocumentFixture(t *testing.T) qualityDocumentFixture {
 			Kind: "generation:" + phase, State: "completed", InputDigest: digest(phase + " input"), UpdatedAt: at.Add(seconds * time.Second), Result: mustMarshal(t, result)}
 	}
 	review := func(phase, ref string, seconds time.Duration) testgenflow.GenerationReview {
-		return testgenflow.GenerationReview{Stage: phase, Attempt: work.Attempt, Action: "approve", DecisionID: phase + "-decision",
-			CheckpointID: testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref), ArtifactRef: ref,
+		return testgenflow.GenerationReview{Stage: phase, Attempt: work.Attempt, Action: "approve", DecisionID: phase + "-decision", CheckpointRevision: 1,
+			CheckpointID: testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref, 1), ArtifactRef: ref,
 			ReviewerID: phase + "-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "local-review-policy", DecidedAt: at.Add(seconds * time.Second)}
 	}
 	analysisRef, codeRef := digest("analysis receipt"), digest("code receipt")

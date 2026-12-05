@@ -407,7 +407,7 @@ func qualityDocumentApproval(work testgenflow.WorkRequest, reviews []testgenflow
 		if r.Attempt != work.Attempt || r.Stage != phase || r.Action != "approve" {
 			continue
 		}
-		if approval.DecisionID != "" || r.ArtifactRef != ref || r.CheckpointID != testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref) ||
+		if approval.DecisionID != "" || r.ArtifactRef != ref || r.CheckpointID != testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref, r.CheckpointRevision) ||
 			!qualityDocumentID.MatchString(r.DecisionID) || !qualityDocumentID.MatchString(r.ReviewerID) || !qualityDocumentID.MatchString(r.AuthorizationRef) ||
 			strings.TrimSpace(r.ReviewerRole) == "" || r.DecidedAt.IsZero() {
 			return testgenflow.GenerationReview{}, fmt.Errorf("ambiguous or unbound %s approval", phase)
