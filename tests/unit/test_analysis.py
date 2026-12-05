@@ -8,7 +8,9 @@ import unittest
 
 from jsonschema import Draft202012Validator, FormatChecker, RefResolver
 
-sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
+REPOSITORY_ROOT = pathlib.Path(__file__).parents[2]
+sys.path.insert(0, str(REPOSITORY_ROOT))
+sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 
 from atg.adapters.persistence.sqlite_run_state import SQLiteRunStateStore  # noqa: E402
 from atg.adapters.analysis.java_facts import JavaSemanticFactsReplayAdapter  # noqa: E402
@@ -17,7 +19,7 @@ from atg.adapters.repository.local import LocalRepositoryContextAdapter  # noqa:
 from atg.application.admission import AdmissionRequest, AdmissionService, CheckResult  # noqa: E402
 from atg.application.analysis import AnalysisConflictError, AnalysisProcessingError, AnalysisRequest, AnalysisService  # noqa: E402
 from atg.domain.schema_validation import ContractValidationError  # noqa: E402
-from atg.domain.contract_integrity import validate_documents  # noqa: E402
+from scripts.contract_integrity import validate_documents  # noqa: E402
 from atg.domain.repository_analysis import CapabilityObservation, RepositorySubject  # noqa: E402
 from atg.domain.repository_analysis import AnalysisFinding  # noqa: E402
 from atg.domain.run_state import StaleEventError  # noqa: E402
