@@ -1,6 +1,6 @@
 # FLPATH-5173: Go Control Migration and Reference Retirement
 
-Status: implementation in progress; journal reconstruction, expiry recovery, and the Python archive are complete. Admission/Analyze parity and source retirement remain open. Baseline: `3595f73` (FLPATH-5049).
+Status: implementation in progress; journal reconstruction, expiry recovery, the Python archive, the trusted admission boundary, and the independent canonical Plan/Feedback API and store are complete. Standalone Analyze and source retirement remain open. Baseline: `3595f73` (FLPATH-5049).
 
 ## Goal
 
@@ -27,7 +27,7 @@ mechanics only after verifying they do not carry unique behavior coverage.
 
 | Area | Disposition and prerequisite |
 | --- | --- |
-| `src/atg/` and root `atg-reference` distribution | Archived the reference package and reference-only test subset in `ai-test-generation-research/archive/python-reference/` at research commit `be9d866` (source commit `2990b16`). Keep the implementation copy, root wheel, console entry point, and remaining tests until admission/Analyze parity and all retained consumers are covered. |
+| `src/atg/` and root `atg-reference` distribution | Archived the reference package and reference-only test subset in `ai-test-generation-research/archive/python-reference/` at research commit `be9d866` (source commit `2990b16`). Remaining direct consumers include the root wheel/import CI step, reference-only test suites, and Python/SQLite CLI documentation. Keep the implementation copy, wheel, entry point, and remaining tests until Analyze parity and all retained consumers are covered. |
 | `contracts/` and `scripts/{validate_contracts,publish_schemas}.py` | Keep. Contract validation/publication now install `requirements-contracts.txt` independently of `atg-reference`, including RFC 3339 format checking. The isolated wheel-build/install check remains explicit compatibility coverage until the reference package is retired. |
 | Contract tests | Cross-document ID, digest, and artifact-closure checks are in standalone `scripts/contract_integrity.py`, invoked by `scripts/validate_contracts.py`; focused tests no longer import `atg`. The duplicate `src/atg/domain/contract_integrity.py` module and package re-export are retired, and reference Analyze tests exercise the standalone checker. Preserve sibling `$ref`, fragments, and invalid timestamps. Replace Python `RunState`/`RunEvent` serialization coverage with wire fixtures or an equivalent Go producer check. |
 | Worker and smoke clients | Keep `services/generation-worker/`, its pinned-SDK lane, `scripts/validate_local_execution.py`, `scripts/validate_local_quality.py`, and their tests. Ensure CI explicitly discovers the root-level quality client tests. |
@@ -41,9 +41,9 @@ replacement for every reference endpoint or state transition.
 
 | Capability and Python source | Existing Go behavior | Go work and acceptance evidence |
 | --- | --- | --- |
-| **Port: request admission and capability readiness** (`application/{readiness,admission}.py`, FLPATH-5044) | Go startup/readiness checks validate configured dependencies and execution request creation queues work. This is platform health and execution dispatch admission, not a durable request-scoped capability decision. | Add a separate canonical admission boundary using trusted principal/tenant resolution, audited authorization, and required source-resolution checks. It must remain non-dispatching and cannot create a claimable local test-generation run until the source mapping is authoritative. Persist blocked/admitted results with idempotency and revisions; test identity mismatch, unavailable required checks, blocked readback, concurrent same-key creation, and changed-payload conflict. |
+| **Port: request admission and capability readiness** (`application/{readiness,admission}.py`, FLPATH-5044) | Go startup/readiness checks validate configured dependencies and execution request creation queues work. The separate canonical admission API persists tenant-scoped, revisioned outcomes with trusted identity and source-authority checks; it is non-dispatching and does not create a claimable generation run. | Keep admission separate from process health and local execution dispatch until source mapping is authoritative and a claim-side fence exists. Preserve identity mismatch, unavailable required checks, blocked readback, concurrent same-key replay, and changed-payload conflict coverage. |
 | **Port: standalone Analyze and review** (`application/analysis.py`, FLPATH-5045) | Go runs Analyze inside the staged generation flow and feeds its retained output to Plan. Go supports Plan and Code reviews; it has no Analyze-only request, separately reviewable Analyze result, or canonical `atg.analysis` bundle. | Support Analyze-only requests and reviewable Analyze results. Bind repository context, capability limits, objective candidates, citations, and explicit gaps to immutable inputs. Keep the checkpoint and approval in Go. Test exact replay without rescanning, missing or conflicting evidence, unsupported capabilities, and no checkpoint or downstream dispatch when Analyze is not reviewable. |
-| **Port: feedback-driven Plan revision and review recovery** (`application/planning.py`, `domain/run_state.py`, FLPATH-5046) | Go binds exact, unexpired Plan and Code approvals. Failed-execution repair creates fresh phase keys and requires fresh reviews; unknown completed Plan reconciliation recovers a Plan checkpoint without model resubmission. Expired checkpoints now have a durable event that returns the run to the claimable stage; replayed artifacts issue a distinct revision-bound checkpoint without reusing the expired approval. Go still lacks feedback-driven Plan supersession. | Persist attributed feedback, supersede rather than overwrite Plan/checkpoints, and expose authorized revise, retry, and resume outcomes. Old approvals must not authorize new inputs; test restart, replay without duplicate dispatch, feedback-bound supersession, and expiry recovery. Coordinate automatic Code-to-Plan recovery with FLPATH-5180; do not create a second retry authority. |
+| **Port: feedback-driven Plan revision and review recovery** (`application/planning.py`, `domain/run_state.py`, FLPATH-5046) | Go binds exact, unexpired Plan and Code approvals. Failed-execution repair creates fresh phase keys and requires fresh reviews; unknown completed Plan reconciliation recovers a Plan checkpoint without model resubmission. Expired checkpoints now have a durable event that returns the run to the claimable stage. The independent canonical planning component persists tenant-scoped `atg.plan` records, provenance, attributed review decisions, and feedback-bound supersession behind an injected approved-analysis authority; it is not connected to local generation dispatch. | Preserve the standalone PostgreSQL/API flow and its replay, concurrency, and contract checks. Feedback remains narrow: persist human feedback, supersede the predecessor Plan/checkpoint, and create a content-preserving draft successor with a fresh review checkpoint. Planner reinterpretation and dispatcher integration remain separate work. Coordinate automatic Code-to-Plan recovery with FLPATH-5180; do not create a second retry authority. |
 | **Extend: staged results and generation handoff** (`application/generation.py`, reference `/analyses`, `/plans`, `/feedback`, `/checkpoints`, and `/generations`, FLPATH-5047) | Go retains phase tasks/results, binds Code approval to independently reviewed IDs and the artifact, and publishes the test patch. | Reuse the existing generation path, not a parallel implementation. Provide equivalent authorized result, checkpoint, and feedback readback and stable artifact references for supported workflows. Carry forward cross-document integrity checks at the applicable trust boundaries; test stale Plan binding, accepted patch provenance, and explicit stated gaps. |
 | **Extend: journal integrity and durable recovery** (`adapters/persistence/sqlite_run_state.py`, FLPATH-5043) | PostgreSQL now has a controller-owned `RebuildTestGenerationRun` read that verifies event digests/revisions, replays lifecycle events, and compares the result with the snapshot in a repeatable-read transaction. Unit and integration tests cover replay, restart, payload corruption, and snapshot divergence. No generic event writer or public raw-payload route was added. | Keep reconstruction bound to the controller/store boundary. Expand event coverage only when required; do not expose a generic client event writer, port SQLite, or equate reopening a snapshot with reconstruction. |
 | **Preserve: execution, non-success outcomes, and quality** (FLPATH-5048/5049) | Go owns isolated execution, reconciliation, and canonical quality. Tests distinguish generation `blocked` and `inconclusive`, undispatched execution `not_reached`, and quality `stated_gap`. | Retain these distinctions at their respective boundaries. Map reference-only negative cases to Go tests or portable fixtures with FLPATH-5175; keep quality and execution separate and do not introduce new quality or retry orchestration in this migration. |
@@ -57,12 +57,27 @@ approved mapping from the canonical source/repository/objective inputs into
 that execution request. The development bearer token also does not establish
 a requester and tenant principal. Do not bridge these APIs by trusting body
 `requested_by`, `tenant_id`, or `authorization_ref` values, or by inventing a
-VPE/VEX schema. A separate Go admission endpoint may be built with an injected
-trusted principal/tenant resolver and source-authority adapter; unresolved
-required source checks must block and it must not enqueue work. Connecting that
-record to the local dispatcher requires a confirmed source mapping and a
-claim-side admission fence. Keep capability readiness distinct from
-process-level health.
+VPE/VEX schema. A separate Go admission endpoint now persists tenant-scoped,
+idempotent admission outcomes using an injected trusted principal/tenant
+resolver and source-authority adapter. Unresolved required source checks block;
+admission does not enqueue work. Connecting that record to the local dispatcher
+still requires a confirmed source mapping and a claim-side admission fence.
+Keep capability readiness distinct from process-level health.
+
+### Canonical Plan Boundary
+
+The independent Go planning API accepts only a draft Plan whose run is admitted
+and whose analysis artifact, subject, revision, objectives, provenance, and
+approved review checkpoint match an injected analysis authority. It persists
+immutable Plan artifact bytes separately from mutable lifecycle state. Human
+review decisions use server-authenticated reviewer identity, role, and
+authorization reference. Feedback is accepted only for the exact approved Plan
+checkpoint and artifact digest; one transaction records feedback and events,
+supersedes the predecessor, and creates a draft successor plus pending review
+checkpoint. The successor links `supersedes` and `feedback_refs` but preserves
+the Plan's substantive steps, matching the archived implementation's current
+behavior. This API remains independently registrable and must not be wired to
+the local generation dispatcher or treated as Analyze parity.
 
 Map the old HTTP routes and consumers to the Go surface before choosing endpoint
 names. Preserve supported observable semantics and versioned documents; do not
@@ -110,9 +125,11 @@ its maintainers and update its index to describe the archive's exception.
    independent install path for retained tooling if needed, without requiring
    the broader contract release work in FLPATH-5176 to close.
 3. Port admission and the durable Go record first. In parallel, map journal
-   events to retained state and decouple contract tooling. Then build standalone
-   Analyze and its review checkpoint on the admission record, followed by Plan
-   feedback and supersession. Wire authorized readback as each slice lands.
+   events to retained state and decouple contract tooling. The canonical
+   admission and independent Plan/Feedback API slices are implemented. Build
+   standalone Analyze and its review checkpoint on the admission record, then
+   connect the approved-analysis port when Analyze has an authoritative
+   persisted result. Wire authorized readback as each slice lands.
    Reuse the existing Go generation, execution, and quality paths; coordinate
    shared gate changes with FLPATH-5175.
 4. Prepare the research archive in parallel from the recorded source revision.
