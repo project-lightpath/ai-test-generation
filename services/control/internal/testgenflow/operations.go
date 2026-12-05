@@ -3,6 +3,7 @@ package testgenflow
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -30,4 +31,18 @@ type Operation struct {
 	Diagnostic  string          `json:"diagnostic,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// GenerationPlanFeedbackOperationKey gives each accepted feedback payload a
+// distinct durable Plan operation while exact retries retain one identity.
+func GenerationPlanFeedbackOperationKey(runID string, attempt int, feedback GenerationPlanFeedback) string {
+	return WorkKey(runID, "generate", attempt) + ":plan-feedback:" + feedback.FeedbackID + ":" + strings.TrimPrefix(feedback.PayloadDigest, "sha256:")
+}
+
+func GenerationCodeOperationKey(runID string, attempt int, planCheckpointID string, afterFeedback bool) string {
+	key := WorkKey(runID, "generate", attempt) + ":code"
+	if afterFeedback {
+		key += ":plan:" + strings.TrimPrefix(planCheckpointID, "sha256:")
+	}
+	return key
 }

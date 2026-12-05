@@ -200,23 +200,35 @@ After separately permitted setup, model mode requires:
 
 Create accepts `objective`, not caller-selected context, models, or commands.
 Each phase has a durable identity and retained inputs/outputs. The run pauses as
-`waiting_review` after Plan and Code. Completed phases are reused after review
-or restart; review metadata cannot mutate their input hashes or become model
-context. No later phase/test is dispatched before its checkpoint approval.
+`waiting_review` after Analyze, Plan, and Code; `checkpoint.stage` distinguishes
+the phase. Completed phases are reused after review or restart; review metadata
+cannot mutate their input hashes or become model context. No later phase/test is
+dispatched before its checkpoint approval.
 
-This staged path does not yet implement the distinct `analysis_review` gate or
-general feedback-return transitions specified by the canonical run-state design.
-Those belong in this same run lifecycle; they are not reasons to add standalone
-`/analyses` or `/plans` services.
+The staged path includes a distinct `analysis` review checkpoint between Analyze
+and Plan, bound to the retained immutable worker stage-result artifact. Plan
+feedback can return to Plan while the run remains in generation; returns to
+other phases and feedback after execution begins remain unimplemented. These
+transitions belong in this same run lifecycle, not standalone `/analyses` or
+`/plans` services. The internal projection still uses generic `waiting_review`;
+full `atg.run_state` status and execution/quality checkpoint integration remain
+separate conformance work. Stage artifacts are currently
+`generation-stage-result` documents, not normalized canonical
+`atg.analysis`/`atg.plan` records; source/objective mapping must be resolved
+before claiming full contract parity.
 
 `POST /test-generation-runs/{runID}/reviews` accepts
-`expected_revision`, `decision_id`, `checkpoint_id`, `stage`, `artifact_ref`,
-`action` (`approve`/`reject`), and nonempty `rationale`. Code approval additionally
-requires independently supplied `expected_test_ids`. The handler retains the
-checked test artifact from the reviewed result; model-suggested IDs never become
-execution authority automatically. Decisions are payload-bound and replayable;
-expired/stale/cross-policy/wrong-artifact decisions conflict. Expired checkpoints
-can be cancelled, not silently approved.
+`expected_revision`, `checkpoint_id`, `stage` (`analysis`, `plan`, or `code`),
+`artifact_ref`, and a stage-appropriate decision. `approve`/`reject` require a
+`decision_id` and rationale; Code approval also requires independently supplied
+`expected_test_ids`. `return_to_plan` instead requires a feedback ID, Plan
+revision, and reason. Its request body limit is 256 KiB. It is accepted only for
+the exact current approved Plan and checkpoint. It appends feedback to the run
+journal, supersedes pending Code review, and creates a new Plan operation and
+checkpoint; old artifacts and decisions remain immutable. The successor Plan
+must be approved before Code can run again. Decisions are payload-bound and
+replayable; expired/stale/cross-policy/wrong-artifact decisions conflict.
+Expired checkpoints can be cancelled, not silently approved.
 
 Rejection and explicit model `blocked`/`inconclusive` outcomes stop later work.
 Repair attempts have fresh phase keys/reviews and bounded prior-candidate and

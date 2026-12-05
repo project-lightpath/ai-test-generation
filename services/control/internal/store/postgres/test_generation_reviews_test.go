@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,9 +93,11 @@ func TestPostgresGenerationReviewSurvivesRestartAndBindsReplayedPayload(t *testi
 	run := postgresWaitingGenerationReview(t, store, createTestGenerationRun(t, store, request, time.Now().Add(-time.Second)))
 	checkpoint := run.Checkpoint
 	review := testgenflow.GenerationReview{DecisionID: testID(t, "decision"), CheckpointID: checkpoint.ID, CheckpointRevision: checkpoint.IssuedRevision, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef, Attempt: checkpoint.Attempt, Action: "approve", ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/review", Rationale: "Reviewed immutable plan", DecidedAt: run.UpdatedAt}
-	event := testgenflow.Event{ID: testID(t, "review-event"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &review, OccurredAt: review.DecidedAt}
+	submittedReview := review
+	event := testgenflow.Event{ID: testID(t, "review-event"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &submittedReview, OccurredAt: review.DecidedAt}
 	approved, err := store.ApplyEvent(ctx, run.RunID, event)
-	if err != nil || approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 1 || !reflect.DeepEqual(approved.Reviews[0], review) {
+	review.RunRevision, review.PlanRevision, review.CheckpointExpiresAt = run.Revision+1, checkpoint.PlanRevision, checkpoint.ExpiresAt
+	if err != nil || approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 2 || !reflect.DeepEqual(approved.Reviews[len(approved.Reviews)-1], review) {
 		t.Fatalf("durable review = %#v, %v", approved, err)
 	}
 	restarted := integrationStore(t)
@@ -115,6 +118,63 @@ func TestPostgresGenerationReviewSurvivesRestartAndBindsReplayedPayload(t *testi
 	claim, err := restarted.ClaimNextModelGenerationRun(ctx, "resume-model", run.Request.ProfileDigest, run.Request.Generation.PolicyDigest, time.Minute)
 	if err != nil || claim == nil || claim.RunID != run.RunID {
 		t.Fatalf("approval did not resume model work: %#v, %v", claim, err)
+	}
+}
+
+func TestPostgresPlanFeedbackIsJournaledAndReplaysAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	store := integrationStore(t)
+	request := createClaimableTestGenerationRun(t, store, "").Request
+	request.InputMode, request.InputArtifactDigest = testgenflow.InputModeModelGeneration, ""
+	request.Generation = &testgenflow.GenerationRequest{Objective: "Review the exact plan", ContextPaths: []string{"src/main/java"}, PolicyDigest: testGenerationStateDigest([]byte(testID(t, "policy")))}
+	run := postgresWaitingGenerationReview(t, store, createTestGenerationRun(t, store, request, time.Now().Add(-time.Second)))
+	checkpoint := run.Checkpoint
+	if checkpoint.PlanRevision != 1 || checkpoint.IssuedRevision == checkpoint.PlanRevision {
+		t.Fatalf("Plan artifact revision was conflated with run revision: %#v", checkpoint)
+	}
+	review := testgenflow.GenerationReview{DecisionID: testID(t, "plan-approval"), CheckpointID: checkpoint.ID, CheckpointRevision: checkpoint.IssuedRevision, Stage: checkpoint.Stage, ArtifactRef: checkpoint.ArtifactRef, Attempt: checkpoint.Attempt, Action: "approve", ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/review", Rationale: "Approved the immutable Plan", DecidedAt: run.UpdatedAt}
+	approved, err := store.ApplyEvent(ctx, run.RunID, testgenflow.Event{ID: testID(t, "plan-approval-event"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &review, OccurredAt: review.DecidedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedback := testgenflow.GenerationPlanFeedback{FeedbackID: testID(t, "plan-feedback"), RunID: run.RunID, PlanCheckpointID: checkpoint.ID, PlanRevision: checkpoint.PlanRevision, ArtifactRef: checkpoint.ArtifactRef, Reason: "Clarify the expected negative path", ActorID: "human-reviewer", ActorRole: "reviewer", AuthorizationRef: "auth://local/review", CreatedAt: approved.UpdatedAt}
+	feedback.PayloadDigest = feedback.Digest()
+	event := testgenflow.Event{ID: testID(t, "plan-feedback-event"), ExpectedRevision: approved.Revision, Type: testgenflow.EventGenerationPlanFeedback, PlanFeedback: &feedback, OccurredAt: feedback.CreatedAt}
+	claim, err := store.ClaimNextModelGenerationRun(ctx, "prepared-code-before-feedback", run.Request.ProfileDigest, run.Request.Generation.PolicyDigest, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("claim before Code intent: %#v %v", claim, err)
+	}
+	codeKey := testgenflow.GenerationCodeOperationKey(run.RunID, 1, checkpoint.ID, false)
+	if _, created, err := store.BeginTestGenerationOperation(ctx, *claim, codeKey, "generation:code", run.RequestDigest); err != nil || !created {
+		t.Fatalf("prepare pre-feedback Code created=%t err=%v", created, err)
+	}
+	if _, err := store.ApplyEvent(ctx, run.RunID, event); !errors.Is(err, testgenflow.ErrInvalidTransition) {
+		t.Fatalf("Plan feedback raced an unresolved Code operation: %v", err)
+	}
+	if err := store.FinishTestGenerationOperation(ctx, *claim, codeKey, "completed", json.RawMessage(`null`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseTestGenerationClaim(ctx, *claim); err != nil {
+		t.Fatal(err)
+	}
+	returned, err := store.ApplyEvent(ctx, run.RunID, event)
+	if err != nil || returned.Status != testgenflow.StatusRunning || returned.Checkpoint != nil || len(returned.PlanFeedback) != 1 || returned.PlanFeedback[0].RunRevision != approved.Revision+1 || !slices.Contains(returned.SupersededCheckpointIDs, checkpoint.ID) {
+		t.Fatalf("durable Plan feedback = %#v, %v", returned, err)
+	}
+	restarted := integrationStore(t)
+	rebuilt, err := restarted.RebuildTestGenerationRun(ctx, run.RunID)
+	if err != nil || !reflect.DeepEqual(rebuilt, returned) {
+		t.Fatalf("Plan feedback journal did not recover exact run state: %#v %v", rebuilt, err)
+	}
+	if replayed, err := restarted.ApplyEvent(ctx, run.RunID, event); err != nil || !reflect.DeepEqual(replayed, returned) {
+		t.Fatalf("exact Plan feedback replay changed state: %#v %v", replayed, err)
+	}
+	changed := feedback
+	changed.Reason = "Changed payload under the original feedback identity"
+	changed.PayloadDigest = changed.Digest()
+	event.PlanFeedback = &changed
+	if _, err := restarted.ApplyEvent(ctx, run.RunID, event); !errors.Is(err, testgenflow.ErrEventConflict) {
+		t.Fatalf("changed feedback payload reused journal event identity: %v", err)
 	}
 }
 
@@ -195,8 +255,20 @@ func postgresWaitingGenerationReview(t *testing.T, store *Store, run testgenflow
 			t.Fatal(err)
 		}
 	}
+	analysisRef := testGenerationStateDigest([]byte("immutable analysis"))
+	analysisCheckpoint := testgenflow.GenerationCheckpoint{Stage: "analysis", ArtifactRef: analysisRef, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	analysisCheckpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "analysis", analysisRef, analysisCheckpoint.IssuedRevision)
+	run, err := store.ApplyEvent(context.Background(), run.RunID, testgenflow.Event{ID: testID(t, "analysis-checkpoint"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationCheckpointRequested, Checkpoint: &analysisCheckpoint, OccurredAt: run.UpdatedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	analysisReview := testgenflow.GenerationReview{DecisionID: testID(t, "analysis-approval"), CheckpointID: run.Checkpoint.ID, CheckpointRevision: run.Checkpoint.IssuedRevision, Stage: "analysis", ArtifactRef: run.Checkpoint.ArtifactRef, Attempt: 1, Action: "approve", ReviewerID: "human-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/review", Rationale: "Approved immutable analysis", DecidedAt: run.UpdatedAt}
+	run, err = store.ApplyEvent(context.Background(), run.RunID, testgenflow.Event{ID: testID(t, "analysis-review"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &analysisReview, OccurredAt: run.UpdatedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ref := testGenerationStateDigest([]byte("immutable plan"))
-	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: ref, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: ref, Attempt: 1, PlanRevision: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
 	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", ref, checkpoint.IssuedRevision)
 	waiting, err := store.ApplyEvent(context.Background(), run.RunID, testgenflow.Event{ID: testID(t, "checkpoint"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationCheckpointRequested, Checkpoint: &checkpoint, OccurredAt: run.UpdatedAt})
 	if err != nil {

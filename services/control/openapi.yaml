@@ -139,6 +139,80 @@ paths:
           $ref: "#/components/responses/TooLarge"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /test-generation-runs/{runID}/reviews:
+    post:
+      operationId: reviewTestGenerationStage
+      description: Request body limit is 256 KiB.
+      x-authentication-required: true
+      parameters:
+        - in: path
+          name: runID
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [expected_revision, decision_id, checkpoint_id, stage, artifact_ref, action, rationale]
+                  properties:
+                    expected_revision: {type: integer, minimum: 1}
+                    decision_id: {type: string, minLength: 1, maxLength: 256}
+                    checkpoint_id: {type: string, minLength: 1, maxLength: 256}
+                    stage: {type: string, enum: [analysis, plan, code]}
+                    artifact_ref: {type: string, pattern: '^sha256:[A-Fa-f0-9]{64}$'}
+                    action: {type: string, enum: [approve, reject]}
+                    rationale: {type: string, minLength: 1, maxLength: 2048}
+                    expected_test_ids:
+                      type: array
+                      maxItems: 1000
+                      items: {type: string, minLength: 1, maxLength: 1024}
+                  allOf:
+                    - if:
+                        properties:
+                          stage: {const: code}
+                          action: {const: approve}
+                        required: [stage, action]
+                      then:
+                        required: [expected_test_ids]
+                        properties:
+                          expected_test_ids: {minItems: 1}
+                      else:
+                        properties:
+                          expected_test_ids: {maxItems: 0}
+                - type: object
+                  additionalProperties: false
+                  required: [expected_revision, feedback_id, checkpoint_id, plan_revision, stage, artifact_ref, action, reason]
+                  properties:
+                    expected_revision: {type: integer, minimum: 1}
+                    feedback_id: {type: string, minLength: 1, maxLength: 256}
+                    checkpoint_id: {type: string, minLength: 1, maxLength: 256}
+                    plan_revision: {type: integer, minimum: 1}
+                    stage: {const: plan}
+                    artifact_ref: {type: string, pattern: '^sha256:[A-Fa-f0-9]{64}$'}
+                    action: {const: return_to_plan}
+                    reason: {type: string, minLength: 1, maxLength: 2048}
+      responses:
+        "202":
+          description: Decision or Plan feedback was appended to the run journal
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
 components:
   parameters:
     PairID:
@@ -189,7 +263,7 @@ components:
           schema:
             $ref: ../../contracts/v1/execution-error.schema.json
     TooLarge:
-      description: Request body exceeds the 16 KiB limit
+      description: Request body exceeds the configured limit for this endpoint
       content:
         application/json:
           schema:

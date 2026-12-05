@@ -180,6 +180,16 @@ func (s *Store) BeginTestGenerationOperation(ctx context.Context, claim testgenf
 		return testgenflow.Operation{}, false, err
 	}
 	defer tx.Rollback()
+	if kind == "generation:code" {
+		run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+` WHERE run_id = $1`, claim.RunID))
+		if err != nil || run.Status != testgenflow.StatusRunning || run.Checkpoint != nil {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		plan := run.CurrentPlanApproval(len(run.Attempts))
+		if plan == nil || key != testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0) {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+	}
 	op, err := scanTestGenerationOperation(tx.QueryRowContext(ctx, testGenerationOperationSelect+` WHERE run_id = $1 AND operation_key = $2`, claim.RunID, key))
 	created := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !created {

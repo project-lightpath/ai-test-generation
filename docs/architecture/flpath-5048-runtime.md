@@ -334,11 +334,12 @@ proof.
 
 The VPE/VEX input contract and policy conformance remain upstream work under
 FLPATH-5017; consume that published contract when confirmed and do not duplicate
-it here. Durable Analyze/Plan review and owner-reviewed signed evidence may be
-separate MVP integration gates, but they do not defer 5048's base/candidate test
-execution requirement. Until VPE integration exists, development runs may use
-bounded user-supplied context or repository discovery, while clearly recording
-that no VPE policy was evaluated.
+it here. Durable Analyze/Plan review gates are now implemented in the staged Go
+generation path; owner-reviewed signed evidence and canonical VPE/VEX admission
+remain separate integration work. These gates do not defer 5048's base/candidate
+test execution requirement. Until VPE integration exists, development runs may
+use bounded user-supplied context or repository discovery, while clearly
+recording that no VPE policy was evaluated.
 
 ### Read-Only Cluster Snapshot (2026-11-18)
 
@@ -640,17 +641,24 @@ adversarial-code containment. File-size limits were corrected to 512MiB after
 initial failed probes; those outcomes remain failed, not rewritten as successes.
 
 Evidence and summaries persist locally under ignored `.kilo/` storage. This
-closes the execution-only local-service gap, not live Analyze/Plan/Code,
-production profile authorization, S3 publication, a concrete Tekton API client,
-VPE/VEX integration, harness selection, or differential remediation proof.
+standalone artifact-input service closes the execution-only local-service gap;
+it does not itself perform live Analyze/Plan/Code. The separate staged
+model-generation path below covers those phases. Production profile
+authorization, S3 publication, a concrete Tekton API client, VPE/VEX integration,
+harness selection, and differential remediation proof remain separate concerns.
 
-### Staged Generation Preparation (Offline)
+### Staged Generation and Live Validation
 
-The next implementation adds `model_generation` as an explicit input mode,
-remaining `patch_only`. Go authorizes durable Analyze/Plan/Code operations and
-holds Plan/Code review checkpoints in the same run authority. Mode selection
-does not authorize external effects: `ATG_ALLOW_MODEL_CALLS=true` and explicit
-worker/model/reviewer configuration are separate prerequisites.
+The control service supports `model_generation` as an explicit input mode while
+retaining `patch_only`. Go authorizes durable Analyze/Plan/Code operations and
+holds analysis, Plan, and Code review checkpoints in the same run authority.
+Plan feedback can return to Plan during generation and creates a new immutable
+Plan operation/checkpoint. The staged checkpoints still bind internal
+`generation-stage-result` artifacts; canonical `atg.analysis`/`atg.plan`
+normalization and run-state projection remain separate conformance work. Mode
+selection does not authorize external effects:
+`ATG_ALLOW_MODEL_CALLS=true` and explicit worker/model/reviewer configuration
+are separate prerequisites.
 
 The independently packaged `services/generation-worker/` consumes the versioned
 `generation-stage-task` contract and emits digest-bound `generation-stage-result`
@@ -691,8 +699,10 @@ Python 3.12 dependency lock is hash-checked. A bounded live Pydantic AI run,
 `testgen-run-29a863d0d481546b0cae6dc0ee766454`, completed Analyze, Plan, Code,
 review, materialization, focused Maven execution, and verification using
 repository discovery; seven baseline IDs plus the generated unit-test ID passed.
-That run was same-tree generation/execution evidence. The 5048 execution
-milestone was then closed by differential pair runs: machinery pair run
+That historical run was same-tree generation/execution evidence; it did not
+exercise the distinct Analyze-review checkpoint or Plan-feedback return added
+later. The 5048 execution milestone was then closed by differential pair runs:
+machinery pair run
 `testgen-run-3147e9313d48ff45066f82e3ea550cd5` executed the same approved test
 against both pinned upstream revisions with per-subject evidence, and CVE
 fix-pinning run `testgen-run-a48174f5ce2a3b5aeb464e87f2cc3ff0` (local-GitLab

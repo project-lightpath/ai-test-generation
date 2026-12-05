@@ -83,8 +83,13 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 	if err != nil {
 		return testgenflow.Run{}, err
 	}
-	if run.Status != testgenflow.StatusOutcomeUnknown || run.Stage != testgenflow.StageGenerate || run.Revision != expectedRevision || run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.Generation.PolicyDigest != s.config.API.GenerationPolicyDigest || len(run.Attempts) != 1 || run.Attempts[0].Status != testgenflow.AttemptRunning || run.Checkpoint != nil || len(run.Reviews) != 0 || run.LastError != "generation evidence retained but completion acknowledgement unknown" {
+	if run.Status != testgenflow.StatusOutcomeUnknown || run.Stage != testgenflow.StageGenerate || run.Revision != expectedRevision || run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.Generation.PolicyDigest != s.config.API.GenerationPolicyDigest || len(run.Attempts) != 1 || run.Attempts[0].Status != testgenflow.AttemptRunning || run.Checkpoint != nil || run.LastError != "generation evidence retained but completion acknowledgement unknown" {
 		return testgenflow.Run{}, testgenflow.ErrInvalidTransition
+	}
+	for _, review := range run.Reviews {
+		if review.Action != "approve" || review.Stage != "analysis" && review.Stage != "plan" {
+			return testgenflow.Run{}, testgenflow.ErrInvalidTransition
+		}
 	}
 
 	ops, err := s.config.Repository.ListTestGenerationOperations(ctx, runID)
@@ -92,6 +97,12 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 		return testgenflow.Run{}, err
 	}
 	key := testgenflow.WorkKey(run.RunID, "generate", 1) + ":plan"
+	var feedback *testgenflow.GenerationPlanFeedback
+	if len(run.PlanFeedback) > 0 {
+		current := run.PlanFeedback[len(run.PlanFeedback)-1]
+		feedback = &current
+		key = testgenflow.GenerationPlanFeedbackOperationKey(run.RunID, 1, current)
+	}
 	var planOp, analyzeOp *testgenflow.Operation
 	for i := range ops {
 		switch {
@@ -113,8 +124,14 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 		Request: run.Request, ResolvedCommit: run.ResolvedCommit, Attempt: 1, RequestDigest: run.RequestDigest,
 	}
 	stageWork := work
-	stageWork.IdempotencyKey += ":plan"
+	stageWork.IdempotencyKey = key
+	if feedback != nil {
+		stageWork.RepairFeedback = fmt.Sprintf("Plan feedback %s (payload %s): %s", feedback.FeedbackID, feedback.PayloadDigest, feedback.Reason)
+	}
 	request := agentworker.StageRequest{Work: stageWork, Phase: "plan", AnalysisRef: analysis.ArtifactRef}
+	if feedback != nil {
+		request.PlanRef = feedback.ArtifactRef
+	}
 	requestBytes, err := json.Marshal(request)
 	if err != nil {
 		return testgenflow.Run{}, err
@@ -125,6 +142,33 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 	}
 	if _, err := s.config.Artifacts.Get(ctx, analysis.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
 		return testgenflow.Run{}, fmt.Errorf("retained Analyze evidence unavailable: %w", err)
+	}
+	analysisApproved := false
+	for _, review := range run.Reviews {
+		if review.Attempt == 1 && review.Stage == "analysis" {
+			if review.Action != "approve" || review.ArtifactRef != analysis.ArtifactRef {
+				return testgenflow.Run{}, testgenflow.ErrOperationConflict
+			}
+			analysisApproved = true
+		}
+	}
+	if !analysisApproved {
+		at := s.now()
+		if at.Before(run.UpdatedAt) {
+			at = run.UpdatedAt
+		}
+		checkpoint := &testgenflow.GenerationCheckpoint{
+			Stage: "analysis", ArtifactRef: analysis.ArtifactRef, Attempt: 1,
+			IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
+		}
+		checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "analysis", analysis.ArtifactRef, checkpoint.IssuedRevision)
+		eventDigest := artifact.Digest([]byte(analyzeOp.Key + "\x00" + analyzeOp.InputDigest + "\x00" + analysis.ArtifactRef))
+		event := testgenflow.Event{
+			ID: "generation-recovered:" + strings.TrimPrefix(eventDigest, "sha256:"), ExpectedRevision: run.Revision,
+			Type: testgenflow.EventGenerationRecovered, OccurredAt: at, Checkpoint: checkpoint,
+			Recovery: &testgenflow.GenerationRecovery{OperationKey: analyzeOp.Key, InputDigest: analyzeOp.InputDigest},
+		}
+		return s.config.Repository.ApplyClaimedTestGenerationEvent(ctx, *claim, event)
 	}
 	if _, _, err := s.config.Repository.BeginTestGenerationOperation(ctx, *claim, key, "generation:plan", inputDigest); err != nil {
 		return testgenflow.Run{}, err
@@ -165,8 +209,11 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 		at = run.UpdatedAt
 	}
 	checkpoint := &testgenflow.GenerationCheckpoint{
-		Stage: "plan", ArtifactRef: result.ArtifactRef, Attempt: 1,
+		Stage: "plan", ArtifactRef: result.ArtifactRef, Attempt: 1, PlanRevision: run.NextPlanRevision(result.ArtifactRef),
 		IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
+	}
+	if feedback != nil {
+		checkpoint.SupersedesCheckpointID = feedback.PlanCheckpointID
 	}
 	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", result.ArtifactRef, checkpoint.IssuedRevision)
 	eventDigest := artifact.Digest([]byte(key + "\x00" + inputDigest + "\x00" + result.ArtifactRef))
@@ -259,6 +306,29 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 	for _, phase := range []string{"analyze", "plan", "code"} {
 		baseStageWork := work
 		baseStageWork.IdempotencyKey = work.IdempotencyKey + ":" + phase
+		if phase == "plan" && len(run.PlanFeedback) > 0 {
+			feedback := run.PlanFeedback[len(run.PlanFeedback)-1]
+			baseStageWork.IdempotencyKey = testgenflow.GenerationPlanFeedbackOperationKey(run.RunID, work.Attempt, feedback)
+			baseStageWork.RepairFeedback = fmt.Sprintf("Plan feedback %s (payload %s): %s", feedback.FeedbackID, feedback.PayloadDigest, feedback.Reason)
+		}
+		var currentPlanApproval *testgenflow.GenerationReview
+		if phase == "code" {
+			currentPlanApproval = run.CurrentPlanApproval(work.Attempt)
+			if currentPlanApproval == nil {
+				return testgenflow.GenerationResult{}, errors.New("Code dispatch requires the current approved Plan")
+			}
+			if len(run.PlanFeedback) > 0 {
+				baseStageWork.IdempotencyKey = testgenflow.GenerationCodeOperationKey(run.RunID, work.Attempt, currentPlanApproval.CheckpointID, true)
+			}
+			latest, err := s.config.Repository.GetRun(ctx, work.RunID)
+			if err != nil || latest.Status != testgenflow.StatusRunning || latest.Checkpoint != nil {
+				return testgenflow.GenerationResult{}, testgenflow.ErrWorkPending
+			}
+			latestPlan := latest.CurrentPlanApproval(work.Attempt)
+			if latestPlan == nil || latestPlan.CheckpointID != currentPlanApproval.CheckpointID {
+				return testgenflow.GenerationResult{}, testgenflow.ErrWorkPending
+			}
+		}
 		// Reviews authorize later dispatch in the controller. They are not
 		// mutable inputs to already-completed model phases or model context.
 		baseStageWork.Reviews = nil
@@ -271,7 +341,11 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 				stageWork.IdempotencyKey = fmt.Sprintf("%s:protocol-retry:%d", baseStageWork.IdempotencyKey, validationRetry)
 				stageWork.RepairFeedback = appendProtocolFeedback(work.RepairFeedback, validationFeedback)
 			}
-			request := agentworker.StageRequest{Work: stageWork, Phase: phase, AnalysisRef: analysisRef, PlanRef: planRef, PreviousCandidateRef: previous}
+			stagePlanRef := planRef
+			if phase == "plan" && len(run.PlanFeedback) > 0 {
+				stagePlanRef = run.PlanFeedback[len(run.PlanFeedback)-1].ArtifactRef
+			}
+			request := agentworker.StageRequest{Work: stageWork, Phase: phase, AnalysisRef: analysisRef, PlanRef: stagePlanRef, PreviousCandidateRef: previous}
 			err := o.execute(ctx, stageWork.IdempotencyKey, "generation:"+phase, request, func(reconcile bool) (any, error) {
 				// An authorized generation attempt is not itself a submitted phase.
 				// Only this phase's write-ahead intent controls reconciliation-only mode.
@@ -296,6 +370,10 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 		if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
 			return testgenflow.GenerationResult{}, fmt.Errorf("%w: generation evidence unavailable", testgenflow.ErrWorkPending)
 		}
+		reviewStage := phase
+		if phase == "analyze" {
+			reviewStage = "analysis"
+		}
 		switch result.Status {
 		case "blocked", "inconclusive":
 			diagnostic := strings.TrimSpace(strings.Map(func(r rune) rune {
@@ -318,22 +396,20 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 		default:
 			return testgenflow.GenerationResult{}, &retainedFailure{ref: result.ArtifactRef, failure: &testgenflow.WorkerFailure{Diagnostic: "generation phase failed; inspect retained evidence"}}
 		}
-		if phase == "analyze" {
-			analysisRef = result.ArtifactRef
-			continue
+		var approval *testgenflow.GenerationReview
+		if phase == "analysis" || phase == "analyze" {
+			approval = run.GenerationApproval(work.Attempt, "analysis")
+		} else if phase == "plan" {
+			approval = run.CurrentPlanApproval(work.Attempt)
+		} else {
+			approval = run.GenerationApproval(work.Attempt, "code")
 		}
-		approved := false
-		for _, review := range run.Reviews {
-			if review.Attempt != work.Attempt || review.Stage != phase || review.Action != "approve" {
-				continue
-			}
-			if review.ArtifactRef != result.ArtifactRef {
-				return testgenflow.GenerationResult{}, &testgenflow.WorkerFailure{Diagnostic: "reviewed generation artifact changed", OutcomeUnknown: true}
-			}
-			approved = true
-			if phase == "code" {
-				approvedArtifact = review.ApprovedTestArtifactDigest
-			}
+		approved := approval != nil
+		if approval != nil && approval.ArtifactRef != result.ArtifactRef {
+			return testgenflow.GenerationResult{}, &testgenflow.WorkerFailure{Diagnostic: "reviewed generation artifact changed", OutcomeUnknown: true}
+		}
+		if phase == "code" && approval != nil {
+			approvedArtifact = approval.ApprovedTestArtifactDigest
 		}
 		if !approved {
 			at := s.now()
@@ -341,11 +417,25 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 				at = run.UpdatedAt
 			}
 			checkpoint := &testgenflow.GenerationCheckpoint{
-				Stage: phase, ArtifactRef: result.ArtifactRef, Attempt: work.Attempt,
+				Stage: reviewStage, ArtifactRef: result.ArtifactRef, Attempt: work.Attempt,
 				IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
 			}
-			checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, work.Attempt, phase, result.ArtifactRef, checkpoint.IssuedRevision)
+			if phase == "plan" {
+				checkpoint.PlanRevision = run.NextPlanRevision(result.ArtifactRef)
+			}
+			if phase == "plan" && len(run.PlanFeedback) > 0 {
+				checkpoint.SupersedesCheckpointID = run.PlanFeedback[len(run.PlanFeedback)-1].PlanCheckpointID
+			}
+			if phase == "code" && currentPlanApproval != nil {
+				checkpoint.PlanCheckpointID = currentPlanApproval.CheckpointID
+				checkpoint.PlanRevision = currentPlanApproval.PlanRevision
+			}
+			checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, work.Attempt, reviewStage, result.ArtifactRef, checkpoint.IssuedRevision)
 			return testgenflow.GenerationResult{Checkpoint: checkpoint}, nil
+		}
+		if phase == "analyze" {
+			analysisRef = result.ArtifactRef
+			continue
 		}
 		if phase == "plan" {
 			planRef = result.ArtifactRef

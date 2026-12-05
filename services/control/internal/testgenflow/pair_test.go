@@ -161,7 +161,7 @@ func TestCoordinatorFailsNonDiscriminatingFocusedPairAgainstDeclaredOracle(t *te
 	planOut := fmt.Sprintf(`{"output":{"scenarios":[{"test_path":%q,"expected_outcomes":{"base":"fail","candidate":"pass"}}]}}`, testPath)
 	planRef := putPairArtifact(t, store, []byte(planOut))
 	stageRef := putPairArtifact(t, store, []byte(`{"result_ref":"`+planRef+`"}`))
-	for _, stage := range []string{"plan", "code"} {
+	for _, stage := range []string{"analysis", "plan", "code"} {
 		checkpoint := &GenerationCheckpoint{Stage: stage, ArtifactRef: stageRef, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
 		checkpoint.ID = GenerationCheckpointID(run.RunID, run.RequestDigest, 1, stage, stageRef, checkpoint.IssuedRevision)
 		run = apply(t, run, Event{Type: EventGenerationCheckpointRequested, Checkpoint: checkpoint}, run.UpdatedAt.Add(time.Second))

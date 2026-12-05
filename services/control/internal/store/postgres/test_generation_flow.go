@@ -140,6 +140,18 @@ func applyTestGenerationEvent(ctx context.Context, tx *sql.Tx, runID string, eve
 	if event.ExpectedRevision != run.Revision {
 		return testgenflow.Run{}, testgenflow.ErrRevisionConflict
 	}
+	if event.Type == testgenflow.EventGenerationPlanFeedback {
+		var unresolvedCode bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM development_test_generation_operations
+			WHERE run_id = $1 AND kind = 'generation:code' AND state IN ('prepared', 'unknown')
+		)`, runID).Scan(&unresolvedCode); err != nil {
+			return testgenflow.Run{}, fmt.Errorf("check active Code operation before Plan feedback: %w", err)
+		}
+		if unresolvedCode {
+			return testgenflow.Run{}, fmt.Errorf("%w: Plan feedback cannot race an unresolved Code operation", testgenflow.ErrInvalidTransition)
+		}
+	}
 	next, err := run.Apply(event)
 	if err != nil {
 		return testgenflow.Run{}, err

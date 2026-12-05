@@ -345,6 +345,7 @@ func TestPostgresClaimsUnknownModelRunOnlyForRevisionCheckedRecovery(t *testing.
 		Generation: &testgenflow.GenerationRequest{Objective: "Review a retained Plan", ContextPaths: []string{"pom.xml"}, PolicyDigest: policy},
 	}
 	run := createTestGenerationRun(t, store, request, time.Now().Add(-time.Second))
+	var err error
 	for _, eventType := range []testgenflow.EventType{testgenflow.EventSourceResolved, testgenflow.EventBaselineCompleted, testgenflow.EventGenerationStarted} {
 		event := testgenflow.Event{ID: testID(t, "recovery-stage"), ExpectedRevision: run.Revision, Type: eventType, OccurredAt: run.UpdatedAt.Add(time.Millisecond)}
 		if eventType == testgenflow.EventSourceResolved {
@@ -353,14 +354,27 @@ func TestPostgresClaimsUnknownModelRunOnlyForRevisionCheckedRecovery(t *testing.
 		if eventType == testgenflow.EventBaselineCompleted {
 			event.Succeeded = true
 		}
-		var err error
 		run, err = store.ApplyEvent(ctx, run.RunID, event)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
+	analysisArtifact := testGenerationStateDigest([]byte("retained analysis"))
+	analysisCheckpoint := testgenflow.GenerationCheckpoint{Stage: "analysis", ArtifactRef: analysisArtifact, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	analysisCheckpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "analysis", analysisCheckpoint.ArtifactRef, analysisCheckpoint.IssuedRevision)
+	analysisRequest := testgenflow.Event{ID: testID(t, "analysis-checkpoint"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationCheckpointRequested, OccurredAt: run.UpdatedAt.Add(time.Millisecond), Checkpoint: &analysisCheckpoint}
+	run, err = store.ApplyEvent(ctx, run.RunID, analysisRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	analysisReview := testgenflow.GenerationReview{DecisionID: testID(t, "analysis-review"), CheckpointID: analysisCheckpoint.ID, CheckpointRevision: analysisCheckpoint.IssuedRevision, Stage: "analysis", ArtifactRef: analysisArtifact, Attempt: 1, Action: "approve", ReviewerID: "analysis-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/analysis-review", Rationale: "Approved retained analysis", DecidedAt: run.UpdatedAt}
+	analysisDecision := testgenflow.Event{ID: testID(t, "analysis-decision"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationReviewDecided, Review: &analysisReview, OccurredAt: analysisReview.DecidedAt}
+	run, err = store.ApplyEvent(ctx, run.RunID, analysisDecision)
+	if err != nil {
+		t.Fatal(err)
+	}
 	unknownEvent := testgenflow.Event{ID: testID(t, "recovery-unknown"), ExpectedRevision: run.Revision, Type: testgenflow.EventOutcomeUnknown, OccurredAt: run.UpdatedAt.Add(time.Millisecond), Diagnostic: "generation evidence retained but completion acknowledgement unknown"}
-	run, err := store.ApplyEvent(ctx, run.RunID, unknownEvent)
+	run, err = store.ApplyEvent(ctx, run.RunID, unknownEvent)
 	if err != nil || run.Status != testgenflow.StatusOutcomeUnknown {
 		t.Fatalf("seed unknown model run = %#v, %v", run, err)
 	}
@@ -377,7 +391,7 @@ func TestPostgresClaimsUnknownModelRunOnlyForRevisionCheckedRecovery(t *testing.
 	if second, err := store.ClaimUnknownModelGenerationRun(ctx, run.RunID, "other-recovery", profile, policy, run.Revision, time.Minute); err != nil || second != nil {
 		t.Fatalf("concurrent recovery claim = %#v %v", second, err)
 	}
-	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: testGenerationStateDigest([]byte("retained Plan")), Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: "plan", ArtifactRef: testGenerationStateDigest([]byte("retained Plan")), PlanRevision: 1, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
 	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", checkpoint.ArtifactRef, checkpoint.IssuedRevision)
 	recovery := testgenflow.GenerationRecovery{OperationKey: testgenflow.WorkKey(run.RunID, "generate", 1) + ":plan", InputDigest: testGenerationStateDigest([]byte("Plan input"))}
 	event := testgenflow.Event{ID: testID(t, "generation-recovered"), ExpectedRevision: run.Revision, Type: testgenflow.EventGenerationRecovered, OccurredAt: run.UpdatedAt.Add(2 * time.Millisecond), Checkpoint: &checkpoint, Recovery: &recovery}

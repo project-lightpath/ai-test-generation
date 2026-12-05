@@ -99,10 +99,10 @@ func TestGenerationReviewIdentityIsServerOwnedAndPlanApprovalResumesRun(t *testi
 		})
 	}
 	approved := f.review(t, run, body)
-	if approved.Status != testgenflow.StatusRunning || approved.Stage != testgenflow.StageGenerate || approved.Checkpoint != nil || approved.Revision != run.Revision+1 || len(approved.Reviews) != 1 || f.approvalCalls != 0 {
+	if approved.Status != testgenflow.StatusRunning || approved.Stage != testgenflow.StageGenerate || approved.Checkpoint != nil || approved.Revision != run.Revision+1 || len(approved.Reviews) != 2 || f.approvalCalls != 0 {
 		t.Fatalf("plan approval did not resume generation without code retention: %#v", approved)
 	}
-	review := approved.Reviews[0]
+	review := approved.Reviews[len(approved.Reviews)-1]
 	if review.DecisionID != body["decision_id"] || review.CheckpointID != run.Checkpoint.ID || review.ArtifactRef != run.Checkpoint.ArtifactRef || review.Attempt != 1 || review.Stage != "plan" || review.Action != "approve" || review.ReviewerID != "unit-reviewer" || review.ReviewerRole != "reviewer" || review.AuthorizationRef != "authz:test" || review.Rationale != body["rationale"] || len(review.ExpectedTestIDs) != 0 || review.ApprovedTestArtifactDigest != "" || !review.DecidedAt.Equal(f.now.Truncate(time.Microsecond)) {
 		t.Fatalf("plan approval lost scope, attribution, or canonical decision time: %#v", review)
 	}
@@ -200,12 +200,12 @@ func TestGenerationCodeApprovalRetainsCanonicalArtifactWithHumanInventory(t *tes
 	body := generationReviewBody(run, "approve", ids)
 	approved := f.review(t, run, body)
 	wantIDs := []string{"test:generated/alpha", "test:generated/beta"}
-	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || approved.Stage != testgenflow.StageGenerate || len(approved.Reviews) != 2 || f.approvalCalls != 1 || !reflect.DeepEqual(f.receivedIDs, [][]string{wantIDs}) || !slices.Equal(f.receivedRefs, []string{run.Checkpoint.ArtifactRef}) {
+	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || approved.Stage != testgenflow.StageGenerate || len(approved.Reviews) != 3 || f.approvalCalls != 1 || !reflect.DeepEqual(f.receivedIDs, [][]string{wantIDs}) || !slices.Equal(f.receivedRefs, []string{run.Checkpoint.ArtifactRef}) {
 		t.Fatalf("code approval did not bind independent inventory/current artifact: run=%#v calls=%d ids=%v refs=%v", approved, f.approvalCalls, f.receivedIDs, f.receivedRefs)
 	}
 	wantBytes := generationReviewArtifact(t, wantIDs)
 	wantDigest := artifact.Digest(wantBytes)
-	review := approved.Reviews[1]
+	review := approved.Reviews[len(approved.Reviews)-1]
 	if review.ApprovedTestArtifactDigest != wantDigest || !slices.Equal(review.ExpectedTestIDs, wantIDs) || review.ArtifactRef != run.Checkpoint.ArtifactRef || review.CheckpointID != run.Checkpoint.ID || review.ReviewerID != f.api.Config.ReviewerID || review.AuthorizationRef != f.api.Config.ReviewAuthorizationRef {
 		t.Fatalf("persisted code approval lost content or human scope: %#v", review)
 	}
@@ -285,7 +285,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	run := f.planCheckpoint(t)
 	planBody := generationReviewBody(run, "approve", nil)
 	run = f.review(t, run, planBody)
-	planDecision := run.Reviews[0]
+	planDecision := run.Reviews[len(run.Reviews)-1]
 	if planDecision.DecidedAt.Nanosecond() != 123456000 {
 		t.Fatalf("decision time lost expected microsecond projection: %s", planDecision.DecidedAt)
 	}
@@ -302,7 +302,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	}
 	codeBody := generationReviewBody(run, "approve", []string{"example.GeneratedTest#alpha"})
 	run = f.review(t, run, codeBody)
-	approvedDigest := run.Reviews[1].ApprovedTestArtifactDigest
+	approvedDigest := run.Reviews[len(run.Reviews)-1].ApprovedTestArtifactDigest
 	// These are synthetic ledger observations, not model or Maven execution.
 	run = f.apply(t, run, testgenflow.Event{Type: testgenflow.EventGenerationCompleted, ChangedTestPaths: []string{"src/test/java/example/GeneratedTest.java"}, PatchDigest: artifact.Digest([]byte("synthetic patch observation")), TestArtifactDigest: approvedDigest})
 	if run.Stage != testgenflow.StageFocusedTest {
@@ -380,7 +380,7 @@ func TestGenerationWaitingReviewCancellationReplaysWithoutGrantingApproval(t *te
 	beforeEvents := len(f.repository.events[run.RunID])
 	response := testGenerationRequest(f.handler, http.MethodPost, path, body, "cancel-waiting-model", f.api.Config.BearerToken)
 	var pending TestGenerationResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil || response.Code != http.StatusAccepted || pending.Run.Status != testgenflow.StatusCancelRequested || pending.Run.Checkpoint != nil || pending.Run.CancelRequestedAt == nil || !pending.Run.CancelRequestedAt.Equal(f.now.Truncate(time.Microsecond)) || len(pending.Run.Reviews) != 0 || f.approvalCalls != 0 || len(f.repository.events[run.RunID]) != beforeEvents+1 {
+	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil || response.Code != http.StatusAccepted || pending.Run.Status != testgenflow.StatusCancelRequested || pending.Run.Checkpoint != nil || pending.Run.CancelRequestedAt == nil || !pending.Run.CancelRequestedAt.Equal(f.now.Truncate(time.Microsecond)) || len(pending.Run.Reviews) != 1 || f.approvalCalls != 0 || len(f.repository.events[run.RunID]) != beforeEvents+1 {
 		t.Fatalf("waiting model cancellation fabricated review/termination: %d %s %v", response.Code, response.Body.String(), err)
 	}
 	f.now = f.now.Add(48 * time.Hour)
@@ -502,6 +502,8 @@ func (f *generationReviewTestAPI) planCheckpoint(t *testing.T) testgenflow.Run {
 	} {
 		run = f.apply(t, run, event)
 	}
+	analysis := f.checkpoint(t, run, "analysis")
+	run = f.review(t, analysis, generationReviewBody(analysis, "approve", nil))
 	return f.checkpoint(t, run, "plan")
 }
 

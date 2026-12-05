@@ -48,14 +48,17 @@ func (a *TestGenerationAPI) reviewGeneration(w http.ResponseWriter, r *http.Requ
 	var input struct {
 		ExpectedRevision *int64   `json:"expected_revision"`
 		DecisionID       string   `json:"decision_id"`
+		FeedbackID       string   `json:"feedback_id,omitempty"`
 		CheckpointID     string   `json:"checkpoint_id"`
+		PlanRevision     *int64   `json:"plan_revision,omitempty"`
 		Stage            string   `json:"stage"`
 		ArtifactRef      string   `json:"artifact_ref"`
 		Action           string   `json:"action"`
 		Rationale        string   `json:"rationale,omitempty"`
+		Reason           string   `json:"reason,omitempty"`
 		ExpectedTestIDs  []string `json:"expected_test_ids,omitempty"`
 	}
-	if decodeOneJSON(body, &input) != nil || input.ExpectedRevision == nil || *input.ExpectedRevision < 1 || !generationReviewIDPattern.MatchString(input.DecisionID) || (input.Stage != "plan" && input.Stage != "code") || (input.Action != "approve" && input.Action != "reject") || len(input.ExpectedTestIDs) > 1000 || strings.TrimSpace(input.Rationale) == "" || len(input.Rationale) > 2048 || strings.IndexFunc(input.Rationale, unicode.IsControl) >= 0 || !utf8.ValidString(input.Rationale) {
+	if decodeOneJSON(body, &input) != nil || input.ExpectedRevision == nil || *input.ExpectedRevision < 1 || (input.Stage != "analysis" && input.Stage != "plan" && input.Stage != "code") || (input.Action != "approve" && input.Action != "reject" && input.Action != "return_to_plan") || len(input.ExpectedTestIDs) > 1000 || input.Action != "return_to_plan" && (!generationReviewIDPattern.MatchString(input.DecisionID) || input.FeedbackID != "" || input.PlanRevision != nil || input.Reason != "" || strings.TrimSpace(input.Rationale) == "" || len(input.Rationale) > 2048 || strings.IndexFunc(input.Rationale, unicode.IsControl) >= 0 || !utf8.ValidString(input.Rationale)) || input.Action == "return_to_plan" && (!generationReviewIDPattern.MatchString(input.FeedbackID) || input.DecisionID != "" || input.PlanRevision == nil || *input.PlanRevision < 1 || input.Stage != "plan" || len(input.ExpectedTestIDs) != 0 || input.Rationale != "" || strings.TrimSpace(input.Reason) == "" || len(input.Reason) > 2048 || strings.IndexFunc(input.Reason, unicode.IsControl) >= 0 || !utf8.ValidString(input.Reason)) {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_generation_review")
 		return
 	}
@@ -91,6 +94,49 @@ func (a *TestGenerationAPI) reviewGeneration(w http.ResponseWriter, r *http.Requ
 	}
 	if run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.ProfileDigest != a.Config.ProfileDigest || run.Request.Generation.PolicyDigest != a.Config.GenerationPolicyDigest {
 		writeTestGenerationError(w, http.StatusConflict, "generation_policy_not_active")
+		return
+	}
+	if input.Action == "return_to_plan" {
+		at := a.now().Truncate(time.Microsecond)
+		feedback := testgenflow.GenerationPlanFeedback{
+			FeedbackID: input.FeedbackID, RunID: run.RunID, PlanCheckpointID: input.CheckpointID, PlanRevision: *input.PlanRevision,
+			ArtifactRef: input.ArtifactRef, Reason: strings.TrimSpace(input.Reason), ActorID: a.Config.ReviewerID,
+			ActorRole: a.Config.ReviewerRole, AuthorizationRef: a.Config.ReviewAuthorizationRef, CreatedAt: at,
+		}
+		feedback.PayloadDigest = feedback.Digest()
+		for _, prior := range run.PlanFeedback {
+			if prior.FeedbackID != feedback.FeedbackID {
+				continue
+			}
+			if prior.PayloadDigest != feedback.PayloadDigest || prior.RunRevision != *input.ExpectedRevision+1 || prior.PlanCheckpointID != feedback.PlanCheckpointID || prior.PlanRevision != feedback.PlanRevision || prior.ArtifactRef != feedback.ArtifactRef || prior.ActorID != feedback.ActorID || prior.ActorRole != feedback.ActorRole || prior.AuthorizationRef != feedback.AuthorizationRef || prior.Reason != feedback.Reason {
+				writeTestGenerationError(w, http.StatusConflict, "plan_feedback_conflict")
+				return
+			}
+			writeTestGenerationResponse(w, http.StatusAccepted, run)
+			return
+		}
+		if run.Revision != *input.ExpectedRevision || input.Stage != "plan" || run.Checkpoint != nil && (run.Checkpoint.Stage != "code" || !at.Before(run.Checkpoint.ExpiresAt)) {
+			writeTestGenerationError(w, http.StatusConflict, "plan_feedback_conflict_or_expired")
+			return
+		}
+		if err := run.ValidateGenerationPlanFeedback(feedback, at); err != nil {
+			writeTestGenerationError(w, http.StatusConflict, "plan_feedback_binding_conflict")
+			return
+		}
+		sum := sha256.Sum256([]byte(feedback.FeedbackID))
+		updated, err := a.Repository.ApplyEvent(r.Context(), run.RunID, testgenflow.Event{
+			ID: "generation-plan-feedback:" + hex.EncodeToString(sum[:]), ExpectedRevision: *input.ExpectedRevision,
+			Type: testgenflow.EventGenerationPlanFeedback, OccurredAt: at, PlanFeedback: &feedback,
+		})
+		if err != nil {
+			if errors.Is(err, testgenflow.ErrRevisionConflict) || errors.Is(err, testgenflow.ErrEventConflict) || errors.Is(err, testgenflow.ErrInvalidEvent) || errors.Is(err, testgenflow.ErrInvalidTransition) {
+				writeTestGenerationError(w, http.StatusConflict, "plan_feedback_conflict_or_expired")
+			} else {
+				writeTestGenerationError(w, http.StatusServiceUnavailable, "plan_feedback_persistence_unavailable")
+			}
+			return
+		}
+		writeTestGenerationResponse(w, http.StatusAccepted, updated)
 		return
 	}
 	decision := testgenflow.GenerationReview{

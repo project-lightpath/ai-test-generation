@@ -98,6 +98,7 @@ const (
 	EventGenerationCheckpointExpired   EventType = "generation_checkpoint_expired"
 	EventGenerationRecovered           EventType = "generation_recovered"
 	EventGenerationReviewDecided       EventType = "generation_review_decided"
+	EventGenerationPlanFeedback        EventType = "generation_plan_feedback"
 	EventGenerationStopped             EventType = "generation_stopped"
 	EventArtifactInputCompleted        EventType = "artifact_input_completed"
 	EventFocusedTestCompleted          EventType = "focused_test_completed"
@@ -147,54 +148,59 @@ type Candidate struct {
 }
 
 type Run struct {
-	RunID                string                `json:"run_id"`
-	IdempotencyKey       string                `json:"idempotency_key"`
-	RequestDigest        string                `json:"request_digest"`
-	Request              Request               `json:"request"`
-	Status               Status                `json:"status"`
-	Stage                Stage                 `json:"stage"`
-	Revision             int64                 `json:"revision"`
-	MaxAttempts          int                   `json:"max_attempts"`
-	ResolvedCommit       string                `json:"resolved_commit,omitempty"`
-	Attempts             []GenerationAttempt   `json:"generation_attempts"`
-	TestsAdded           int                   `json:"tests_added"`
-	ChangedTestPaths     []string              `json:"changed_test_paths"`
-	PatchDigest          string                `json:"patch_digest,omitempty"`
-	Candidate            *Candidate            `json:"candidate,omitempty"`
-	TestArtifactDigest   string                `json:"test_artifact_digest,omitempty"`
-	ResultArtifactRef    string                `json:"result_artifact_ref,omitempty"`
-	PRURL                string                `json:"pr_url"`
-	EvidenceRef          string                `json:"evidence_ref,omitempty"`
-	LastError            string                `json:"last_error,omitempty"`
-	CreatedAt            time.Time             `json:"created_at"`
-	UpdatedAt            time.Time             `json:"updated_at"`
-	CancelRequestedAt    *time.Time            `json:"cancel_requested_at,omitempty"`
-	Checkpoint           *GenerationCheckpoint `json:"checkpoint,omitempty"`
-	ExpiredCheckpointIDs []string              `json:"expired_checkpoint_ids,omitempty"`
-	Reviews              []GenerationReview    `json:"reviews,omitempty"`
-	GenerationOutcome    string                `json:"generation_outcome,omitempty"`
+	RunID                   string                   `json:"run_id"`
+	IdempotencyKey          string                   `json:"idempotency_key"`
+	RequestDigest           string                   `json:"request_digest"`
+	Request                 Request                  `json:"request"`
+	Status                  Status                   `json:"status"`
+	Stage                   Stage                    `json:"stage"`
+	Revision                int64                    `json:"revision"`
+	MaxAttempts             int                      `json:"max_attempts"`
+	ResolvedCommit          string                   `json:"resolved_commit,omitempty"`
+	Attempts                []GenerationAttempt      `json:"generation_attempts"`
+	TestsAdded              int                      `json:"tests_added"`
+	ChangedTestPaths        []string                 `json:"changed_test_paths"`
+	PatchDigest             string                   `json:"patch_digest,omitempty"`
+	Candidate               *Candidate               `json:"candidate,omitempty"`
+	TestArtifactDigest      string                   `json:"test_artifact_digest,omitempty"`
+	ResultArtifactRef       string                   `json:"result_artifact_ref,omitempty"`
+	PRURL                   string                   `json:"pr_url"`
+	EvidenceRef             string                   `json:"evidence_ref,omitempty"`
+	LastError               string                   `json:"last_error,omitempty"`
+	CreatedAt               time.Time                `json:"created_at"`
+	UpdatedAt               time.Time                `json:"updated_at"`
+	CancelRequestedAt       *time.Time               `json:"cancel_requested_at,omitempty"`
+	Checkpoint              *GenerationCheckpoint    `json:"checkpoint,omitempty"`
+	PlanRevision            int64                    `json:"plan_revision,omitempty"`
+	PlanArtifactRef         string                   `json:"plan_artifact_ref,omitempty"`
+	ExpiredCheckpointIDs    []string                 `json:"expired_checkpoint_ids,omitempty"`
+	SupersededCheckpointIDs []string                 `json:"superseded_checkpoint_ids,omitempty"`
+	Reviews                 []GenerationReview       `json:"reviews,omitempty"`
+	PlanFeedback            []GenerationPlanFeedback `json:"plan_feedback,omitempty"`
+	GenerationOutcome       string                   `json:"generation_outcome,omitempty"`
 }
 
 type Event struct {
-	ID                   string                `json:"event_id"`
-	ExpectedRevision     int64                 `json:"expected_revision"`
-	Type                 EventType             `json:"event_type"`
-	OccurredAt           time.Time             `json:"occurred_at"`
-	ResolvedCommit       string                `json:"resolved_commit,omitempty"`
-	Succeeded            bool                  `json:"succeeded,omitempty"`
-	ChangedTestPaths     []string              `json:"changed_test_paths,omitempty"`
-	PatchDigest          string                `json:"patch_digest,omitempty"`
-	TestArtifactDigest   string                `json:"test_artifact_digest,omitempty"`
-	ResultArtifactRef    string                `json:"result_artifact_ref,omitempty"`
-	Diagnostic           string                `json:"diagnostic,omitempty"`
-	PRURL                string                `json:"pr_url,omitempty"`
-	EvidenceRef          string                `json:"evidence_ref,omitempty"`
-	TerminationConfirmed bool                  `json:"termination_confirmed,omitempty"`
-	Checkpoint           *GenerationCheckpoint `json:"checkpoint,omitempty"`
-	CheckpointID         string                `json:"checkpoint_id,omitempty"`
-	Recovery             *GenerationRecovery   `json:"recovery,omitempty"`
-	Review               *GenerationReview     `json:"review,omitempty"`
-	Outcome              string                `json:"outcome,omitempty"`
+	ID                   string                  `json:"event_id"`
+	ExpectedRevision     int64                   `json:"expected_revision"`
+	Type                 EventType               `json:"event_type"`
+	OccurredAt           time.Time               `json:"occurred_at"`
+	ResolvedCommit       string                  `json:"resolved_commit,omitempty"`
+	Succeeded            bool                    `json:"succeeded,omitempty"`
+	ChangedTestPaths     []string                `json:"changed_test_paths,omitempty"`
+	PatchDigest          string                  `json:"patch_digest,omitempty"`
+	TestArtifactDigest   string                  `json:"test_artifact_digest,omitempty"`
+	ResultArtifactRef    string                  `json:"result_artifact_ref,omitempty"`
+	Diagnostic           string                  `json:"diagnostic,omitempty"`
+	PRURL                string                  `json:"pr_url,omitempty"`
+	EvidenceRef          string                  `json:"evidence_ref,omitempty"`
+	TerminationConfirmed bool                    `json:"termination_confirmed,omitempty"`
+	Checkpoint           *GenerationCheckpoint   `json:"checkpoint,omitempty"`
+	CheckpointID         string                  `json:"checkpoint_id,omitempty"`
+	Recovery             *GenerationRecovery     `json:"recovery,omitempty"`
+	Review               *GenerationReview       `json:"review,omitempty"`
+	PlanFeedback         *GenerationPlanFeedback `json:"plan_feedback,omitempty"`
+	Outcome              string                  `json:"outcome,omitempty"`
 }
 
 func NewRun(runID, idempotencyKey string, request Request, maxAttempts int, now time.Time) (Run, error) {
@@ -385,7 +391,7 @@ func (r Run) Apply(event Event) (Run, error) {
 		attempt.PatchDigest = strings.ToLower(event.PatchDigest)
 		attempt.TestArtifactDigest = strings.ToLower(event.TestArtifactDigest)
 		next.Stage = StageFocusedTest
-	case EventGenerationCheckpointRequested, EventGenerationCheckpointExpired, EventGenerationRecovered, EventGenerationReviewDecided, EventGenerationStopped:
+	case EventGenerationCheckpointRequested, EventGenerationCheckpointExpired, EventGenerationRecovered, EventGenerationReviewDecided, EventGenerationPlanFeedback, EventGenerationStopped:
 		if err := next.applyGenerationEvent(r, event); err != nil {
 			return Run{}, err
 		}
@@ -725,7 +731,9 @@ func cloneRun(r Run) Run {
 		r.Checkpoint = &checkpoint
 	}
 	r.ExpiredCheckpointIDs = slices.Clone(r.ExpiredCheckpointIDs)
+	r.SupersededCheckpointIDs = slices.Clone(r.SupersededCheckpointIDs)
 	r.Reviews = slices.Clone(r.Reviews)
+	r.PlanFeedback = slices.Clone(r.PlanFeedback)
 	for i := range r.Reviews {
 		r.Reviews[i].ExpectedTestIDs = slices.Clone(r.Reviews[i].ExpectedTestIDs)
 	}
