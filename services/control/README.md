@@ -156,25 +156,6 @@ key-free-with-respect-to-models, opt-in HTTP acceptance client, not a service
 dependency. Native unit tests remain model-free; PostgreSQL and OCI integration
 tests require their explicit test configuration.
 
-## Canonical Planning Component
-
-`internal/planning` and `httpapi.PlanningAPI` provide a separate canonical
-`atg.plan` lifecycle. `POST /plans` requires an admitted tenant/run and an
-injected authority proving the exact analysis artifact and review checkpoint
-were approved. `POST /plans/{planID}/decisions` records server-authenticated
-reviewer attribution. `POST /plans/{planID}/feedback` accepts feedback only for
-the approved Plan revision, artifact digest, and checkpoint; PostgreSQL
-atomically stores the feedback, supersedes the predecessor, and issues a draft
-successor with a pending review checkpoint. The immutable Plan artifact is
-retained separately from mutable approval state.
-
-The API is independently registerable and is not connected to the local
-generation dispatcher. The default control handler returns
-`planning_unconfigured`; no concrete Go Analyze authority is registered yet, so
-the component cannot accept Plans until that trusted adapter is supplied. The
-feedback revision records the human message and creates a reviewable successor;
-it does not claim to reinterpret or change the Plan's substantive steps.
-
 ## Staged Generation Gate
 
 For the repeatable live run, follow the
@@ -222,6 +203,11 @@ Each phase has a durable identity and retained inputs/outputs. The run pauses as
 `waiting_review` after Plan and Code. Completed phases are reused after review
 or restart; review metadata cannot mutate their input hashes or become model
 context. No later phase/test is dispatched before its checkpoint approval.
+
+This staged path does not yet implement the distinct `analysis_review` gate or
+general feedback-return transitions specified by the canonical run-state design.
+Those belong in this same run lifecycle; they are not reasons to add standalone
+`/analyses` or `/plans` services.
 
 `POST /test-generation-runs/{runID}/reviews` accepts
 `expected_revision`, `decision_id`, `checkpoint_id`, `stage`, `artifact_ref`,

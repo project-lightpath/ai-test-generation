@@ -1,202 +1,12 @@
 openapi: 3.1.0
 info:
-  title: ATG Lifecycle and Execution Control API
+  title: ATG Execution Control API
   version: 1.0.0
   description: >-
-    Canonical Plan lifecycle and asynchronous execution coordination.
-    Authentication, authorization, tenant resolution, and approved-analysis
-    lookup are supplied by injected adapters. Plan routes do not invoke the
-    local generation dispatcher.
+    Asynchronous execution coordination. Authentication and authorization are
+    supplied by injected adapters; no worker command or result is accepted from
+    these routes.
 paths:
-  /plans:
-    post:
-      operationId: submitCanonicalPlan
-      x-authentication-required: true
-      x-authorization-permission: plan:create
-      parameters:
-        - in: header
-          name: Idempotency-Key
-          required: true
-          schema:
-            type: string
-            minLength: 1
-            maxLength: 256
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: ../../contracts/v1/plan.schema.json
-      responses:
-        "201":
-          description: Draft Plan and pending review checkpoint were persisted
-          headers:
-            Location:
-              schema:
-                type: string
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "200":
-          description: Exact idempotent replay
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "409":
-          $ref: "#/components/responses/Conflict"
-        "413":
-          $ref: "#/components/responses/TooLarge"
-        "503":
-          $ref: "#/components/responses/Unavailable"
-  /plans/{planID}:
-    get:
-      operationId: getCanonicalPlan
-      x-authentication-required: true
-      x-authorization-permission: plan:read
-      parameters:
-        - $ref: "#/components/parameters/PlanID"
-      responses:
-        "200":
-          description: Canonical Plan state, immutable artifact, provenance, and current checkpoint
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "503":
-          $ref: "#/components/responses/Unavailable"
-  /plans/{planID}/decisions:
-    post:
-      operationId: decideCanonicalPlan
-      x-authentication-required: true
-      x-authorization-permission: plan:review
-      parameters:
-        - $ref: "#/components/parameters/PlanID"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [expected_revision, checkpoint_id, decision_id, decision]
-              properties:
-                expected_revision:
-                  type: integer
-                  minimum: 1
-                checkpoint_id:
-                  $ref: ../../contracts/v1/common.schema.json#/$defs/id
-                decision_id:
-                  $ref: ../../contracts/v1/common.schema.json#/$defs/id
-                decision:
-                  enum: [approved, rejected]
-                rationale:
-                  type: string
-                  maxLength: 2048
-      responses:
-        "200":
-          description: Checkpoint decision durably recorded with trusted reviewer attribution
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "409":
-          $ref: "#/components/responses/Conflict"
-        "503":
-          $ref: "#/components/responses/Unavailable"
-  /plans/{planID}/feedback:
-    post:
-      operationId: reviseCanonicalPlanWithFeedback
-      x-authentication-required: true
-      x-authorization-permission: plan:feedback
-      parameters:
-        - $ref: "#/components/parameters/PlanID"
-      description: The feedback envelope is limited to 64 KiB.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [expected_revision, feedback]
-              properties:
-                expected_revision:
-                  type: integer
-                  minimum: 1
-                feedback:
-                  allOf:
-                    - $ref: ../../contracts/v1/feedback.schema.json
-                    - type: object
-                      required: [checkpoint_id, plan_id, plan_revision, plan_artifact_digest]
-                      properties:
-                        checkpoint_id:
-                          type: string
-                        plan_id:
-                          type: string
-                        plan_revision:
-                          type: integer
-                          minimum: 1
-                        plan_artifact_digest:
-                          type: string
-                        source:
-                          const: human
-                        stage:
-                          const: plan
-                        resolution:
-                          enum: [open]
-      responses:
-        "201":
-          description: Feedback applied atomically; predecessor superseded and successor Plan awaits review
-          headers:
-            Location:
-              schema:
-                type: string
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "200":
-          description: Exact replay of previously applied feedback
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/PlanLifecycleRecord"
-        "400":
-          $ref: "#/components/responses/BadRequest"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "403":
-          $ref: "#/components/responses/Forbidden"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "409":
-          $ref: "#/components/responses/Conflict"
-        "413":
-          $ref: "#/components/responses/TooLarge"
-        "503":
-          $ref: "#/components/responses/Unavailable"
   /execution-pairs:
     post:
       operationId: createExecutionPair
@@ -331,14 +141,6 @@ paths:
           $ref: "#/components/responses/Unavailable"
 components:
   parameters:
-    PlanID:
-      in: path
-      name: planID
-      required: true
-      schema:
-        type: string
-        minLength: 1
-        maxLength: 256
     PairID:
       in: path
       name: pairID
@@ -387,7 +189,7 @@ components:
           schema:
             $ref: ../../contracts/v1/execution-error.schema.json
     TooLarge:
-      description: Request body exceeds the configured limit for this endpoint
+      description: Request body exceeds the 16 KiB limit
       content:
         application/json:
           schema:
@@ -404,28 +206,3 @@ components:
         application/json:
           schema:
             $ref: ../../contracts/v1/execution-error.schema.json
-  schemas:
-    PlanLifecycleRecord:
-      type: object
-      additionalProperties: false
-      required: [tenant_id, lifecycle_revision, plan, plan_artifact, plan_artifact_content, provenance, checkpoint]
-      properties:
-        tenant_id:
-          $ref: ../../contracts/v1/common.schema.json#/$defs/id
-        lifecycle_revision:
-          type: integer
-          minimum: 1
-        decision_expected_revision:
-          type: integer
-          minimum: 1
-        plan:
-          $ref: ../../contracts/v1/plan.schema.json
-        plan_artifact:
-          $ref: ../../contracts/v1/common.schema.json#/$defs/artifact
-        plan_artifact_content:
-          description: Immutable draft Plan bytes as JSON; review decisions update state, not these bytes.
-          $ref: ../../contracts/v1/plan.schema.json
-        provenance:
-          $ref: ../../contracts/v1/provenance.schema.json
-        checkpoint:
-          $ref: ../../contracts/v1/checkpoint.schema.json

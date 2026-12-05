@@ -13,7 +13,6 @@ type Dependencies struct {
 	Execution         *ExecutionAPI
 	ExecutionOptional bool
 	TestGeneration    *TestGenerationAPI
-	Planning          *PlanningAPI
 	ApplicationReady  func(context.Context) error
 }
 
@@ -36,23 +35,11 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	if dependencies.TestGeneration != nil {
 		dependencies.TestGeneration.Register(mux)
 	}
-	if dependencies.Planning != nil {
-		dependencies.Planning.Register(mux)
-	} else {
-		mux.HandleFunc("POST /plans", planningUnavailable)
-		mux.HandleFunc("GET /plans/{planID}", planningUnavailable)
-		mux.HandleFunc("POST /plans/{planID}/decisions", planningUnavailable)
-		mux.HandleFunc("POST /plans/{planID}/feedback", planningUnavailable)
-	}
 	return mux
 }
 
 func unavailable(w http.ResponseWriter, _ *http.Request) {
 	writeAPIError(w, http.StatusServiceUnavailable, "execution_unconfigured", "execution API dependencies are not configured")
-}
-
-func planningUnavailable(w http.ResponseWriter, _ *http.Request) {
-	writeAPIError(w, http.StatusServiceUnavailable, "planning_unconfigured", "canonical planning API dependencies are not configured")
 }
 
 func live(w http.ResponseWriter, _ *http.Request) {
@@ -75,9 +62,6 @@ func ready(w http.ResponseWriter, ctx context.Context, dependencies Dependencies
 	} else if !dependencies.ExecutionOptional {
 		checks["execution_api"] = "unconfigured"
 		checks["quality_api"] = "unconfigured"
-	}
-	if dependencies.Planning != nil {
-		checks["planning_api"] = dependencyStatus(dependencies.Planning.Ready())
 	}
 	if dependencies.ApplicationReady != nil {
 		checks["application"] = dependencyStatus(dependencies.ApplicationReady(ctx) == nil)

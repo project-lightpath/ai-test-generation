@@ -27,9 +27,13 @@ Target-specific checks such as immutable repository subjects, framework
 profiles, and execution environments occur after admission as target
 preconditions. They do not turn platform health into customer test evidence.
 
-The local HTTP component uses deterministic checks and SQLite persistence. Live
-VPE/VEX, Tekton, signing, and evidence-store adapters remain outside this
-development slice.
+The Python HTTP component uses deterministic checks and SQLite persistence to
+exercise this boundary in development and component tests. Its route layout is
+not a production API requirement. The Go control flow must enforce admission
+before request-specific work using the canonical identity and source authorities;
+the current staged local-development request remains profile-bound and does not
+yet consume `atg.request`. Live VPE/VEX, Tekton, signing, and evidence-store
+adapters remain outside this development slice.
 
 FLPATH-5044 owns this admission and terminal-control boundary. Repository
 analysis, planning, generation, execution, quality/differential evidence, and

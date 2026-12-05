@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -122,24 +121,6 @@ func TestQualityRoutesFailClosedWhenUnconfigured(t *testing.T) {
 		NewHandler(Dependencies{}).ServeHTTP(response, httptest.NewRequest(route.method, route.path, nil))
 		if response.Code != http.StatusServiceUnavailable {
 			t.Errorf("%s %s status = %d, want %d", route.method, route.path, response.Code, http.StatusServiceUnavailable)
-		}
-	}
-}
-
-func TestCanonicalPlanningRoutesFailClosedWhenUnconfigured(t *testing.T) {
-	for _, route := range []struct {
-		method string
-		path   string
-	}{
-		{method: http.MethodPost, path: "/plans"},
-		{method: http.MethodGet, path: "/plans/plan-1"},
-		{method: http.MethodPost, path: "/plans/plan-1/decisions"},
-		{method: http.MethodPost, path: "/plans/plan-1/feedback"},
-	} {
-		response := httptest.NewRecorder()
-		NewHandler(Dependencies{}).ServeHTTP(response, httptest.NewRequest(route.method, route.path, nil))
-		if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "planning_unconfigured") {
-			t.Errorf("%s %s response = %d %s", route.method, route.path, response.Code, response.Body)
 		}
 	}
 }
