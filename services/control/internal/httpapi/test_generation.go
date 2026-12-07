@@ -68,6 +68,7 @@ type StartTestGenerationRequest struct {
 	ContextInput          json.RawMessage                 `json:"context_input,omitempty"`
 	CanonicalObjective    *testgenflow.AdmissionObjective `json:"canonical_objective,omitempty"`
 	RequestedCapabilities []string                        `json:"requested_capabilities,omitempty"`
+	RequiredReviewMode    string                          `json:"required_review_mode,omitempty"`
 }
 
 type TestGenerationResponse struct {
@@ -198,6 +199,16 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 	if err := decodeOneJSON(body, &input); err != nil {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if input.RequiredReviewMode != "" {
+		if input.RequiredReviewMode != "manual" && input.RequiredReviewMode != "automatic" {
+			writeTestGenerationError(w, http.StatusBadRequest, "invalid_required_review_mode")
+			return
+		}
+		if a.Config.InputMode != testgenflow.InputModeModelGeneration || input.RequiredReviewMode != a.Config.ReviewGateMode {
+			writeTestGenerationError(w, http.StatusConflict, "required_review_mode_mismatch")
+			return
+		}
 	}
 	idempotencyKey, err := requiredIdempotencyKey(r)
 	if err != nil {

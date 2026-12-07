@@ -67,6 +67,21 @@ func TestGenerationReviewCreateUsesServerPolicyAndRequiresAuthentication(t *test
 	}
 }
 
+func TestGenerationCreateEnforcesRequiredReviewModeBeforeAdmission(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.ReviewGateMode = "automatic"
+	const body = `{"objective":"Verify the specified behavior","required_review_mode":"manual"}`
+	response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "require-manual", f.api.Config.BearerToken)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "required_review_mode_mismatch") || len(f.repository.runs) != 0 {
+		t.Fatalf("review mismatch did not stop admission: %d %s", response.Code, response.Body.String())
+	}
+	f.api.Config.ReviewGateMode = "manual"
+	response = testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "require-manual", f.api.Config.BearerToken)
+	if response.Code != http.StatusCreated || len(f.repository.runs) != 1 {
+		t.Fatalf("matching review mode did not admit request: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	f.api.Config.GenerationContextMode = testgenflow.ContextModeProfileDiscovery

@@ -157,7 +157,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     baseline = {class_name + "#" + method for class_name, methods in profile["baseline_tests"].items() for method in methods}
     candidate = set(supplied["expected_test_ids"])
     require(baseline and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
-    counts, worker_ids, images = {}, {}, set()
+    counts, outcomes, worker_ids, images = {}, {}, {}, set()
     model_refs = {}
     protocol_retries = {}
     materialized = False
@@ -189,6 +189,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
         phase = op["kind"].split(":", 1)[1]
         expected = {"package": baseline, "focused_tests": candidate, "verify": baseline | candidate}[phase]
         require(phase not in counts, "duplicate phase evidence")
+        outcomes[phase] = {}
         if pair and phase != "package":
             require("subjects" in evidence and evidence["phase"] == phase and evidence["run_id"] == run["run_id"]
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "pair worker provenance mismatch")
@@ -203,6 +204,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
                 expected_failures = ({test_id for test_id, pair_outcome in oracle.items() if pair_outcome[role] == "fail"}
                                      if phase in ("focused_tests", "verify") else set())
                 verify_reports(client, receipt, expected, expected_failures)
+                outcomes[phase][role] = {"passed": len(expected - expected_failures),
+                                         "assertion_failures": len(expected_failures)}
                 subjects[role], phase_workers[role] = receipt, receipt["worker_id"]
                 images.add(receipt["image_id"])
             require(set(subjects) == {"base", "candidate"}, "pair evidence must contain both subjects")
@@ -213,6 +216,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
             require("subjects" not in evidence and evidence["phase"] == phase and evidence["source_commit"] == expected_commit
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "worker provenance mismatch")
             verify_reports(client, evidence, expected)
+            outcomes[phase]["base" if pair else "target"] = {"passed": len(expected), "assertion_failures": 0}
             counts[phase], worker_ids[phase] = len(expected), evidence["worker_id"]
             images.add(evidence["image_id"])
     require(set(counts) == {"package", "focused_tests", "verify"} and len(images) == 1, "missing phases or mixed worker images")
@@ -248,8 +252,15 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     require(source_seen, "missing independently retained source acquisition evidence")
     client.artifact(run["request"]["profile_digest"])
     return {"run_id": run["run_id"], "status": "completed", "mode": mode + "_patch_only",
-            "source_commit": run["resolved_commit"], "profile_digest": run["request"]["profile_digest"],
-            "image_id": next(iter(images)), "test_counts": counts, "worker_ids": worker_ids,
+             "source_commit": run["resolved_commit"], "profile_digest": run["request"]["profile_digest"],
+             "source_commits": ({role: pair[role + "_commit"] for role in ("base", "candidate")}
+                                if pair else {"target": run["resolved_commit"]}),
+             "patch_digest": manifest["patch_digest"],
+             "approvals": [{"stage": REVIEW_PHASES[review["stage"]],
+                            "decision_mode": review.get("decision_mode") or "not recorded",
+                            "reviewer_id": review["reviewer_id"]} for review in reviews] if live else [],
+             "recovered_protocol_retries": sorted(protocol_retries),
+             "image_id": next(iter(images)), "test_counts": counts, "test_outcomes": outcomes, "worker_ids": worker_ids,
             "result_artifact_ref": run["result_artifact_ref"], "verified_artifacts": len(client.cache),
             "verified_artifact_bytes": client.total_bytes}
 
@@ -363,6 +374,8 @@ def main() -> int:
     objective_group.add_argument("--canonical-objective", type=Path,
                                  help="reviewed atg.objective JSON for submitting or observing a live admission run")
     parser.add_argument("--context-input", type=Path, help="optional JSON context file for a new live-model run")
+    parser.add_argument("--require-review-mode", choices=("manual", "automatic"),
+                        help="refuse a new live submission unless the service uses this review mode")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--output", type=Path, help="write verified summary to a new file")
     parser.add_argument("--cancel-after-baseline-start", action="store_true",
@@ -371,6 +384,8 @@ def main() -> int:
     require(1 <= args.timeout_seconds <= 3600, "timeout must be between 1 and 3600 seconds")
     require(not args.context_input or (args.live_model and not args.run_id),
             "--context-input requires a new --live-model submission")
+    require(not args.require_review_mode or (args.live_model and not args.run_id),
+            "--require-review-mode requires a new --live-model submission")
     require(not args.canonical_objective or args.live_model, "--canonical-objective requires --live-model")
     canonical = None
     if args.canonical_objective:
@@ -394,6 +409,8 @@ def main() -> int:
         if args.live_model:
             payload = ({"canonical_objective": canonical, "requested_capabilities": ["local-test-generation"]}
                        if canonical is not None else {"objective": args.objective})
+            if args.require_review_mode:
+                payload["required_review_mode"] = args.require_review_mode
             if args.context_input:
                 with args.context_input.open("rb") as context_file:
                     context_bytes = context_file.read(MAX_CONTEXT_BYTES + 1)
@@ -407,9 +424,17 @@ def main() -> int:
         else:
             uploaded = client.json("/test-artifacts", supplied_raw)
             body = json.dumps({"input_artifact_digest": uploaded["digest"]}).encode()
-        created = client.json("/test-generation-runs",
-                              body,
-                              "local-validation:" + uuid.uuid4().hex)
+        try:
+            created = client.json("/test-generation-runs", body, "local-validation:" + uuid.uuid4().hex)
+        except error.HTTPError as exc:
+            if args.require_review_mode and exc.code == 409:
+                try:
+                    rejection = json.loads(exc.read(4096))
+                except (ValueError, OSError):
+                    rejection = None
+                if isinstance(rejection, dict) and rejection.get("error") == "required_review_mode_mismatch":
+                    raise ValueError(f"configured service does not use required {args.require_review_mode} review mode; no run submitted") from None
+            raise
         run_id = created["run"]["run_id"]
         if canonical is not None:
             print(json.dumps({"run_id": run_id, "action": "verify_admission"}), flush=True)
@@ -430,7 +455,11 @@ def main() -> int:
         run = response["run"]
         state = (run["status"], run["stage"], run["revision"])
         if state != previous:
-            print(json.dumps({"status": state[0], "stage": state[1], "revision": state[2]}), flush=True)
+            event = {"status": state[0], "stage": state[1], "revision": state[2]}
+            checkpoint = run.get("checkpoint")
+            if state[0] == "waiting_review" and checkpoint and checkpoint.get("stage") in REVIEW_PHASES:
+                event["review_stage"] = checkpoint["stage"]
+            print(json.dumps(event), flush=True)
             previous = state
         if args.cancel_after_baseline_start and not cancel_sent and state[:2] == ("running", "baseline_package"):
             if cancel_at is None:
@@ -456,8 +485,10 @@ def main() -> int:
                     output.write("\n")
             print(json.dumps(summary, indent=2), flush=True)
             return 0
-        require(run["status"] not in ("completed", "failed", "cancelled", "outcome_unknown", "blocked", "inconclusive", "rejected"),
-                "run terminated without success: " + run["status"] + "; inspect authenticated status/operations/evidence")
+        if run["status"] in ("completed", "failed", "cancelled", "outcome_unknown", "blocked", "inconclusive", "rejected"):
+            reason = run.get("last_error") or "no reason recorded by the controller"
+            reason = "".join(c if c.isprintable() else " " for c in reason[:240])
+            raise ValueError(f"run {run_id} ended with {run['status']} at {run['stage']} (revision {run['revision']}): {reason}")
         time.sleep(1)
     raise ValueError("validation deadline reached; run remains inspectable and was not automatically cancelled")
 

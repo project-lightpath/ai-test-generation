@@ -218,6 +218,11 @@ class LocalExecutionValidationTests(unittest.TestCase):
         result = MODULE.verify_result(FixtureClient(), run, None, profile)
         self.assertEqual(result["mode"], "model_generation_patch_only")
         self.assertEqual(result["test_counts"], {"package": 1, "focused_tests": 1, "verify": 2})
+        self.assertEqual(result["test_outcomes"]["focused_tests"], {"target": {"passed": 1, "assertion_failures": 0}})
+        self.assertEqual(result["source_commits"], {"target": profile["commit"]})
+        self.assertEqual(result["patch_digest"], manifest["patch_digest"])
+        self.assertEqual([review["stage"] for review in result["approvals"]], ["analyze", "plan", "code"])
+        self.assertEqual(result["recovered_protocol_retries"], [])
         code_op = next(op for op in manifest["operations"] if op["kind"] == "generation:code")
         code_op["key"] = "code-key:protocol-retry:1"
         manifest["operations"].append({"key": "code-key", "kind": "generation:code", "state": "completed",
@@ -225,7 +230,9 @@ class LocalExecutionValidationTests(unittest.TestCase):
         artifacts["code-failure"] = b'{"phase":"code","status":"inconclusive"}'
         manifest["worker_evidence"].append("code-failure")
         artifacts["manifest"] = json.dumps(manifest).encode()
-        self.assertEqual(MODULE.verify_result(FixtureClient(), run, None, profile)["result_artifact_ref"], run["result_artifact_ref"])
+        recovered = MODULE.verify_result(FixtureClient(), run, None, profile)
+        self.assertEqual(recovered["result_artifact_ref"], run["result_artifact_ref"])
+        self.assertEqual(recovered["recovered_protocol_retries"], ["code"])
         code_op["key"] = "wrong-key:protocol-retry:1"
         artifacts["manifest"] = json.dumps(manifest).encode()
         with self.assertRaisesRegex(ValueError, "protocol retry does not bind"):
@@ -263,14 +270,24 @@ class LocalExecutionValidationTests(unittest.TestCase):
                 patch.object(MODULE, "verify_result", return_value={"status": "completed"}) as verify, \
                 patch("sys.argv", ["validate_local_execution.py", "--live-model", "--profile",
                                    str(ROOT / "workers/java17-maven/profile-unit-online.json"),
-                                   "--objective", "Verify ordinary account display formatting."]), \
+                                   "--objective", "Verify ordinary account display formatting.", "--require-review-mode", "manual"]), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(MODULE.main(), 0)
         self.assertEqual(client.json.call_args_list[0].args, ("/health/ready",))
         self.assertEqual(client.json.call_args_list[1].args[0], "/test-generation-runs")
         self.assertEqual(json.loads(client.json.call_args_list[1].args[1]),
-                         {"objective": "Verify ordinary account display formatting."})
+                         {"objective": "Verify ordinary account display formatting.", "required_review_mode": "manual"})
         self.assertIsNone(verify.call_args.args[2])
+
+    def test_terminal_failure_reports_run_state_and_controller_reason(self):
+        client = Mock()
+        client.json.return_value = {"run": {"status": "failed", "stage": "generate_tests", "revision": 5,
+                                            "last_error": "generation phase failed; inspect retained evidence"}}
+        with patch.object(MODULE, "Client", return_value=client), \
+                patch("sys.argv", ["validate_local_execution.py", "--live-model", "--run-id", "run"]), \
+                redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                    ValueError, r"run run ended with failed at generate_tests \(revision 5\): generation phase failed"):
+            MODULE.main()
 
     def test_live_submission_preserves_optional_context_without_adding_authority_fields(self):
         client = Mock()
