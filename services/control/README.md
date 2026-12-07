@@ -247,7 +247,17 @@ records `blocked` at revision one rather than scheduling work; check the run
 and admission status even on HTTP `201`. Same-key replay returns the existing
 run and its original admission record. No VPE/VEX policy is evaluated.
 
-This slice covers local capability denial and a bounded objective subset (no
+`GET /readiness` reports the current platform checks as `atg.platform_readiness`.
+Unlike `/health/ready`, its HTTP `200` means evaluation succeeded, not that
+the platform is ready. Inspect the document's `status` and `checks`. New
+canonical admissions retain their own observation in `run.admission.readiness`.
+A required failure or degradation affecting a requested capability blocks
+dispatch. Exact replay returns the original decision without probing again;
+after fixing a failed prerequisite, use a new idempotency key to try again.
+If the run store itself is unavailable, the API returns `503` rather than
+claiming that a blocked run was recorded. Readiness does not call the model.
+
+This slice covers local capability and readiness checks and a bounded objective subset (no
 pre-existing evidence references). It does not admit arbitrary `atg.request`
 documents or replace production identity, policy, or capability adapters.
 

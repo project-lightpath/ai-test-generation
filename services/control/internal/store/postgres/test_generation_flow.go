@@ -101,6 +101,17 @@ func (s *Store) GetRun(ctx context.Context, runID string) (testgenflow.Run, erro
 	return run, nil
 }
 
+func (s *Store) GetRunByIdempotencyKey(ctx context.Context, key string) (testgenflow.Run, error) {
+	if s == nil || s.db == nil {
+		return testgenflow.Run{}, fmt.Errorf("test-generation run store is unavailable")
+	}
+	run, err := scanTestGenerationRun(s.db.QueryRowContext(ctx, testGenerationRunSelect+` WHERE idempotency_key = $1`, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return testgenflow.Run{}, testgenflow.ErrRunNotFound
+	}
+	return run, err
+}
+
 func (s *Store) ApplyEvent(ctx context.Context, runID string, event testgenflow.Event) (testgenflow.Run, error) {
 	if s == nil || s.db == nil {
 		return testgenflow.Run{}, fmt.Errorf("test-generation run store is unavailable")

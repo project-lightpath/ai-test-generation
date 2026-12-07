@@ -41,6 +41,7 @@ type AdmissionBinding struct {
 	Principal    AdmissionPrincipal `json:"principal"`
 	Objective    AdmissionObjective `json:"objective"`
 	Capabilities []string           `json:"requested_capabilities"`
+	Readiness    *PlatformReadiness `json:"readiness,omitempty"`
 }
 
 func (a AdmissionBinding) validate(request Request) error {
@@ -65,14 +66,22 @@ func (a AdmissionBinding) validate(request Request) error {
 		}
 		seen[capability] = true
 	}
+	if a.Readiness != nil {
+		return a.Readiness.validate()
+	}
 	return nil
 }
 
 func (a AdmissionBinding) blocked() bool {
-	return !slices.Equal(a.Capabilities, []string{LocalGenerationCapability})
+	return (a.Readiness != nil && a.Readiness.blocks(a.Capabilities)) || !slices.Equal(a.Capabilities, []string{LocalGenerationCapability})
 }
 
-const admissionBlockedReason = "a requested capability is not available in the local generation profile"
+func (a AdmissionBinding) blockedReason() string {
+	if a.Readiness != nil && a.Readiness.blocks(a.Capabilities) {
+		return "platform readiness does not support this request"
+	}
+	return "a requested capability is not available in the local generation profile"
+}
 
 // CreationEventType distinguishes pre-dispatch admission from later stage
 // failures while preserving the revision-one seed used by journal replay.
@@ -140,12 +149,23 @@ func (r Run) encodeAdmissionDocuments() (json.RawMessage, error) {
 		"status": "admitted", "admitted_capabilities": a.Capabilities,
 	}
 	documents := map[string]any{"request": request, "objective": a.Objective, "result": result}
+	if a.Readiness != nil {
+		status := "pass"
+		if a.Readiness.blocks(a.Capabilities) {
+			status = "fail"
+		}
+		checks = append(checks, admissionCheck{Name: "platform-readiness", Category: "self_verification", Status: status, Required: true, CheckedAt: a.Readiness.EvaluatedAt})
+		result["checks"] = checks
+		result["platform_readiness_id"] = a.Readiness.ID
+		documents["readiness"] = a.Readiness
+	}
 	if a.blocked() {
-		result["status"], result["reason"] = "blocked", admissionBlockedReason
+		reason := a.blockedReason()
+		result["status"], result["reason"] = "blocked", reason
 		delete(result, "admitted_capabilities")
 		documents["terminal"] = map[string]any{
 			"contract": "atg.run_terminal", "version": "1.0", "terminal_id": "terminal-" + r.RunID, "admission_id": admissionID,
-			"request_id": requestID, "run_id": r.RunID, "status": "blocked", "reason": admissionBlockedReason,
+			"request_id": requestID, "run_id": r.RunID, "status": "blocked", "reason": reason,
 			"request_digest": result["request_digest"], "checks": checks, "identities": identities, "limitations": limitations,
 		}
 	}

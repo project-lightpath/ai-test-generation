@@ -66,6 +66,37 @@ func TestPostgresCanonicalAdmissionCannotQueueBlockedRequests(t *testing.T) {
 		t.Fatalf("blocked run has downstream operations: %#v err=%v", operations, err)
 	}
 	request.Admission.Capabilities = []string{testgenflow.LocalGenerationCapability}
+	failed, err := testgenflow.NewPlatformReadiness([]testgenflow.ReadinessCheck{
+		{Name: "generation-worker", Category: "self_verification", Status: "not_run", Required: true},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Admission.Readiness = &failed
+	denied := create(testID(t, "readiness-denied-key"), request)
+	if _, created, err := store.CreateRun(ctx, denied); err != nil || !created || denied.Status != testgenflow.StatusBlocked {
+		t.Fatalf("persist readiness denial: status=%s created=%t err=%v", denied.Status, created, err)
+	}
+	cleanupTestGenerationFlowRun(t, store, denied.RunID)
+	if rebuilt, err := restarted.RebuildTestGenerationRun(ctx, denied.RunID); err != nil || !runsEqual(rebuilt, denied) {
+		t.Fatalf("readiness denial did not survive replay: %#v err=%v", rebuilt, err)
+	}
+	if prior, err := restarted.GetRunByIdempotencyKey(ctx, denied.IdempotencyKey); err != nil || !runsEqual(prior, denied) {
+		t.Fatalf("idempotency lookup lost the original readiness denial: %#v err=%v", prior, err)
+	}
+	if claim, err := restarted.ClaimNextModelGenerationRun(ctx, "model-holder", request.ProfileDigest, request.Generation.PolicyDigest, time.Minute); err != nil || claim != nil {
+		t.Fatalf("readiness-denied admission became claimable: %#v err=%v", claim, err)
+	}
+	ready, err := testgenflow.NewPlatformReadiness([]testgenflow.ReadinessCheck{
+		{Name: "generation-worker", Category: "self_verification", Status: "pass", Required: true},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Admission.Readiness = &ready
+	if replayed, created, err := restarted.CreateRun(ctx, create(denied.IdempotencyKey, request)); err != nil || created || !runsEqual(replayed, denied) {
+		t.Fatalf("readiness recovery rewrote blocked admission: %#v created=%t err=%v", replayed, created, err)
+	}
 	admitted := create(testID(t, "admitted-key"), request)
 	if _, created, err := store.CreateRun(ctx, admitted); err != nil || !created {
 		t.Fatalf("persist admitted run: created=%t err=%v", created, err)

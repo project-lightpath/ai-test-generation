@@ -43,6 +43,7 @@ type TestGenerationConfig struct {
 }
 
 type TestGenerationAPI struct {
+	PlatformReadiness    func(context.Context) (testgenflow.PlatformReadiness, error)
 	ProjectQualityPair   func(context.Context, testgenflow.Run) (execution.PairRecord, error)
 	Authenticator        Authenticator
 	Authorizer           Authorizer
@@ -266,11 +267,43 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_id_unavailable")
 		return
 	}
-	createdAt := a.now()
-	run, err := testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, createdAt)
+	run, err := testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, a.now())
 	if err != nil {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if request.Admission != nil && a.PlatformReadiness != nil {
+		lookup, ok := a.Repository.(interface {
+			GetRunByIdempotencyKey(context.Context, string) (testgenflow.Run, error)
+		})
+		if !ok {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			return
+		}
+		prior, err := lookup.GetRunByIdempotencyKey(r.Context(), idempotencyKey)
+		if err == nil {
+			if prior.RequestDigest != run.RequestDigest {
+				writeTestGenerationError(w, http.StatusConflict, "idempotency_conflict")
+				return
+			}
+			writeTestGenerationResponse(w, http.StatusOK, prior)
+			return
+		}
+		if !errors.Is(err, testgenflow.ErrRunNotFound) {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			return
+		}
+		readiness, err := a.PlatformReadiness(r.Context())
+		if err != nil {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "readiness_unavailable")
+			return
+		}
+		request.Admission.Readiness = &readiness
+		run, err = testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, a.now())
+		if err != nil {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "readiness_unavailable")
+			return
+		}
 	}
 	stored, created, err := a.Repository.CreateRun(r.Context(), run)
 	if err != nil {

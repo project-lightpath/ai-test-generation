@@ -253,7 +253,7 @@ func newRunSeed(runID, idempotencyKey string, request Request, maxAttempts int, 
 		UpdatedAt:        now,
 	}
 	if request.Admission != nil && request.Admission.blocked() {
-		run.Status, run.LastError = StatusBlocked, admissionBlockedReason
+		run.Status, run.LastError = StatusBlocked, request.Admission.blockedReason()
 	}
 	if request.Admission != nil {
 		run.Admission, err = run.encodeAdmissionDocuments()
@@ -777,6 +777,11 @@ func cloneRun(r Run) Run {
 		admission.Objective.Acceptance = slices.Clone(admission.Objective.Acceptance)
 		admission.Objective.EvidenceRefs = slices.Clone(admission.Objective.EvidenceRefs)
 		admission.Capabilities = slices.Clone(admission.Capabilities)
+		if admission.Readiness != nil {
+			readiness := *admission.Readiness
+			readiness.Checks = slices.Clone(readiness.Checks)
+			admission.Readiness = &readiness
+		}
 		r.Request.Admission = &admission
 	}
 	if r.Checkpoint != nil {
@@ -975,6 +980,12 @@ func digest(value []byte) string {
 }
 
 func requestDigest(request Request, maxAttempts int) (string, error) {
+	if request.Admission != nil && request.Admission.Readiness != nil {
+		// An observation belongs to the decision, not the caller's replay identity.
+		binding := *request.Admission
+		binding.Readiness = nil
+		request.Admission = &binding
+	}
 	data, err := json.Marshal(struct {
 		Request     Request `json:"request"`
 		MaxAttempts int     `json:"max_attempts"`

@@ -82,6 +82,67 @@ func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing
 	}
 }
 
+func TestCanonicalAdmissionRetainsReadinessDecisionAcrossReplay(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
+	repoReady := false
+	probes := 0
+	handler := NewHandler(Dependencies{Postgres: true, ArtifactStore: true, Provider: true, ExecutionOptional: true,
+		TestGeneration: f.api, ApplicationReady: func(context.Context) error {
+			probes++
+			if !repoReady {
+				return errors.New("worker readiness failed")
+			}
+			return nil
+		}})
+	payload := `{"canonical_objective":{"contract":"atg.objective","version":"1.0","objective_id":"objective-display","statement":"Verify display formatting","kind":"behavior","priority":"medium","acceptance":["Display matches expected format"],"evidence_refs":[]},"requested_capabilities":["local-test-generation"]}`
+	create := func(key string, want int) testgenflow.Run {
+		t.Helper()
+		response := testGenerationRequest(handler, http.MethodPost, "/test-generation-runs", payload, key, f.api.Config.BearerToken)
+		var body TestGenerationResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != want {
+			t.Fatalf("create = %d %s, decode: %v", response.Code, response.Body.String(), err)
+		}
+		return body.Run
+	}
+	response := testGenerationRequest(handler, http.MethodGet, "/readiness", "", "", "")
+	var platform testgenflow.PlatformReadiness
+	if err := json.Unmarshal(response.Body.Bytes(), &platform); err != nil || response.Code != http.StatusOK || platform.Status != "blocked" {
+		t.Fatalf("platform readiness = %d %s, decode: %v", response.Code, response.Body.String(), err)
+	}
+	blocked := create("readiness-blocked", http.StatusCreated)
+	var docs struct {
+		Readiness testgenflow.PlatformReadiness `json:"readiness"`
+		Result    struct {
+			ReadinessID string `json:"platform_readiness_id"`
+			Status      string `json:"status"`
+		} `json:"result"`
+		Terminal struct {
+			Status string `json:"status"`
+		} `json:"terminal"`
+	}
+	if err := json.Unmarshal(blocked.Admission, &docs); err != nil || blocked.Status != testgenflow.StatusBlocked ||
+		blocked.Revision != 1 || docs.Readiness.Status != "blocked" || docs.Readiness.ID != docs.Result.ReadinessID ||
+		docs.Result.Status != "blocked" || docs.Terminal.Status != "blocked" || blocked.AttemptCount() != 0 {
+		t.Fatalf("readiness did not block admission before dispatch: %s (%v)", blocked.Admission, err)
+	}
+	repoReady = true
+	if replay := create("readiness-blocked", http.StatusOK); replay.RunID != blocked.RunID || !bytes.Equal(replay.Admission, blocked.Admission) {
+		t.Fatal("recovery rewrote the retained blocked admission")
+	}
+	admitted := create("readiness-ready", http.StatusCreated)
+	if admitted.Status != testgenflow.StatusQueued {
+		t.Fatalf("healthy request status = %s", admitted.Status)
+	}
+	repoReady = false
+	if replay := create("readiness-ready", http.StatusOK); replay.RunID != admitted.RunID || !bytes.Equal(replay.Admission, admitted.Admission) {
+		t.Fatal("outage rewrote the retained admitted decision")
+	}
+	if probes != 3 {
+		t.Fatalf("expected one status and two fresh admission probes, got %d", probes)
+	}
+}
+
 func TestCanonicalAdmissionUsesAuthenticatedPrincipalAndPinnedSource(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
