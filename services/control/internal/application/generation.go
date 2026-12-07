@@ -477,7 +477,7 @@ func appendProtocolFeedback(existing, validation string) string {
 }
 
 // Repair context is retained data, not permission to change commands or reuse a
-// previous approval. Every new candidate still needs both reviews.
+// previous approval. Every new candidate still needs its own reviews.
 func (o *operations) repairFeedback(ctx context.Context, run testgenflow.Run, work testgenflow.WorkRequest) (string, error) {
 	if work.Attempt <= 1 {
 		return work.RepairFeedback, nil

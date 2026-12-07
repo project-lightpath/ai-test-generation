@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -137,7 +138,7 @@ class LocalExecutionValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no active worker"):
             MODULE.verify_cancellation(FixtureClient(dict(data, partial=json.dumps(evidence).encode())), run, {"commit": "a" * 40})
 
-    def test_result_checks_current_and_persisted_execution_operation_names(self):
+    def test_result_checks_execution_evidence_and_live_review_bindings(self):
         baseline = "example.BaselineTest#baseline"
         source_commit = "a" * 40
         supplied = {"files": [{"path": "src/test/java/example/SampleTest.java", "content": "class SampleTest {}\n"}],
@@ -192,6 +193,53 @@ class LocalExecutionValidationTests(unittest.TestCase):
             with self.subTest(missing_phase=prefix), self.assertRaisesRegex(ValueError, "missing phases"):
                 MODULE.verify_result(FixtureClient(), run, supplied, profile)
 
+        reviews = []
+        for stage, phase in (("analysis", "analyze"), ("plan", "plan"), ("code", "code")):
+            ref = phase + "-result"
+            artifacts[ref] = json.dumps({"phase": phase, "status": "completed"}).encode()
+            manifest["worker_evidence"].append(ref)
+            manifest["operations"].append({"kind": "generation:" + phase, "state": "completed",
+                                           "result": {"status": "completed", "artifact_ref": ref}})
+            reviews.append({"stage": stage, "artifact_ref": ref, "attempt": 1, "action": "approve",
+                            "checkpoint_id": stage + "-checkpoint", "reviewer_id": "operator",
+                            "reviewer_role": "reviewer", "authorization_ref": "demo-policy"})
+        reviews[1]["plan_revision"] = 1
+        reviews[2].update(plan_revision=1, plan_checkpoint_id="plan-checkpoint", approved_test_artifact_digest="tests",
+                          expected_test_ids=supplied["expected_test_ids"])
+        run.update(generation_attempts=[{"attempt": 1}], reviews=reviews)
+        run["request"]["input_mode"] = "model_generation"
+        manifest.update(reviews=reviews, accepted_attempt=1)
+        manifest["operations"].extend([
+            {"kind": "generation:materialize", "state": "completed",
+             "result": {"TestArtifactDigest": "tests", "PatchDigest": "patch"}},
+            {"kind": "execution:verify", "state": "completed", "result": {"Succeeded": True, "EvidenceRef": "verify"}},
+        ])
+        artifacts["manifest"] = json.dumps(manifest).encode()
+        result = MODULE.verify_result(FixtureClient(), run, None, profile)
+        self.assertEqual(result["mode"], "model_generation_patch_only")
+        self.assertEqual(result["test_counts"], {"package": 1, "focused_tests": 1, "verify": 2})
+
+        pair_profile = {**profile, "execution_pair": {"base_commit": source_commit, "candidate_commit": "b" * 40}}
+        artifacts["plan-result"] = json.dumps({"phase": "plan", "status": "completed", "result_ref": "plan-output"}).encode()
+        artifacts["plan-output"] = b'{"output":{"scenarios":[]}}'
+        with self.assertRaisesRegex(ValueError, "approved Plan oracle does not cover"):
+            MODULE.verify_result(FixtureClient(), run, None, pair_profile)
+        artifacts["plan-output"] = json.dumps({"output": {"scenarios": [{"test_ids": [self.identity],
+            "expected_outcomes": {"base": "fail", "candidate": "pass"}}]}}).encode()
+        with self.assertRaisesRegex(ValueError, "pair worker provenance mismatch"):
+            MODULE.verify_result(FixtureClient(), run, None, pair_profile)
+
+        for invalid, message in (
+            (reviews[1:], "missing retained Analyze"),
+            ([{**reviews[0], "artifact_ref": "plan-result"}, *reviews[1:]], "reviewed artifacts do not match"),
+            ([{**reviews[0], "attempt": 2}, *reviews[1:]], "accepted attempt"),
+            ([*reviews[:2], {**reviews[2], "plan_revision": 2}], "did not bind the reviewed Plan"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                run["reviews"] = manifest["reviews"] = invalid
+                artifacts["manifest"] = json.dumps(manifest).encode()
+                MODULE.verify_result(FixtureClient(), run, None, profile)
+
     def test_live_submission_accepts_shared_readiness_and_leaves_mode_validation_to_admission(self):
         client = Mock()
         client.json.side_effect = [{"status": "ready", "checks": {"application": "ready"}},
@@ -200,13 +248,39 @@ class LocalExecutionValidationTests(unittest.TestCase):
         with patch.object(MODULE, "Client", return_value=client), \
                 patch.object(MODULE, "verify_result", return_value={"status": "completed"}) as verify, \
                 patch("sys.argv", ["validate_local_execution.py", "--live-model", "--profile",
-                                   str(ROOT / "workers/java17-maven/profile-quality-credit-check-online.json")]), \
+                                   str(ROOT / "workers/java17-maven/profile-unit-online.json"),
+                                   "--objective", "Verify ordinary account display formatting."]), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(MODULE.main(), 0)
         self.assertEqual(client.json.call_args_list[0].args, ("/health/ready",))
         self.assertEqual(client.json.call_args_list[1].args[0], "/test-generation-runs")
-        self.assertIn("objective", json.loads(client.json.call_args_list[1].args[1]))
+        self.assertEqual(json.loads(client.json.call_args_list[1].args[1]),
+                         {"objective": "Verify ordinary account display formatting."})
         self.assertIsNone(verify.call_args.args[2])
+
+    def test_live_submission_preserves_optional_context_without_adding_authority_fields(self):
+        client = Mock()
+        client.json.side_effect = [{"status": "ready"}, {"run": {"run_id": "run"}},
+                                   {"run": {"status": "completed", "stage": "done", "revision": 12}}]
+        context = {"scenario_label": "canned-demo-case", "note": "Operator-supplied context only"}
+        with TemporaryDirectory() as directory:
+            context_path = Path(directory) / "context.json"
+            context_path.write_text(json.dumps(context), encoding="utf-8")
+            with patch.object(MODULE, "Client", return_value=client), \
+                    patch.object(MODULE, "verify_result", return_value={"status": "completed"}), \
+                    patch("sys.argv", ["validate_local_execution.py", "--live-model", "--context-input",
+                                       str(context_path), "--objective", "Verify display formatting."]), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(MODULE.main(), 0)
+            self.assertEqual(json.loads(client.json.call_args_list[1].args[1]),
+                             {"objective": "Verify display formatting.", "context_input": context})
+            context_path.write_bytes(b" " * (MODULE.MAX_CONTEXT_BYTES + 1))
+            client.reset_mock()
+            with patch.object(MODULE, "Client", return_value=client), \
+                    patch("sys.argv", ["validate_local_execution.py", "--live-model", "--context-input", str(context_path)]), \
+                    self.assertRaisesRegex(ValueError, "context input exceeds"):
+                MODULE.main()
+            client.json.assert_not_called()
 
 
 if __name__ == "__main__":

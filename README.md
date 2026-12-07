@@ -38,3 +38,8 @@ Java 17/Spring Boot sample application. The VPE/A&P-selected Java 21/Quarkus fix
 the second-profile portability milestone; it does not block first-target service
 development. See the
 [initial runtime boundary](docs/architecture/flpath-5048-runtime.md).
+
+The [development demo](deploy/development-harness/README.md#development-demo-inputs)
+can use a pinned application profile and a reviewed objective, with an optional
+canned scenario or CVE reference as context. VPE/VEX is a separate input
+integration, not a prerequisite for this demo or driver-neutral lifecycle work.

@@ -337,9 +337,10 @@ FLPATH-5017; consume that published contract when confirmed and do not duplicate
 it here. Durable Analyze/Plan review gates are now implemented in the staged Go
 generation path; owner-reviewed signed evidence and canonical VPE/VEX admission
 remain separate integration work. These gates do not defer 5048's base/candidate
-test execution requirement. Until VPE integration exists, development runs may
-use bounded user-supplied context or repository discovery, while clearly
-recording that no VPE policy was evaluated.
+test execution requirement. The development flow uses a pinned app profile,
+repository discovery, and a reviewed objective with optional bounded input
+such as a canned CVE reference. Report that no VPE policy was evaluated. The
+generation policy digest binds worker configuration, not a VPE decision.
 
 ### Read-Only Cluster Snapshot (2026-11-18)
 

@@ -198,7 +198,11 @@ After separately permitted setup, model mode requires:
 - Optional `ATG_GENERATION_MAX_ATTEMPTS` (default 2, maximum 6) and
   `ATG_GENERATION_REVIEW_TTL` (default `1h`, range `1m` through `24h`).
 
-Create accepts `objective`, not caller-selected context, models, or commands.
+Create accepts `objective` and optional bounded JSON `context_input` as
+untrusted supplemental data. The operator-selected profile controls source
+discovery and pins the application; callers do not select repositories, source
+paths, models, or commands. VPE/VEX is not required, and a caller-supplied CVE
+reference is neither a policy decision nor evidence of applicability.
 Each phase has a durable identity and retained inputs/outputs. The run pauses as
 `waiting_review` after Analyze, Plan, and Code; `checkpoint.stage` distinguishes
 the phase. Completed phases are reused after review or restart; review metadata

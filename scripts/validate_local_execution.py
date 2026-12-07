@@ -18,7 +18,9 @@ import xml.etree.ElementTree as ET
 
 
 MAX_ARTIFACT_BYTES = 40 * 1024 * 1024
+MAX_CONTEXT_BYTES = 64 * 1024
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+REVIEW_PHASES = {"analysis": "analyze", "plan": "plan", "code": "code"}
 
 
 def require(condition: bool, message: str) -> None:
@@ -122,14 +124,21 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     retained = json.loads(client.artifact(manifest["test_artifact_digest"]))
     if live:
         reviews = run["reviews"]
-        require(manifest["reviews"] == reviews and [review["stage"] for review in reviews] == ["plan", "code"],
-                "missing retained Plan and Code approvals")
+        require(manifest["reviews"] == reviews and [review["stage"] for review in reviews] == list(REVIEW_PHASES),
+                 "missing retained Analyze, Plan, and Code approvals")
+        accepted_attempt = manifest["accepted_attempt"]
+        require(accepted_attempt > 0 and all(review["attempt"] == accepted_attempt for review in reviews),
+                 "reviews do not bind the accepted attempt")
         for review in reviews:
-            require(review["action"] == "approve" and review["reviewer_id"] and review["authorization_ref"],
+            require(review["action"] == "approve" and review["reviewer_id"] and review["reviewer_role"]
+                    and review["authorization_ref"],
                     "missing attributable approval")
             client.artifact(review["artifact_ref"])
-        require(reviews[-1]["approved_test_artifact_digest"] == manifest["test_artifact_digest"]
-                and reviews[-1]["expected_test_ids"] == retained["expected_test_ids"], "Code approval did not bind executed tests")
+        _, plan, code = reviews
+        require(plan["plan_revision"] > 0 and code["plan_revision"] == plan["plan_revision"]
+                and code["plan_checkpoint_id"] == plan["checkpoint_id"], "Code approval did not bind the reviewed Plan")
+        require(code["approved_test_artifact_digest"] == manifest["test_artifact_digest"]
+                and code["expected_test_ids"] == retained["expected_test_ids"], "Code approval did not bind executed tests")
         supplied = retained
     require(retained == supplied, "retained test artifact differs from admitted input")
     paths = sorted(f["path"] for f in supplied["files"])
@@ -149,7 +158,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     counts, worker_ids, images = {}, {}, set()
     model_refs = {}
     materialized = False
-    oracle = approved_test_oracle(client, manifest, run["reviews"], supplied["expected_test_ids"]) if live else {}
+    pair = profile.get("execution_pair")
+    oracle = approved_test_oracle(client, manifest, reviews, supplied["expected_test_ids"]) if live and pair else {}
     for op in manifest["operations"]:
         require(op["state"] == "completed", "unresolved operation in completed result")
         if op["kind"].startswith("generation:"):
@@ -171,9 +181,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
         phase = op["kind"].split(":", 1)[1]
         expected = {"package": baseline, "focused_tests": candidate, "verify": baseline | candidate}[phase]
         require(phase not in counts, "duplicate phase evidence")
-        if "subjects" in evidence:
-            pair = profile.get("execution_pair")
-            require(pair is not None and evidence["phase"] == phase and evidence["run_id"] == run["run_id"]
+        if pair:
+            require("subjects" in evidence and evidence["phase"] == phase and evidence["run_id"] == run["run_id"]
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "pair worker provenance mismatch")
             subjects, phase_workers = {}, {}
             for subject in evidence["subjects"]:
@@ -191,7 +200,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
             require(set(subjects) == {"base", "candidate"}, "pair evidence must contain both subjects")
             counts[phase], worker_ids[phase] = {role: len(expected) for role in subjects}, phase_workers
         else:
-            require(evidence["phase"] == phase and evidence["source_commit"] == profile["commit"]
+            require("subjects" not in evidence and evidence["phase"] == phase and evidence["source_commit"] == profile["commit"]
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "worker provenance mismatch")
             verify_reports(client, evidence, expected)
             counts[phase], worker_ids[phase] = len(expected), evidence["worker_id"]
@@ -199,7 +208,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     require(set(counts) == {"package", "focused_tests", "verify"} and len(images) == 1, "missing phases or mixed worker images")
     if live:
         require(materialized and set(model_refs) == {"analyze", "plan", "code"}, "missing generation operations")
-        require(all(review["artifact_ref"] == model_refs[review["stage"]] for review in reviews),
+        require(all(review["artifact_ref"] == model_refs[REVIEW_PHASES[review["stage"]]] for review in reviews),
                 "reviewed artifacts do not match generation results")
         require(set(model_refs.values()).issubset(manifest["worker_evidence"]), "model stage evidence is missing from result")
     source_seen = False
@@ -279,12 +288,15 @@ def main() -> int:
     parser.add_argument("--run-id", help="observe an existing run instead of submitting another")
     parser.add_argument("--live-model", action="store_true", help="validate model generation through the control service")
     parser.add_argument("--objective", default="Add one small deterministic Java unit test for ordinary account domain behavior, such as formatting or a normal value boundary. Follow existing test conventions. Do not test security vulnerabilities, XML parser behavior, or resource exhaustion. No production or dependency changes.")
+    parser.add_argument("--context-input", type=Path, help="optional JSON context file for a new live-model run")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--output", type=Path, help="write verified summary to a new file")
     parser.add_argument("--cancel-after-baseline-start", action="store_true",
                         help="exercise cancellation during Maven instead of completing the run")
     args = parser.parse_args()
     require(1 <= args.timeout_seconds <= 3600, "timeout must be between 1 and 3600 seconds")
+    require(not args.context_input or (args.live_model and not args.run_id),
+            "--context-input requires a new --live-model submission")
     client = Client(args.url, os.environ.get("ATG_DEVELOPMENT_BEARER_TOKEN", ""))
     require(not (args.live_model and args.cancel_after_baseline_start), "live model mode checks successful completion, not cancellation")
     supplied_raw = b"null" if args.live_model else args.artifact.read_bytes()
@@ -296,15 +308,21 @@ def main() -> int:
         run_id = args.run_id
     else:
         if args.live_model:
+            payload = {"objective": args.objective}
+            if args.context_input:
+                with args.context_input.open("rb") as context_file:
+                    context_bytes = context_file.read(MAX_CONTEXT_BYTES + 1)
+                require(len(context_bytes) <= MAX_CONTEXT_BYTES, "context input exceeds 64 KiB")
+                payload["context_input"] = json.loads(context_bytes.decode("utf-8"))
+            body = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
             ready = client.json("/health/ready")
             require(ready.get("status") == "ready",
                     "test generation service is not ready")
-            payload = {"objective": args.objective}
         else:
             uploaded = client.json("/test-artifacts", supplied_raw)
-            payload = {"input_artifact_digest": uploaded["digest"]}
+            body = json.dumps({"input_artifact_digest": uploaded["digest"]}).encode()
         created = client.json("/test-generation-runs",
-                              json.dumps(payload).encode(),
+                              body,
                               "local-validation:" + uuid.uuid4().hex)
         run_id = created["run"]["run_id"]
     print(json.dumps({"run_id": run_id, "action": "observe_live_model" if args.live_model else "observe_execution_only"}), flush=True)

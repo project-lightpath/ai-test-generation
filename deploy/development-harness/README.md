@@ -42,6 +42,26 @@ a cluster, host Maven, or a local target-app checkout. Application repositories,
 immutable revisions, test inventories, and framework details belong in profiles
 and their adapters, not shared controller logic or mandatory agent instructions.
 
+## Development Demo Inputs
+
+Select an execution profile that pins the target application and its revision
+or pair of revisions. Submit a reviewed `objective` for observable application
+behavior. The operator can supply an already selected scenario or canned CVE
+reference in an optional `context_input` JSON file via `--context-input` on a
+new live-model submission. The file is bounded to 64 KiB. The objective works
+without it; repository discovery still uses the pinned app profile. The CLI's
+`--profile` selects the expected profile for verification, not the server's
+target. Configure the same profile on the server before submission.
+
+This is general development input. ATG does not resolve the CVE label, evaluate
+VPE policy, or infer affectedness from it. A canned input does not make the
+model result canned: [live generation](#live-control-service-smoke-test) still
+requires separate approval and generates fresh output. [Artifact-input
+execution](#standalone-local-execution) instead runs an already supplied test.
+Retain the request, profile, approvals, and results, and report that no VPE
+policy was evaluated. Neither lane by itself produces a VEX determination or
+proves remediation.
+
 ## PostgreSQL Integration Tests
 
 `make test-integration` fails if `ATG_TEST_DATABASE_URL` is missing; ordinary Go
@@ -176,9 +196,10 @@ differential observation rather than a repair trigger. The shipped candidate is
 an older upstream revision used to validate the machinery, not a fix; point it
 at the fixed revision for CVE validation runs.
 
-For full differential CVE validation (CVE-2022-40152, Woodstox DTD parsing), a
-local GitLab mirrors the validated-pattern demo setup so no real remote is
-touched:
+The **canned CVE artifact-input pair** (CVE-2022-40152, Woodstox DTD parsing)
+uses a local GitLab mirror so no real remote is touched. The checked-in pair
+profile is execution-only as shipped: it does not select a generation adapter.
+This is not the default live-model smoke profile.
 
 1. The local GitLab runs as the `atg-gitlab` podman container (GitLab CE,
    published on `127.0.0.1:8090`, volumes `atg-gitlab-*`, root password from
@@ -197,14 +218,11 @@ touched:
    (`host.containers.internal`, `localhost`, `127.0.0.1`) only.
    `profile-unit-pair-cve-online.json.example` is the template for the GitHub
    fork variant; recreate the fix commit there and record your own SHA.
-3. Submit the CVE fix-pinning test objective through the same development API.
-   The objective should ask for the CVE-relevant test with declared
-   `expected_outcomes` (base fail, candidate pass) so the pair comparison checks
-   the declared oracle.
-4. Review the Plan and Code as usual. Focused and verify phases then execute
-   the same accepted test on both subjects; a failing base and passing
-   candidate yields `differential_observed: true`, which is the fix-validation
-   evidence. Both subjects' outcomes are retained with their commits.
+3. Keep supplied-artifact results labeled as execution evidence, not live
+   generation evidence. `differential_observed: true` alone is not fix
+   validation. Verify the exact accepted tests, immutable subject bindings,
+   and raw outcomes against the authorized case's oracle. Infrastructure
+   failures, missing reports, and a version bump alone do not prove a fix.
 
 The podman machine was resized to 8 GiB to host GitLab alongside the Maven
 workloads. GitLab's local-only exposure is bound to loopback; its credentials
@@ -387,7 +405,7 @@ its output as a new model result, or restart ambiguous work as an implicit retry
 
 **2. Start the service in the same terminal.** The online workload profile
 permits public egress. Use it only for reviewed, bounded development cases.
-The settings below use explicitly attributed *automatic* Plan and Code gates
+The settings below use explicitly attributed *automatic* Analyze, Plan, and Code gates
 for this disposable smoke test; they do not represent human approval. Leave
 the mode `manual` for a human-reviewed run, and use the review API below.
 
@@ -422,8 +440,9 @@ ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
     --output "$ATG_LIVE_DIR/summary.json"
 ```
 
-A passing run reaches `completed` / `done` and verifies Analyze, Plan, Code,
-both review decisions, materialization, baseline/focused/final Maven reports,
+A passing smoke run reaches `completed` / `done` and verifies one accepted
+attempt with Analyze, Plan, Code, all three review decisions, materialization,
+baseline/focused/final Maven reports,
 artifact digests, cleanup confirmation, and an exact patch with no PR. The
 client prints the run ID as soon as it is accepted. To resume observation
 after a timeout, rerun with `--run-id <run-id>` and a fresh output filename;
@@ -477,6 +496,11 @@ pass on candidate, not an infrastructure failure or mere completion. Other
 scenarios must retain their own explicit oracle; do not silently impose the
 worked example's class names, test counts, revisions, or expectations. Use the
 separate quality gate when a canonical quality decision is required.
+
+See [development demo inputs](#development-demo-inputs) for the distinction
+between an optional canned CVE reference and an authoritative security finding.
+The worked example below verifies ordinary application behavior, not the canned
+CVE scenario.
 
 ### CreditCheck Differential Use Case
 
@@ -586,8 +610,8 @@ check is model-free, even after a separate live run succeeds.
 
 ## Generation Verification Gates
 
-Go-owned Analyze/Plan/Code operations, Plan/Code checkpoints, and a replaceable
-bounded worker protocol are implemented. A local Pydantic image is built and
+Go owns the Analyze/Plan/Code operations and review checkpoints and uses a
+replaceable bounded worker protocol. A local Pydantic image is built and
 passes its isolated worker probe. Image tests alone are **not a live generation
 validation**; use the [control-service smoke test](#live-control-service-smoke-test)
 to exercise the composed live flow.
@@ -606,7 +630,8 @@ With permitted dependencies configured, create accepts an objective:
 ```
 
 The server owns source/profile, model/harness selection, context and budgets.
-GET status exposes `waiting_review` checkpoints after Plan and Code. An
+GET status exposes `waiting_review` checkpoints after Analyze, Plan, and Code
+(`checkpoint.stage` is `analysis`, `plan`, or `code`). An
 authenticated review at `/test-generation-runs/{runID}/reviews`
 supplies the exact observed revision and artifact, for example:
 

@@ -23,6 +23,12 @@ A required failed check atomically persists an `admission_blocked` event,
 admission result, and `atg.run_terminal` record. The guarded evidence boundary
 rejects publication for that run.
 
+Admission is driver-neutral: a non-VPE request still binds its actual source,
+repository, and trusted requester, without a placeholder VPE/VEX document. An
+operator-supplied scenario or CVE label is context, not a policy decision or
+authorization. Integrating the upstream VPE/VEX driver is separate from proving
+these invariants for general inputs.
+
 Target-specific checks such as immutable repository subjects, framework
 profiles, and execution environments occur after admission as target
 preconditions. They do not turn platform health into customer test evidence.

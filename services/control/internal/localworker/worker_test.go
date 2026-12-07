@@ -127,6 +127,16 @@ func TestUnitProfileRejectsMalformedMavenGoal(t *testing.T) {
 	}
 }
 
+func TestDefaultLiveSmokeProfileSelectsGenerationAdapter(t *testing.T) {
+	p, err := LoadProfile(onlineUnitProfilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.GenerationAdapter != JavaJUnitGenerationAdapter || p.ContextDiscovery == nil || p.ExecutionPair != nil {
+		t.Fatalf("default live smoke profile must select the Java/JUnit adapter and single-subject discovery: %#v", p)
+	}
+}
+
 const pairProfilePath = "../../../../workers/java17-maven/profile-unit-pair-online.json"
 const cvePairProfilePath = "../../../../workers/java17-maven/profile-unit-pair-cve-online.json"
 
