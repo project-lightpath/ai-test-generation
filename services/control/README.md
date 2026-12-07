@@ -209,6 +209,50 @@ the phase. Completed phases are reused after review or restart; review metadata
 cannot mutate their input hashes or become model context. No later phase/test is
 dispatched before its checkpoint approval.
 
+### Local Canonical Admission
+
+To exercise stage-zero admission in model-generation mode, configure all of
+`ATG_LOCAL_ADMISSION_REQUESTER_ID`, `ATG_LOCAL_ADMISSION_TENANT_ID`, and
+`ATG_LOCAL_ADMISSION_AUTHORIZATION_REF`. These bind the single development bearer
+credential to an operator-configured service principal. They do not establish
+production authentication, individual human identity, or authorization across
+tenants. This opt-in replaces the objective-text submission path on that service
+instance; with the settings unset, the existing demo API is unchanged.
+
+Use the same authenticated `POST /test-generation-runs` and `Idempotency-Key`:
+
+```json
+{
+  "canonical_objective": {
+    "contract": "atg.objective",
+    "version": "1.0",
+    "objective_id": "demo-account-display",
+    "statement": "Verify ordinary account display formatting.",
+    "kind": "behavior",
+    "priority": "medium",
+    "acceptance": ["The account label follows the documented display format."],
+    "evidence_refs": []
+  },
+  "requested_capabilities": ["local-test-generation"]
+}
+```
+
+The server derives the `atg.request` from the submitted objective, optional
+`context_input`, pinned profile, and authenticated service principal; callers
+do not supply identity, repository, or policy claims. `run.admission` retains
+the request, objective, admission result, and a terminal record on denial.
+The result digest binds the exact retained request JSON. The operational
+idempotency digest also binds runtime options. An unsupported capability
+records `blocked` at revision one rather than scheduling work; check the run
+and admission status even on HTTP `201`. Same-key replay returns the existing
+run and its original admission record. No VPE/VEX policy is evaluated.
+
+This slice covers local capability denial and a bounded objective subset (no
+pre-existing evidence references). It does not admit arbitrary `atg.request`
+documents or replace production identity, policy, or capability adapters.
+
+### Reviews and Artifacts
+
 The staged path includes a distinct `analysis` review checkpoint between Analyze
 and Plan, bound to the retained immutable worker stage-result artifact. Plan
 feedback can return to Plan while the run remains in generation; returns to

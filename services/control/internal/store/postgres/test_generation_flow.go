@@ -22,6 +22,14 @@ func (s *Store) CreateRun(ctx context.Context, run testgenflow.Run) (testgenflow
 	if err := run.Validate(); err != nil {
 		return testgenflow.Run{}, false, err
 	}
+	if run.Revision != 1 || run.Stage != testgenflow.StageSource || !run.UpdatedAt.Equal(run.CreatedAt) ||
+		(run.Status != testgenflow.StatusQueued && !(run.Status == testgenflow.StatusBlocked && run.CreationEventType() == "admission_blocked")) {
+		return testgenflow.Run{}, false, testgenflow.ErrInvalidRun
+	}
+	var nextActionAt any
+	if run.Status == testgenflow.StatusQueued {
+		nextActionAt = run.CreatedAt.UTC()
+	}
 	stateBytes, err := json.Marshal(run)
 	if err != nil {
 		return testgenflow.Run{}, false, fmt.Errorf("encode test-generation run state: %w", err)
@@ -44,7 +52,7 @@ func (s *Store) CreateRun(ctx context.Context, run testgenflow.Run) (testgenflow
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, $11, $12)
 		ON CONFLICT (idempotency_key) DO NOTHING`,
 		run.RunID, run.IdempotencyKey, run.RequestDigest, stateDigest, stateBytes,
-		string(run.Status), string(run.Stage), run.Revision, run.CreatedAt.UTC(), nullableTime(run.CancelRequestedAt), run.CreatedAt.UTC(), run.UpdatedAt.UTC(),
+		string(run.Status), string(run.Stage), run.Revision, nextActionAt, nullableTime(run.CancelRequestedAt), run.CreatedAt.UTC(), run.UpdatedAt.UTC(),
 	)
 	if err != nil {
 		return testgenflow.Run{}, false, fmt.Errorf("insert test-generation run: %w", err)
@@ -68,8 +76,8 @@ func (s *Store) CreateRun(ctx context.Context, run testgenflow.Run) (testgenflow
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO development_test_generation_run_events(run_id, event_id, expected_revision, revision, event_type, payload_digest, payload_bytes, occurred_at)
-		VALUES ($1, $2, 0, $3, 'run_created', $4, $5, $6)`,
-		run.RunID, eventID, run.Revision, stateDigest, stateBytes, run.CreatedAt.UTC(),
+		VALUES ($1, $2, 0, $3, $4, $5, $6, $7)`,
+		run.RunID, eventID, run.Revision, run.CreationEventType(), stateDigest, stateBytes, run.CreatedAt.UTC(),
 	); err != nil {
 		return testgenflow.Run{}, false, fmt.Errorf("record test-generation run creation event: %w", err)
 	}

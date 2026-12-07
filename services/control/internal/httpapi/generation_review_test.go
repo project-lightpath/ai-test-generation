@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -77,6 +79,83 @@ func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing
 	generation := body.Run.Request.Generation
 	if generation == nil || generation.ContextMode != testgenflow.ContextModeProfileDiscovery || len(generation.ContextPaths) != 0 || string(generation.ContextInput) != `{"references":[{"path":"src/example/Service.java"}],"origin":"user"}` || generation.PolicyDigest != f.api.Config.GenerationPolicyDigest {
 		t.Fatalf("generation request did not preserve opaque context alongside discovery: %#v", generation)
+	}
+}
+
+func TestCanonicalAdmissionUsesAuthenticatedPrincipalAndPinnedSource(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
+	create := func(body, key, token string) *httptest.ResponseRecorder {
+		return testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, key, token)
+	}
+	payload := `{"canonical_objective":{"contract":"atg.objective","version":"1.0","objective_id":"objective-display","statement":"Verify the account display format","kind":"behavior","priority":"medium","acceptance":["The display uses the expected format"],"evidence_refs":[]},"context_input":{"scenario_label":"demo-display"},"requested_capabilities":["local-test-generation"]}`
+	token := f.api.Config.BearerToken
+	if response := create(payload, "unauthorized", "wrong-token"); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admission status = %d", response.Code)
+	}
+	for _, invalid := range []string{`{"objective":"bypass canonical admission"}`, strings.TrimSuffix(payload, "}") + `,"requested_by":"spoofed"}`} {
+		if response := create(invalid, "malformed", token); response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid admission status = %d: %s", response.Code, response.Body.String())
+		}
+	}
+	if len(f.repository.runs) != 0 {
+		t.Fatal("invalid or unauthenticated input created a run")
+	}
+	decode := func(response *httptest.ResponseRecorder, expected int) testgenflow.Run {
+		t.Helper()
+		var body TestGenerationResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != expected {
+			t.Fatalf("admission response = %d %s, decode error = %v", response.Code, response.Body.String(), err)
+		}
+		return body.Run
+	}
+	admitted := decode(create(payload, "non-vpe", token), http.StatusCreated)
+	var docs struct {
+		Request struct {
+			RunID         string   `json:"run_id"`
+			RequestedBy   string   `json:"requested_by"`
+			TenantID      string   `json:"tenant_id"`
+			Authorization string   `json:"authorization_ref"`
+			ObjectiveIDs  []string `json:"objective_ids"`
+			Repository    struct{ ID, Version string }
+			Source        struct {
+				ContentDigest string `json:"content_digest"`
+				Identity      struct{ Kind, Digest string }
+			}
+		}
+		Result struct{ Status string }
+	}
+	if err := json.Unmarshal(admitted.Admission, &docs); err != nil || admitted.Status != testgenflow.StatusQueued || docs.Result.Status != "admitted" ||
+		docs.Request.RunID != admitted.RunID || docs.Request.RequestedBy != "local-operator" || docs.Request.TenantID != "demo-team" || docs.Request.Authorization != "local-test-policy" ||
+		!slices.Equal(docs.Request.ObjectiveIDs, []string{"objective-display"}) || docs.Request.Repository.ID != f.api.Config.RepositoryURL || docs.Request.Repository.Version != f.api.Config.PinnedRevision ||
+		docs.Request.Source.Identity.Kind != "operator-submission" || docs.Request.Source.ContentDigest != docs.Request.Source.Identity.Digest || !strings.HasPrefix(docs.Request.Source.ContentDigest, "sha256:") {
+		t.Fatalf("canonical request lost its source/objective/repository/principal binding: %s (%v)", admitted.Admission, err)
+	}
+	if replay := decode(create(payload, "non-vpe", token), http.StatusOK); replay.RunID != admitted.RunID || !bytes.Equal(replay.Admission, admitted.Admission) {
+		t.Fatal("exact replay did not return the retained admission")
+	}
+	blockedPayload := strings.Replace(payload, "local-test-generation", "unsupported-capability", 1)
+	if response := create(blockedPayload, "non-vpe", token); response.Code != http.StatusConflict {
+		t.Fatalf("changed request reused idempotency key: %d", response.Code)
+	}
+	blocked := decode(create(blockedPayload, "blocked-non-vpe", token), http.StatusCreated)
+	var denied map[string]json.RawMessage
+	if err := json.Unmarshal(blocked.Admission, &denied); err != nil || blocked.Status != testgenflow.StatusBlocked || !bytes.Contains(denied["terminal"], []byte(`"status":"blocked"`)) || blocked.EvidenceRef != "" || blocked.AttemptCount() != 0 {
+		t.Fatalf("required check did not create an evidence-free terminal outcome: %#v (%v)", blocked, err)
+	}
+	var result, terminal struct {
+		AdmissionID   string `json:"admission_id"`
+		RequestDigest string `json:"request_digest"`
+	}
+	if err := json.Unmarshal(denied["result"], &result); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(denied["terminal"], &terminal); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(denied["request"]))
+	if result.AdmissionID == "" || terminal != result || result.RequestDigest != digest {
+		t.Fatalf("terminal or admission digest does not bind the retained request: admission=%#v terminal=%#v expected=%s", result, terminal, digest)
 	}
 }
 

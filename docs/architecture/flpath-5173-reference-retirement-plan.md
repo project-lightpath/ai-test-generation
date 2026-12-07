@@ -1,6 +1,6 @@
 # FLPATH-5173: Go Control Migration and Reference Retirement
 
-Status: functional retirement audit in progress. Journal reconstruction, expiry recovery, contract-tooling decoupling, Python archive, Analyze review, and in-run Plan feedback are implemented. The supported staged Go flow has live Java/JUnit evidence. The audit ports Python-first design behavior into the existing Go lifecycle, not its development routes. Canonical request mapping, phase-artifact normalization, and broader run-state integration remain open. Baseline: `3595f73` (FLPATH-5049).
+Status: functional retirement audit in progress. Journal reconstruction, expiry recovery, contract-tooling decoupling, Python archive, Analyze review, and in-run Plan feedback are implemented. The supported staged Go flow has live Java/JUnit evidence, and an opt-in non-VPE local admission slice is covered by model-free HTTP and PostgreSQL tests. The audit ports Python-first design behavior into the existing Go lifecycle, not its development routes. Broader admission parity, phase-artifact normalization, and run-state integration remain open. Baseline: `3595f73` (FLPATH-5049).
 
 ## Goal
 
@@ -52,7 +52,7 @@ mapping of every ticket to a TG number is not asserted here.
 | `src/atg/` and root `atg-reference` distribution | Archived the reference package and reference-only test subset in `ai-test-generation-research/archive/python-reference/` at research commit `be9d866` (source commit `2990b16`). Remaining direct consumers include the root wheel/import CI step, reference-only test suites, and Python/SQLite CLI documentation. Keep the implementation copy, wheel, entry point, and remaining tests until Analyze parity and all retained consumers are covered. |
 | `contracts/` and `scripts/{validate_contracts,publish_schemas}.py` | Keep. Contract validation/publication now install `requirements-contracts.txt` independently of `atg-reference`, including RFC 3339 format checking. The isolated wheel-build/install check remains explicit compatibility coverage until the reference package is retired. |
 | Contract tests | Cross-document ID, digest, and artifact-closure checks are in standalone `scripts/contract_integrity.py`, invoked by `scripts/validate_contracts.py`; focused tests no longer import `atg`. The duplicate `src/atg/domain/contract_integrity.py` module and package re-export are retired, and reference Analyze tests exercise the standalone checker. Preserve sibling `$ref`, fragments, and invalid timestamps. Replace Python `RunState`/`RunEvent` serialization coverage with wire fixtures or an equivalent Go producer check. |
-| Worker and smoke clients | Keep `services/generation-worker/`, its pinned-SDK lane, `scripts/validate_local_execution.py`, `scripts/validate_local_quality.py`, and their tests. Ensure CI explicitly discovers the root-level quality client tests. |
+| Worker and smoke clients | Keep `services/generation-worker/`, its pinned-SDK lane, `scripts/validate_local_execution.py`, `scripts/validate_local_quality.py`, and their tests. CI explicitly runs both smoke-client suites without `PYTHONPATH=src` before the reference wheel check. |
 | Reference-only tests and independent experiments | Inventory `tests/unit/`, reference component tests, and `tests/replay/test_generation_replay.py` for unique assertions before removing them with their runtime. Keep independent harness experiments and their replay tests, remove obsolete `PYTHONPATH=src` from their documented commands, and include `experiments/**` in replay CI triggers. |
 | Documentation and deploy | Retire instructions for the Python/SQLite service and profile-candidate simulator only when the remaining supported workflows are documented. The Go orchestration simulator is not an equivalent profile-candidate evaluator. |
 
@@ -63,7 +63,7 @@ replacement for every reference endpoint or state transition.
 
 | Capability and Python source | Existing Go behavior | Go work and acceptance evidence |
 | --- | --- | --- |
-| **Port: request admission and capability readiness** (`application/{readiness,admission}.py`, FLPATH-5044) | Go startup/readiness checks validate configured dependencies; the staged local-development API binds requests to server-configured repository, revision, and profile data. It does not consume canonical `atg.request` or apply a trusted canonical admission decision. | Python unit/component tests prove required-check outcomes, request-digest replay, and readiness separation. Integrate these semantics at the existing controller request boundary only after trusted identity and canonical source/repository mapping are confirmed; keep readiness separate and do not mirror `/admissions`. |
+| **Port: request admission and capability readiness** (`application/{readiness,admission}.py`, FLPATH-5044) | Go startup/readiness checks validate configured dependencies. The opt-in local Go slice binds a non-VPE submission, canonical objective, pinned repository/profile, and configured bearer principal into `atg.request`. It commits the admission result and any blocked terminal at revision one in the existing journal. | HTTP tests cover spoofed identity, admitted/blocked intake, and replay. PostgreSQL tests cover restart, zero claims or downstream operations for a denied run, and replay after an admitted run advances. Keep the Python reference until remaining readiness/capability parity, failure-register behavior, and any other unique acceptance coverage is replaced or explicitly retained. Production principal and policy adapters remain separate. |
 | **Port: Analyze and review** (`application/analysis.py`, FLPATH-5045) | Go runs Analyze as a durable model phase and persists a distinct review checkpoint bound to its immutable worker stage-result artifact, attempt, run revision, and expiry. Plan waits for attributed approval; restart reuses the completed Analyze operation. Go does not yet produce the canonical `atg.analysis` manifest/evidence/provenance bundle. | Python tests cover admitted-input binding, bounded evidence, blocked/inconclusive outcomes, exact replay, and the analysis bundle/checkpoint. Go tests cover no Plan before approval, exact binding, expiry, rejection, and restart reuse. Map request/objective/source identity before normalizing to `analysis.schema.json`; do not synthesize missing upstream identity or VPE/VEX fields. |
 | **Port: Plan and review** (`application/planning.py`, FLPATH-5046) | Go runs Plan after approved Analyze and binds the Plan review to its exact worker stage-result artifact/checkpoint. The quality adapter later stores a projected `atg.plan` artifact, but it is not the artifact reviewed at the staged Plan checkpoint. | Python requires the approved Analyze artifact/checkpoint and creates a Plan review checkpoint. Keep one run authority; map objective dispositions/provenance and decide how the staged artifact becomes the canonical `plan.schema.json` record. The separate Python `/plans` path is not a production API requirement. |
 | **Extend: Plan feedback and rework** (`application/feedback.py`, `domain/run_state.py`, FLPATH-5046) | Go accepts `return_to_plan` through the existing run-review API while still in generation. The journal binds feedback to the approved Plan revision, artifact, checkpoint, actor, and expected run revision; it retains the predecessor, increments Plan revision, and requires fresh Plan approval before Code. Feedback is rejected after Execute begins because candidate invalidation is not modeled. | Python feedback is accepted only against an approved Plan and creates a superseding draft/checkpoint. Go ports that behavior into the existing run journal and operation keys, but the current reviewed Plan is a worker stage result rather than a persisted canonical `atg.plan`. Generic return targets and post-execution returns remain separate state-model work, not standalone Plan APIs. |
@@ -80,9 +80,9 @@ The staged generation service owns Analyze/Plan/Code operations and their
 current review/recovery projection. The execution task ledger and quality
 decisions are durable Go capabilities but are not yet projected through the
 canonical run-state checkpoints. Do not add a second admission or Plan revision
-journal merely to mirror Python HTTP test routes. Canonical admission remains a
-pre-work design boundary, but its source mapping and trusted identity integration
-are not implemented by the profile-bound local request API. Do not trust
+journal merely to mirror Python HTTP test routes. Canonical admission is a
+pre-work boundary. The opt-in local mode maps the authenticated bearer to a
+configured service principal, not a production tenant authority. Do not trust
 request-body `requested_by`, `tenant_id`, or `authorization_ref`, and do not
 invent the upstream VPE/VEX schema.
 
@@ -91,10 +91,9 @@ immutable application profile, with optional untrusted scenario context such as
 a canned CVE reference. This is profile-bound development intake, not canonical
 admission or VPE policy evaluation. VPE/VEX is one source integration; FLPATH-5017
 does not block driver-neutral admission, artifact normalization, or run-state work.
-Prove canonical request, objective, and source binding with a non-VPE fixture
-first; keep authentication and applicable policy checks at the existing run
-boundary. Do not invent a VPE identity or infer policy or applicability from a
-CVE reference.
+The separately configured admission mode proves the canonical binding with a
+non-VPE fixture at the same run boundary. Do not invent a VPE identity or infer
+policy or applicability from a CVE reference.
 
 Plan feedback now revises the existing run through its event/revision/checkpoint
 authority during generation. It binds to the reviewed Plan artifact and creates
@@ -114,11 +113,10 @@ out of this migration.
 
 ## Research Archive and Cutover
 
-Proposed destination: `ai-test-generation-research/archive/python-reference/`.
-This is an isolated historical snapshot, not a supported service, an active
-implementation, or a dependency of the Go control service. The research README
-currently describes a documentation-only repository; confirm placement with
-its maintainers and update its index to describe the archive's exception.
+The archive is at `ai-test-generation-research/archive/python-reference/` in
+local research commit `be9d866`. It is a historical snapshot, not a supported
+service, active implementation, or Go dependency. Confirm the archive commit is
+available from the research repository before removing the reference here.
 
 1. Select and record the exact source commit and an inventory of copied paths.
    Preserve the reference source, packaging, reference-only tests, simulator,
@@ -151,8 +149,8 @@ its maintainers and update its index to describe the archive's exception.
 3. Keep the existing staged Go lifecycle as the sole run authority. In parallel,
    map required canonical admission and feedback semantics to that authority;
    do not port reference route topology or add parallel event stores. Resolve
-    trusted identity and source mapping for a non-VPE fixture before enabling
-    canonical admission. Consume the published VPE/VEX contract separately.
+   remaining readiness and admission checks beyond the proven non-VPE local
+   slice. Consume the published VPE/VEX contract separately.
    Reuse the existing Go generation, execution, and quality paths; coordinate
    shared gate changes with FLPATH-5175.
 4. Prepare the research archive in parallel from the recorded source revision.

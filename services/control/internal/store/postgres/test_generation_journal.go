@@ -102,11 +102,9 @@ func replayTestGenerationJournal(runID string, events []testGenerationJournalEve
 			return corrupt("event identity, revision, or payload digest is inconsistent")
 		}
 		if index == 0 {
-			if record.Type != "run_created" || record.ExpectedRevision != 0 || record.Revision != 1 {
-				return corrupt("journal does not begin with the run creation record")
-			}
 			if err := decodeJournalJSON(record.Payload, &run); err != nil || run.Validate() != nil ||
-				run.RunID != runID || run.Revision != 1 || run.Status != testgenflow.StatusQueued ||
+				run.RunID != runID || run.Revision != 1 || record.Type != run.CreationEventType() ||
+				(run.Status != testgenflow.StatusQueued && !(run.Status == testgenflow.StatusBlocked && record.Type == "admission_blocked")) ||
 				run.Stage != testgenflow.StageSource || !run.CreatedAt.Equal(record.OccurredAt) || !run.UpdatedAt.Equal(record.OccurredAt) {
 				return corrupt("run creation record is invalid")
 			}

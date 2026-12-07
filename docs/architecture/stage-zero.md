@@ -35,11 +35,13 @@ preconditions. They do not turn platform health into customer test evidence.
 
 The Python HTTP component uses deterministic checks and SQLite persistence to
 exercise this boundary in development and component tests. Its route layout is
-not a production API requirement. The Go control flow must enforce admission
-before request-specific work using the canonical identity and source authorities;
-the current staged local-development request remains profile-bound and does not
-yet consume `atg.request`. Live VPE/VEX, Tekton, signing, and evidence-store
-adapters remain outside this development slice.
+not a production API requirement. The opt-in [Go local admission path](../../services/control/README.md#local-canonical-admission)
+derives the canonical request from a submitted objective, a pinned profile, and
+the configured bearer principal. It commits admission and any terminal record
+at revision one in the same run journal. The ordinary staged demo remains
+profile-bound; it does not consume `atg.request`. Full readiness/capability
+parity, production identity and policy, and live VPE/VEX, Tekton, signing, and
+evidence-store adapters are not established by this development slice.
 
 FLPATH-5044 owns this admission and terminal-control boundary. Repository
 analysis, planning, generation, execution, quality/differential evidence, and

@@ -1,6 +1,7 @@
 package testgenflow
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -125,6 +127,7 @@ type Request struct {
 	InputArtifactDigest string             `json:"input_artifact_digest,omitempty"`
 	CompletionMode      string             `json:"completion_mode,omitempty"`
 	Generation          *GenerationRequest `json:"generation,omitempty"`
+	Admission           *AdmissionBinding  `json:"admission,omitempty"`
 }
 
 type GenerationAttempt struct {
@@ -178,6 +181,7 @@ type Run struct {
 	Reviews                 []GenerationReview       `json:"reviews,omitempty"`
 	PlanFeedback            []GenerationPlanFeedback `json:"plan_feedback,omitempty"`
 	GenerationOutcome       string                   `json:"generation_outcome,omitempty"`
+	Admission               json.RawMessage          `json:"admission,omitempty"`
 }
 
 type Event struct {
@@ -204,6 +208,17 @@ type Event struct {
 }
 
 func NewRun(runID, idempotencyKey string, request Request, maxAttempts int, now time.Time) (Run, error) {
+	run, err := newRunSeed(runID, idempotencyKey, request, maxAttempts, now)
+	if err != nil {
+		return Run{}, err
+	}
+	if err := run.Validate(); err != nil {
+		return Run{}, err
+	}
+	return run, nil
+}
+
+func newRunSeed(runID, idempotencyKey string, request Request, maxAttempts int, now time.Time) (Run, error) {
 	request.Revision = strings.ToLower(request.Revision)
 	if err := request.Validate(); err != nil {
 		return Run{}, err
@@ -237,11 +252,16 @@ func NewRun(runID, idempotencyKey string, request Request, maxAttempts int, now 
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
-	run = cloneRun(run)
-	if err := run.Validate(); err != nil {
-		return Run{}, err
+	if request.Admission != nil && request.Admission.blocked() {
+		run.Status, run.LastError = StatusBlocked, admissionBlockedReason
 	}
-	return run, nil
+	if request.Admission != nil {
+		run.Admission, err = run.encodeAdmissionDocuments()
+		if err != nil {
+			return Run{}, fmt.Errorf("%w: encode admission documents: %v", ErrInvalidRequest, err)
+		}
+	}
+	return cloneRun(run), nil
 }
 
 func (r Request) Validate() error {
@@ -282,6 +302,12 @@ func (r Request) Validate() error {
 		}
 	} else if r.Generation != nil {
 		return fmt.Errorf("%w: generation input requires explicit model generation mode", ErrInvalidRequest)
+	}
+	if r.Admission != nil {
+		if !contractIDPattern.MatchString(r.ProfileID) {
+			return fmt.Errorf("%w: invalid admission profile identity", ErrInvalidRequest)
+		}
+		return r.Admission.validate(r)
 	}
 	return nil
 }
@@ -581,6 +607,24 @@ func (r Run) Validate() error {
 	if r.CreatedAt.IsZero() || r.UpdatedAt.Before(r.CreatedAt) || r.Attempts == nil || r.ChangedTestPaths == nil {
 		return fmt.Errorf("%w: timestamps and collections are invalid", ErrInvalidRun)
 	}
+	if r.Request.Admission != nil {
+		if !contractIDPattern.MatchString("admission-" + r.RunID) {
+			return fmt.Errorf("%w: canonical admission ID is invalid", ErrInvalidRun)
+		}
+		expected, err := r.encodeAdmissionDocuments()
+		if err != nil || !bytes.Equal(expected, r.Admission) {
+			return fmt.Errorf("%w: canonical admission record differs from its inputs", ErrInvalidRun)
+		}
+		if r.Request.Admission.blocked() {
+			seed, err := newRunSeed(r.RunID, r.IdempotencyKey, r.Request, r.MaxAttempts, r.CreatedAt)
+			if err != nil || !reflect.DeepEqual(seed, r) {
+				return fmt.Errorf("%w: blocked admission cannot dispatch or attach evidence", ErrInvalidRun)
+			}
+			return nil
+		}
+	} else if len(r.Admission) != 0 {
+		return fmt.Errorf("%w: admission record lacks a request binding", ErrInvalidRun)
+	}
 	if r.ResolvedCommit != "" && (!commitPattern.MatchString(r.ResolvedCommit) || !strings.EqualFold(r.ResolvedCommit, r.Request.Revision)) {
 		return fmt.Errorf("%w: resolved commit differs from immutable request revision", ErrInvalidRun)
 	}
@@ -721,10 +765,19 @@ func (r Run) Validate() error {
 func (r Run) AttemptCount() int { return len(r.Attempts) }
 
 func cloneRun(r Run) Run {
+	r.Admission = slices.Clone(r.Admission)
 	if r.Request.Generation != nil {
 		generation := *r.Request.Generation
 		generation.ContextPaths = slices.Clone(generation.ContextPaths)
+		generation.ContextInput = slices.Clone(generation.ContextInput)
 		r.Request.Generation = &generation
+	}
+	if r.Request.Admission != nil {
+		admission := *r.Request.Admission
+		admission.Objective.Acceptance = slices.Clone(admission.Objective.Acceptance)
+		admission.Objective.EvidenceRefs = slices.Clone(admission.Objective.EvidenceRefs)
+		admission.Capabilities = slices.Clone(admission.Capabilities)
+		r.Request.Admission = &admission
 	}
 	if r.Checkpoint != nil {
 		checkpoint := *r.Checkpoint
