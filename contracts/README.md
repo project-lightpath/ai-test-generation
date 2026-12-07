@@ -65,4 +65,5 @@ or any policy required for the selected input and environment.
 
 ## Integration
 
-Service domain and adapter code consume contracts through `src/atg/ports/`. Contract changes require review from every affected workstream.
+Service components consume the versioned contracts at their boundaries. Contract
+changes require review from every affected workstream.

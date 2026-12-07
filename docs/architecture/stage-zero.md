@@ -33,14 +33,15 @@ Target-specific checks such as immutable repository subjects, framework
 profiles, and execution environments occur after admission as target
 preconditions. They do not turn platform health into customer test evidence.
 
-The Python HTTP component uses deterministic checks and SQLite persistence to
-exercise this boundary in development and component tests. Its route layout is
-not a production API requirement. The opt-in [Go local admission path](../../services/control/README.md#local-canonical-admission)
+The archived Python HTTP component used deterministic checks and SQLite to
+exercise this boundary. Its route layout is not a production API requirement.
+The opt-in [Go local admission path](../../services/control/README.md#local-canonical-admission)
 derives the canonical request from a submitted objective, a pinned profile, and
 the configured bearer principal. It commits admission and any terminal record
-at revision one in the same run journal. The ordinary staged demo remains
-profile-bound; it does not consume `atg.request`. Full readiness/capability
-parity, production identity and policy, and live VPE/VEX, Tekton, signing, and
+at revision one in the same run journal, including the platform readiness
+observation used for the decision. The plain objective path remains
+profile-bound; neither path consumes arbitrary `atg.request` documents.
+Production identity and policy, and live VPE/VEX, Tekton, signing, and
 evidence-store adapters are not established by this development slice.
 
 FLPATH-5044 owns this admission and terminal-control boundary. Repository

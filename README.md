@@ -6,8 +6,9 @@ AI Test Generation (ATG) provides a driver-agnostic, evidence-driven service for
 
 This repository is the product-oriented repository for current implementation experiments. Product ownership, final project/repository conventions, and long-term release ownership remain subject to confirmation.
 
-Keep contracts, the Python reference, and new production components in this
-repository for now. A shared repository does not require a shared language,
+Keep contracts and production components in this repository. The historical
+Python controller is archived in `ai-test-generation-research` at `be9d866`
+under `archive/python-reference/`. A shared repository does not require a shared language,
 process, image, or build. Production components must have explicit interfaces
 and independently runnable builds/tests; see the
 [component and build boundaries](docs/architecture/repository-layout.md).
@@ -32,8 +33,8 @@ material. They do not define the ATG architecture or authoritative Java target.
 
 ## Current Target
 
-The ATG controller's initial production runtime is Go, independent of the Python
-reference and target application. Profile-driven execution starts with the
+The ATG controller runs in Go, independently of the target application and
+the active Python generation worker. Profile-driven execution starts with the
 Java 17/Spring Boot sample application. The VPE/A&P-selected Java 21/Quarkus fixture is
 the second-profile portability milestone; it does not block first-target service
 development. See the

@@ -29,7 +29,7 @@ execution evidence.
 Run the tests with Python 3.11 or newer from the ATG repository root:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests/replay -p 'test_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/replay -p 'test_*.py' -v
 ```
 
 On a host without Python 3.11, use a network-disabled Python container:
@@ -38,7 +38,7 @@ On a host without Python 3.11, use a network-disabled Python container:
 podman run --rm --network=none --read-only --tmpfs /tmp \
   --cap-drop=all --security-opt=no-new-privileges \
   -v "$PWD:/workspace:ro,Z" -w /workspace \
-  -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=src \
+  -e PYTHONDONTWRITEBYTECODE=1 \
   docker.io/library/python:3.11-slim \
   python -m unittest discover -s tests/replay -p 'test_*.py' -v
 ```

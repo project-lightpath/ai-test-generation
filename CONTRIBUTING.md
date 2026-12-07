@@ -13,7 +13,7 @@ Read `docs/architecture/repository-layout.md` and `docs/contributor/parallel-pat
 - Real platform integration is tested separately from component validation.
 - Repository content, generated code, credentials, and external descriptions are untrusted inputs.
 - Temporary demo forks and experiments cannot become hidden production dependencies.
-- Keep reference and production components in this repository for now, with the
+- Keep production components in this repository for now, with the
   component/build divisions in `docs/architecture/repository-layout.md`.
 - New buildable components include independent dependency/build manifests,
   documented native commands, packaging, CI checks, and code-review routing.

@@ -6,7 +6,6 @@ on:
     paths:
       - "contracts/**"
       - "scripts/**"
-      - "pyproject.toml"
       - "requirements-contracts.txt"
       - ".github/workflows/publish-schemas.yml"
   workflow_dispatch:

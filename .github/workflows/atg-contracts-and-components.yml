@@ -8,9 +8,8 @@ on:
       - "contracts/**"
       - "docs/**"
       - "scripts/**"
-      - "src/**"
+      - "experiments/**"
       - "tests/**"
-      - "pyproject.toml"
       - "requirements-contracts.txt"
   push:
     branches: [main]
@@ -18,9 +17,8 @@ on:
       - ".github/workflows/**"
       - "contracts/**"
       - "scripts/**"
-      - "src/**"
+      - "experiments/**"
       - "tests/**"
-      - "pyproject.toml"
       - "requirements-contracts.txt"
 
 permissions:
@@ -44,38 +42,11 @@ jobs:
         run: |
           python -m unittest discover -s tests/component -p 'test_local_execution_validation.py' -v
           python -m unittest discover -s tests -p 'test_validate_local_quality.py' -v
-      - name: Verify installed wheel contract assets
-        run: |
-          python -m pip wheel . --wheel-dir "$RUNNER_TEMP/wheels"
-          python -m venv "$RUNNER_TEMP/atg-wheel"
-          "$RUNNER_TEMP/atg-wheel/bin/pip" install "$RUNNER_TEMP"/wheels/atg_reference-*.whl
-          cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/atg-wheel/bin/python" - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          from atg.domain.schema_validation import contract_asset_path, validate_contract_document
-          assert (contract_asset_path("v1") / "analysis.schema.json").is_file()
-          example = Path(os.environ["GITHUB_WORKSPACE"]) / "contracts/examples/execution-pair-view.json"
-          validate_contract_document(json.loads(example.read_text()), "execution-pair-view")
-          PY
-      - name: Run unit tests
-        env:
-          PYTHONPATH: src
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests/unit -p 'test_*.py' -v
       - name: Run contract tests
         env:
-          PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/contract -p 'test_*.py' -v
-      - name: Run component tests
-        env:
-          PYTHONPATH: src
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests/component -p 'test_*.py' -v
       - name: Run replay tests
         env:
-          PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/replay -p 'test_*.py' -v

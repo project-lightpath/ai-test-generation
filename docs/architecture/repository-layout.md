@@ -18,7 +18,6 @@ by this layout.
 | Path | Responsibility | Boundary |
 |---|---|---|
 | `contracts/` | Canonical schemas, compatibility data, and shared fixtures | Language-neutral payloads and semantics; no provider SDK or framework dependency |
-| `src/atg/`, root `pyproject.toml` | Python reference and development components | Executable conformance baseline, not a mandatory production runtime dependency |
 | `services/<component>/` | Production service or runner implementation | Explicit public interfaces; component-local source, dependency/build manifests, tests, and packaging |
 | `workers/<profile>/` | Workload image recipes and approved execution profiles | Toolchain, commands, limits, and permissions; worker protocol remains independent of the host platform |
 | `tests/` | Existing reference tests and shared cross-component/conformance tests | Native component tests also run in their own modules; reference tests alone do not prove production conformance |
@@ -71,28 +70,27 @@ providers; it does not silently build/publish a generation image.
 - Service configuration and worker profiles must declare their role, input/output
   contracts, required capabilities, credential scope, and resource limits. A
   shared image or configuration switch is not a security isolation boundary.
-- Keep the Python reference checks runnable independently. Go, Java, or other
+- Keep standalone contract checks runnable independently. Go, Java, or other
   modules must run their own native tests and contract-conformance checks;
   Python test discovery does not exercise them.
 - Add native build/test/package CI jobs and path/dependency triggers with every
   new module. Shared contract or fixture changes must run checks for affected
-  consumers, not just the Python reference. Include code-review routing for new
+  consumers, not just the schema tooling. Include code-review routing for new
   paths; existing `CODEOWNERS` patterns do not cover reserved directories.
 - Keep native/component validation separate from real platform integration.
   Building an image or passing a fake provider test does not prove worker
   isolation, execution, or evidence retention on the selected platform.
 
-The current root `pyproject.toml` and
-`.github/workflows/atg-contracts-and-components.yml` build/validate the Python
-reference and contract assets only. No Go/Java production build is implied.
+`.github/workflows/atg-contracts-and-components.yml` validates shared contracts
+and standalone tooling. Go and worker builds have independent component lanes.
 
 ## Provisional Phase Runtime Boundaries
 
 For a production path expected to use Go, default to Go for first-party phase
 orchestration and lifecycle rules. This is a provisional implementation
-direction, not a commitment to one service or binary per phase. Keep the Python
-implementation under `src/atg/` as a reference/conformance implementation; do
-not make production Go code import it or invoke it as a hidden subprocess.
+direction, not a commitment to one service or binary per phase. The historical
+Python controller lives in the research archive and is not a runtime or build
+dependency.
 
 | Phase | Production responsibility | Language guidance |
 |---|---|---|
@@ -321,7 +319,7 @@ explicitly; do not infer them from architecture or invent unassigned operators.
 |---|---|---|
 | VI: VEX and policy input | `contracts/`, future production adapters, input fixtures | Versioned VPE/VEX and policy contracts |
 | TF: target and framework | future production adapters, target metadata | Per-application profile/framework boundary; Java 17/Spring sample first integration, Java 21/Quarkus portability coverage |
-| TG: core pipeline | `src/atg/domain/`, `src/atg/application/`, `src/atg/workflow/`, `src/atg/gates/`, `src/atg/provenance/` | Driver-neutral lifecycle and evidence contracts |
+| TG: core pipeline | `contracts/`, `services/control/` | Driver-neutral lifecycle and evidence contracts |
 | TG: production runtime | `services/<component>/`, `workers/<profile>/` when implemented | Explicit role interfaces, native builds, worker profiles, and shared conformance |
 | TG-S1/S2/S3 | `experiments/`, replay tests, architecture docs | Spike reports and port/ownership recommendations |
 | Final demo | `deploy/final-demo/`, runbooks | ATG public interfaces only |

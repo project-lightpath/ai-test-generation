@@ -23,7 +23,7 @@ simulator, fixture, or supplied test artifact for a requested live-model run.
 
 | Lane | Entry Point | What It Establishes |
 | --- | --- | --- |
-| Python reference/contracts | [Reference checks](../../tests/README.md#local-contract-validation) | Reference behavior and shared schemas, not Go service integration |
+| Shared contracts | [Contract checks](../../tests/README.md#local-contract-validation) | Versioned schemas and fixtures, not Go service integration |
 | Go component checks | `env -u ATG_TEST_DATABASE_URL -u ATG_TEST_LOCALWORKER_OCI make -C services/control check race` | Model-free components; database and real OCI tests are not established |
 | PostgreSQL integration | [Disposable database recipe](#postgresql-integration-tests) | Persistence, claims, HTTP decisions, and replay with test adapters; no model calls |
 | Generation-worker SDK tests | [Image and SDK checks](#generation-verification-gates) | Pinned SDK/protocol behavior against mocks, not provider availability |
@@ -32,7 +32,7 @@ simulator, fixture, or supplied test artifact for a requested live-model run.
 | Canonical quality decision | [Quality smoke](#benign-differential-quality-smoke) | Six quality checks, persisted decision, and replay over approved evidence |
 
 Requirements differ by lane. Go checks use the toolchain declared in
-`services/control/go.mod`; the Python reference uses its own virtualenv. Real
+`services/control/go.mod`; standalone contract checks use a separate virtualenv. Real
 workers require rootless Linux Podman with cgroup v2 (a running Linux Podman VM
 on macOS), not merely an installed Docker CLI. `podman info` must succeed first.
 Live runs additionally require approved provider access and explicit permission
@@ -515,7 +515,12 @@ authorize work.
 
 A pass requires admitted status, the same retained admission through
 completion, and the generation, review, and execution evidence described
-above. To resume observation, pass `--run-id` and the same
+above. On the current Go controller, `admission-demo-summary.json` also
+includes `admission.readiness`, the platform observation used for admission.
+Its `readiness_id` matches `admission.result.platform_readiness_id`. A separate
+`GET /readiness` reports a new observation, not the one used for this run.
+
+To resume observation, pass `--run-id` and the same
 `--canonical-objective`, omit `--context-input`, and use a fresh output file.
 Retain the submitted objective, any context file, and the admission documents
 alongside the normal evidence. Use the model-free Go admission tests for the
@@ -1109,24 +1114,6 @@ The overall deadline includes collection. A hung collector is bounded, but the
 ephemeral workspace can disappear without a retained archive. Local retention
 does not satisfy production-durable artifact publication or profile approval.
 
-## Local Component
-
-Until the production components are implemented, the repository provides a
-Python/SQLite reference component. After installing the root package and its
-dependencies, it can be run locally:
-
-```bash
-PYTHONPATH=src python3 -m atg.component.run_state_server --database /tmp/atg.sqlite3
-```
-
-It exposes `POST /runs`, `POST /runs/{run_id}/events`, `GET /runs/{run_id}`,
-and `GET /runs/{run_id}/events`. Component tests use this process boundary to
-verify persistence and replay behavior; it is not the production deployment.
-New generic execution/quality advancement is intentionally rejected until a
-trusted execution-ledger bridge is available. Existing historical journals can
-still be replayed, but replay does not make their old checkpoint transitions
-available to new event submissions.
-
 ## Offline Test-Generation Simulator
 
 With Go 1.26.2 and module dependencies available locally, run the simulator from
@@ -1168,25 +1155,6 @@ report as the CLI. This mode binds only to an IPv4 or IPv6 loopback IP address;
 it does not configure run persistence, authentication, execution-provider
 dispatch, or production readiness. `/health/ready` and execution routes remain
 unavailable. The default control-service mode does not expose the simulator.
-
-## Analyze-Plan-Code Profile Candidate Simulation
-
-Run the Python reference phases against a temporary Java/Maven fixture and emit
-a partial execution-profile candidate with field-level artifact references and
-separate profile-approval and external-integration gaps:
-
-```bash
-PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m atg.component.profile_candidate_simulator
-```
-
-This invokes the actual local Analyze, Plan, and Code services, but uses a
-temporary repository, a fixture Maven metadata analyzer, a replayed generated
-test, and synthetic checkpoint decisions. The server is bound to loopback; it
-does not call a model, execute Maven, clone a repository, or contact an external
-provider. The phase decisions only exercise the phase gates and are explicitly
-not profile authorization. The output candidate is intentionally incomplete,
-fails the approved execution-profile schema, and is never dispatchable. Its
-facts describe the synthetic fixture, not the pinned sample application.
 
 ## Benign Differential Quality Smoke
 

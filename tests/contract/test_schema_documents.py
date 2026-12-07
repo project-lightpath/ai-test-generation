@@ -2,22 +2,26 @@ import json
 import pathlib
 import copy
 import hashlib
-import sys
 import unittest
 
-from jsonschema import Draft202012Validator, FormatChecker, RefResolver, ValidationError
-from referencing import Registry, Resource
+from jsonschema import Draft202012Validator, RefResolver, ValidationError
 
-sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
-from atg.domain.run_state import RunEvent, RunState  # noqa: E402
-from atg.domain.schema_validation import (  # noqa: E402
-    ContractValidationError,
-    validate_contract_document,
-    validate_contract_fragment,
-)
+from scripts.validate_contracts import load_schema_documents, validator_for
 
 
 CONTRACTS = pathlib.Path(__file__).parents[2] / "contracts" / "v1"
+SCHEMAS = load_schema_documents(CONTRACTS)
+
+
+def validate_contract_document(document, schema_name):
+    validator_for(schema_name, SCHEMAS).validate(document)
+
+
+def validate_contract_fragment(document, schema_name, location):
+    schema = SCHEMAS[schema_name]
+    ref = schema["$id"] + "#/" + "/".join(location)
+    validator_for(schema_name, SCHEMAS).evolve(schema={"$ref": ref}).validate(document)
+
 EXPECTED = {
     "request",
     "analysis",
@@ -261,7 +265,7 @@ class ContractSchemaTests(unittest.TestCase):
         observation = self._load("examples", "provider-observation.json")
         observation["status"] = "cancelled"
         observation.pop("termination_confirmed", None)
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_document(observation, "provider-observation")
         observation["termination_confirmed"] = True
         validate_contract_document(observation, "provider-observation")
@@ -271,9 +275,9 @@ class ContractSchemaTests(unittest.TestCase):
         validate_contract_document(pair, "execution-pair-view")
         validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
         pair["base_task"]["attempt_count"] = -1
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_document(pair, "execution-pair-view")
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
 
     def test_execution_profile_requires_pinned_image_and_bounded_commands(self):
@@ -531,38 +535,6 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._validator("request").validate(request)
 
-    def test_serialized_run_states_validate_for_initial_active_and_blocked_states(self):
-        initial = RunState(run_id="run-1", updated_at="2026-11-03T17:00:00Z")
-        self._validator("run-state").validate(initial.to_document())
-
-        active = RunState(
-            run_id="run-1", status="planning", revision=1, updated_at="2026-11-03T17:00:01Z",
-            active_plan_id="plan-fixture", active_plan_revision=1,
-            active_plan_artifact_id="artifact-plan-fixture", active_plan_artifact_digest="sha256:" + "a" * 64,
-        )
-        active = active.apply(
-            RunEvent(
-                event_id="event-checkpoint",
-                run_id="run-1",
-                event_type="checkpoint_created",
-                expected_revision=1,
-                occurred_at="2026-11-03T17:00:02Z",
-                checkpoint_id="checkpoint-1",
-                checkpoint_kind="plan_review",
-                expires_at="2026-11-04T17:00:02Z",
-            )
-        ).state
-        self._validator("run-state").validate(active.to_document())
-
-        blocked = RunState(
-            run_id="run-1",
-            status="blocked",
-            revision=1,
-            updated_at="2026-11-03T17:00:03Z",
-            terminal_reason="dependency unavailable",
-        )
-        self._validator("run-state").validate(blocked.to_document())
-
     def test_all_non_common_schemas_are_self_consistent(self):
         for name in EXPECTED:
             with self.subTest(name=name):
@@ -585,15 +557,7 @@ class ContractSchemaTests(unittest.TestCase):
 
     @staticmethod
     def _validator(name):
-        schemas = {
-            path.stem.removesuffix(".schema"): json.loads(path.read_text())
-            for path in CONTRACTS.glob("*.schema.json")
-        }
-        schema = schemas[name]
-        registry = Registry()
-        for document in schemas.values():
-            registry = registry.with_resource(document["$id"], Resource.from_contents(document))
-        return Draft202012Validator(schema, registry=registry, format_checker=FormatChecker())
+        return validator_for(name, SCHEMAS)
 
 
 def _references(value):

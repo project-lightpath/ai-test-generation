@@ -1,6 +1,9 @@
 # FLPATH-5047: Generate Bounded Native Tests with Exact Patch Provenance
 
 Status: Local adapter-neutral Code boundary implemented; target-profile checks depend on upstream fixture/profile
+
+Historical design record: the Python implementation paths below refer to the
+research archive at `be9d866`, not the active controller.
 Parent: FLPATH-5030 AI Test Generation MVP
 Depends on: FLPATH-5046 (approved plan + digest-bound checkpoint)
 Upstream: FLPATH-4995/5002/5012 (fixture/profile/facts) consumed via neutral ports; NOT owned here
@@ -302,10 +305,5 @@ differential quality outcome.
 
 ## 14. Validation commands
 
-```bash
-.venv/bin/pip install -e '.[test]'
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python scripts/validate_contracts.py
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests/unit -p 'test_*.py' -v
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests/component -p 'test_*.py' -v
-```
+For active validation, use the [local test lanes](../../deploy/development-harness/README.md#choose-a-test-lane).
+The historical reference test instructions are in the research archive.
