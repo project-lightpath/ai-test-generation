@@ -15,7 +15,7 @@ import (
 
 type commandRunner func(context.Context, []byte, int64, ...string) ([]byte, error)
 
-type engineError struct{ code int }
+type engineError struct{ code, stdoutBytes int }
 
 func (e *engineError) Error() string {
 	return fmt.Sprintf("OCI engine command failed (exit %d; output suppressed)", e.code)
@@ -59,7 +59,7 @@ func (b OCIBackend) command(ctx context.Context, input []byte, limit int64, args
 		if errors.As(err, &exit) {
 			code = exit.ExitCode()
 		}
-		return nil, &engineError{code: code}
+		return nil, &engineError{code: code, stdoutBytes: out.Len()}
 	}
 	return out.Bytes(), nil
 }

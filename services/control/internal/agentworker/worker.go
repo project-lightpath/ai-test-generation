@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -328,15 +329,43 @@ func (w *Worker) RunStage(ctx context.Context, r StageRequest) (StageResult, err
 	deadline := state.State.StartedAt.Add(time.Duration(t.Limits.TimeoutSeconds+30) * time.Second)
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	const maxInvalidStatusObservations = 3
+	invalidStatusObservations := 0
 	for {
 		if !state.State.Running {
 			return w.receiptResult(ctx, state, input)
 		}
 		status, err := w.exec(ctx, nil, 128, "exec", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "status")
 		if err != nil {
+			exitCode, stdoutBytes := -1, len(status)
+			var engineErr *engineError
+			if errors.As(err, &engineErr) {
+				exitCode, stdoutBytes = engineErr.code, engineErr.stdoutBytes
+			}
+			slog.WarnContext(ctx, "generation worker status observation failed", "run_id", t.RunID, "phase", t.Phase,
+				"response_class", "exec_error", "stdout_bytes", stdoutBytes, "exec_exit_code", exitCode)
 			return StageResult{}, unknown("generation worker observation failed")
 		}
-		switch strings.TrimSpace(string(status)) {
+		observed := strings.TrimSpace(string(status))
+		switch observed {
+		case "task", "credential", "pending", "complete":
+			invalidStatusObservations = 0
+		default:
+			// Reobserve the same container without admitting input or starting work.
+			// Unknown output can contain arbitrary bytes; report only its category.
+			invalidStatusObservations++
+			class := "unrecognized"
+			if observed == "" {
+				class = "empty"
+			}
+			slog.WarnContext(ctx, "invalid generation worker status response", "run_id", t.RunID, "phase", t.Phase,
+				"response_class", class, "stdout_bytes", len(status), "exec_exit_code", 0,
+				"consecutive_invalid", invalidStatusObservations)
+			if invalidStatusObservations >= maxInvalidStatusObservations {
+				return StageResult{}, unknown("invalid generation wrapper status after re-observation (" + class + " response)")
+			}
+		}
+		switch observed {
 		case "task":
 			// Reobserve the same marker after a lost admission acknowledgement.
 			_, _ = w.exec(ctx, raw, 4096, "exec", "-i", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "admit", input)
@@ -352,8 +381,6 @@ func (w *Worker) RunStage(ctx context.Context, r StageRequest) (StageResult, err
 				return StageResult{}, unknown("generation evidence retained but completion acknowledgement unknown")
 			}
 			return result, nil
-		default:
-			return StageResult{}, unknown("invalid generation wrapper status")
 		}
 		if time.Now().After(deadline) {
 			_ = w.cancelContainer(ctx, state, t.RunID)
@@ -364,9 +391,13 @@ func (w *Worker) RunStage(ctx context.Context, r StageRequest) (StageResult, err
 			return StageResult{}, ctx.Err()
 		case <-tick.C:
 		}
-		state, exists, err = w.inspect(ctx, state.ID)
+		previousID, startedAt := state.ID, state.State.StartedAt
+		state, exists, err = w.inspect(ctx, previousID)
 		if err != nil || !exists {
 			return StageResult{}, unknown("generation worker disappeared while observing")
+		}
+		if state.ID != previousID || !state.State.StartedAt.Equal(startedAt) || !w.owns(state, t.RunID, input, t.Phase) {
+			return StageResult{}, unknown("generation worker identity changed while observing")
 		}
 	}
 }

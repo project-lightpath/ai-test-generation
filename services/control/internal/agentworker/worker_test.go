@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -205,6 +206,7 @@ type fakeEngine struct {
 	lostCreate, lostStart, lostAdmit, lostSeal bool
 	resultChange                               func(*Result)
 	statusOverride                             string
+	completionObservations                     []string
 	store                                      *memoryStore
 	removed                                    int
 }
@@ -295,6 +297,11 @@ func (f *fakeEngine) command(_ context.Context, input []byte, _ int64, args ...s
 		action := args[i+3]
 		switch action {
 		case "status":
+			if j.status == "complete" && len(f.completionObservations) > 0 {
+				status := f.completionObservations[0]
+				f.completionObservations = f.completionObservations[1:]
+				return []byte(status), nil
+			}
 			if f.statusOverride != "" {
 				return []byte(f.statusOverride), nil
 			}
@@ -578,6 +585,58 @@ func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	}
 	if err := w.CleanupRun(context.Background(), r.RunID); err != nil || f.removed != 3 {
 		t.Fatalf("cleanup: %v removed=%d", err, f.removed)
+	}
+}
+
+func TestStageReobservesInvalidStatusWithoutRedispatch(t *testing.T) {
+	const unexpected = "unexpected payload must not be logged"
+	for _, tc := range []struct {
+		name         string
+		observations []string
+		wantUnknown  bool
+	}{
+		{"transient", []string{"", unexpected}, false},
+		{"persistent", []string{"", "", "", "complete"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(logger) })
+			w, f, r, _ := fixture(t)
+			f.completionObservations = tc.observations
+			result, err := w.RunStage(t.Context(), StageRequest{Work: r, Phase: "analyze"})
+			if tc.wantUnknown {
+				var failure *testgenflow.WorkerFailure
+				if !errors.As(err, &failure) || !failure.OutcomeUnknown || !strings.Contains(err.Error(), "empty response") || len(f.completionObservations) != 1 {
+					t.Fatalf("persistent status must remain unknown after bounded observations: %v", err)
+				}
+			} else if err != nil || result.Status != "completed" || result.ArtifactRef == "" {
+				t.Fatalf("transient status did not recover the same result: %+v %v", result, err)
+			}
+			creates, starts, credentials := 0, 0, 0
+			for _, args := range f.calls {
+				switch args[0] {
+				case "create":
+					creates++
+				case "start":
+					starts++
+				case "exec":
+					if args[len(args)-1] == "credential" {
+						credentials++
+					}
+				}
+			}
+			if creates != 1 || starts != 1 || credentials != 1 {
+				t.Fatalf("status recovery redispatched work: create=%d start=%d credential=%d", creates, starts, credentials)
+			}
+			if !strings.Contains(logs.String(), `"response_class":"empty","stdout_bytes":0,"exec_exit_code":0`) || strings.Contains(logs.String(), unexpected) {
+				t.Fatal("status metadata missing or malformed reply leaked to logs")
+			}
+			if !tc.wantUnknown && !strings.Contains(logs.String(), fmt.Sprintf(`"response_class":"unrecognized","stdout_bytes":%d,"exec_exit_code":0`, len(unexpected))) {
+				t.Fatal("transient malformed reply metadata missing")
+			}
+		})
 	}
 }
 

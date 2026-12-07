@@ -366,6 +366,7 @@ type pairEngine struct {
 	jobs            map[string]*pairJob
 	filesBySubject  map[string]map[string][]byte
 	statusBySubject map[string]string
+	observations    []string
 	calls           [][]string
 	creates         int
 }
@@ -421,6 +422,11 @@ func (f *pairEngine) run(ctx context.Context, stdin []byte, _ int64, args ...str
 		return []byte(job.state.ID), nil
 	case args[0] == "exec" && args[len(args)-1] == "status":
 		job := f.jobs[execID]
+		if len(f.observations) > 0 {
+			status := f.observations[0]
+			f.observations = f.observations[1:]
+			return []byte(status), nil
+		}
 		if job.status != "" {
 			return []byte(job.status), nil
 		}
@@ -533,6 +539,7 @@ func TestPairFocusedExecutionRecordsBothSubjects(t *testing.T) {
 			"candidate": pairSubjectFiles(pairCandidateCommit, false, a.ExpectedTestIDs),
 		},
 		statusBySubject: map[string]string{"base": "1\n"},
+		observations:    []string{"", "unrecognized"},
 	}
 	w.exec = f.run
 	result, err := w.RunExecution(context.Background(), testgenflow.ExecutionRequest{WorkRequest: r, Phase: testgenflow.ExecutionPhaseFocusedTests})
@@ -605,6 +612,26 @@ func TestPairFocusedExecutionRecordsBothSubjects(t *testing.T) {
 	}
 	if err = w.CleanupRun(context.Background(), r.RunID); err != nil || len(f.jobs) != 0 {
 		t.Fatalf("cleanup failed: %v jobs=%d", err, len(f.jobs))
+	}
+}
+
+func TestPersistentInvalidExecutionStatusRemainsUnknown(t *testing.T) {
+	w, r, _ := pairFixture(t)
+	f := &pairEngine{t: t, jobs: map[string]*pairJob{}, observations: []string{"", "", "", "0"}}
+	w.exec = f.run
+	_, err := w.operation(t.Context(), r, "package", TestArtifact{}, executionSubject{name: "base", commit: SourceCommit})
+	var failure *testgenflow.WorkerFailure
+	if !errors.As(err, &failure) || !failure.OutcomeUnknown || !strings.Contains(err.Error(), "empty response") {
+		t.Fatalf("persistent malformed status must remain unknown: %v", err)
+	}
+	starts := 0
+	for _, args := range f.calls {
+		if args[0] == "start" {
+			starts++
+		}
+	}
+	if f.creates != 1 || starts != 1 || len(f.observations) != 1 {
+		t.Fatalf("unexpected observation or dispatch count: creates=%d starts=%d remaining=%d", f.creates, starts, len(f.observations))
 	}
 }
 

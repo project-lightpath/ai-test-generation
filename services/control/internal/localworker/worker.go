@@ -3,7 +3,9 @@ package localworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -211,6 +213,7 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 		}
 		selector := w.profile.testSelector(phase, a)
 		args := append([]string{"create"}, w.sandboxArgs(name, runLabel(r.RunID), input, "bridge", w.profile.DeadlineSeconds+w.profile.RetentionSeconds)...)
+		args = append(args, "--label=io.lightpath.atg.phase="+phase)
 		if subject.name != "" {
 			args = append(args, "--label=io.lightpath.atg.subject="+subject.name)
 		}
@@ -221,7 +224,12 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 			return testgenflow.ExecutionResult{}, unknown("worker creation acknowledgement is unknown", errorsJoin(createErr, err))
 		}
 	}
-	if state.Config.Labels["io.lightpath.atg.worker"] != w.profile.WorkerRecipe || state.Config.Labels["io.lightpath.atg.run"] != runLabel(r.RunID) || state.Config.Labels["io.lightpath.atg.input"] != input || state.Config.Labels["io.lightpath.atg.subject"] != subject.name || state.Image != imageID {
+	owns := func(state containerState) bool {
+		labels := state.Config.Labels
+		return labels["io.lightpath.atg.worker"] == w.profile.WorkerRecipe && labels["io.lightpath.atg.run"] == runLabel(r.RunID) &&
+			labels["io.lightpath.atg.input"] == input && labels["io.lightpath.atg.subject"] == subject.name && state.Image == imageID
+	}
+	if !owns(state) {
 		return testgenflow.ExecutionResult{}, unknown("named worker input or image identity conflict", nil)
 	}
 	if state.State.Status == "created" || state.State.Status == "configured" {
@@ -237,13 +245,22 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 	}
 	timer := time.NewTicker(250 * time.Millisecond)
 	defer timer.Stop()
+	const maxInvalidStatusObservations = 3
+	invalidStatusObservations := 0
 	for {
 		if !state.State.Running {
 			return w.receiptResult(ctx, state, input)
 		}
 		status, statusErr := w.exec(ctx, nil, 128, "exec", state.ID, "/bin/bash", "/opt/atg/worker.sh", "status")
 		if statusErr != nil {
-			return testgenflow.ExecutionResult{}, unknown("worker observation failed", statusErr)
+			exitCode, stdoutBytes := -1, len(status)
+			var engineErr *engineError
+			if errors.As(statusErr, &engineErr) {
+				exitCode, stdoutBytes = engineErr.code, engineErr.stdoutBytes
+			}
+			slog.WarnContext(ctx, "execution worker status observation failed", "run_id", r.RunID, "phase", phase,
+				"subject", subject.name, "response_class", "exec_error", "stdout_bytes", stdoutBytes, "exec_exit_code", exitCode)
+			return testgenflow.ExecutionResult{}, unknown("worker observation failed", nil)
 		}
 		value := strings.TrimSpace(string(status))
 		if code, parseErr := strconv.Atoi(value); parseErr == nil {
@@ -256,8 +273,21 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 			}
 			return result, nil
 		}
-		if value != "pending" && value != "input" {
-			return testgenflow.ExecutionResult{}, unknown("invalid worker protocol status", nil)
+		if value == "pending" || value == "input" {
+			invalidStatusObservations = 0
+		} else {
+			// Reobserve without submitting test input or starting another container.
+			invalidStatusObservations++
+			class := "unrecognized"
+			if value == "" {
+				class = "empty"
+			}
+			slog.WarnContext(ctx, "invalid execution worker status response", "run_id", r.RunID, "phase", phase,
+				"subject", subject.name, "response_class", class, "stdout_bytes", len(status), "exec_exit_code", 0,
+				"consecutive_invalid", invalidStatusObservations)
+			if invalidStatusObservations >= maxInvalidStatusObservations {
+				return testgenflow.ExecutionResult{}, unknown("invalid worker protocol status after re-observation ("+class+" response)", nil)
+			}
 		}
 		if value == "input" && len(a.Files) > 0 {
 			if _, err = w.exec(ctx, a.archive(), MaxTestArtifactBytes, "exec", "-i", state.ID, "/bin/bash", "/opt/atg/worker.sh", "admit", r.TestArtifactDigest); err != nil {
@@ -272,9 +302,13 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 			return testgenflow.ExecutionResult{}, ctx.Err()
 		case <-timer.C:
 		}
-		state, exists, err = w.inspect(ctx, state.ID)
+		previousID, startedAt := state.ID, state.State.StartedAt
+		state, exists, err = w.inspect(ctx, previousID)
 		if err != nil || !exists {
 			return testgenflow.ExecutionResult{}, unknown("worker disappeared while observing", err)
+		}
+		if state.ID != previousID || !state.State.StartedAt.Equal(startedAt) || !owns(state) {
+			return testgenflow.ExecutionResult{}, unknown("worker identity changed while observing", nil)
 		}
 	}
 }
