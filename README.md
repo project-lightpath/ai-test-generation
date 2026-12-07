@@ -4,17 +4,19 @@ AI Test Generation (ATG) provides a driver-agnostic, evidence-driven service for
 
 ## Repository Status
 
-This repository is the product-oriented repository for current implementation experiments. Product ownership, final project/repository conventions, and long-term release ownership remain subject to confirmation.
+This is the active implementation repository for ATG. It contains the Go control
+service, the Python generation worker, execution profiles, and the canonical
+versioned contracts. See the [component and build boundaries](docs/architecture/repository-layout.md).
 
-Keep contracts and production components in this repository. The historical
-Python controller is archived in `ai-test-generation-research` at `be9d866`
-under `archive/python-reference/`. A shared repository does not require a shared language,
-process, image, or build. Production components must have explicit interfaces
-and independently runnable builds/tests; see the
-[component and build boundaries](docs/architecture/repository-layout.md).
+The standalone CreditCheck demo has been verified with live model calls, from
+readiness and admission through Analyze, Plan, Code, and differential execution.
+That verification covers the local demo, not production deployment or full
+canonical lifecycle conformance.
 
-The legacy demo and any forks are temporary development and compatibility
-material. They do not define the ATG architecture or authoritative Java target.
+The historical Python controller was removed from this repository and is
+preserved in `ai-test-generation-research` at commit `be9d866` under
+`archive/python-reference/`. The active Python generation worker is not part of
+that archive.
 
 ## Start Here
 
