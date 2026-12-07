@@ -1,0 +1,13 @@
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "demo-woodstox-dependency-inventory",
+  "statement": "Add one new standalone JUnit 5 test that verifies the Woodstox dependency on the Spring Boot test runtime classpath identifies itself as com.fasterxml.woodstox:woodstox-core and reports a version. Use shipped dependency metadata, not a source POM string or a hard-coded version as the actual result. Do not invoke the parser, construct XML inputs, access the network, or change existing files, production code, build configuration, or dependencies. Plan one passing test on the configured single revision. If the metadata cannot be verified, report the gap rather than claiming success.",
+  "kind": "coverage",
+  "priority": "medium",
+  "acceptance": [
+    "The accepted test checks the Woodstox coordinates and a non-empty version from actual runtime dependency metadata.",
+    "The test passes on the pinned revision without invoking any parser or changing application code or dependencies."
+  ],
+  "evidence_refs": []
+}

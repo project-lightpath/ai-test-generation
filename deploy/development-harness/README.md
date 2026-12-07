@@ -333,16 +333,19 @@ service startup. Do not stop another user's service to reclaim a port. The
 commands below use service port 18081 and database port 55434; check that both
 are free, or consistently replace them in all terminals.
 
-**1. Prepare a disposable run.** Use a private temporary directory; keep shell
-tracing disabled. Copy the versioned nonsecret policy template and replace its
+**1. Prepare a disposable run.** Keep temporary credentials outside the checkout
+in a private directory. Start from the repo root in Bash with shell tracing off.
+Load the provider key from your approved secret store, or paste it at the hidden
+prompt below, not into a command. Copy the nonsecret policy template and replace its
 placeholder endpoint and model with the approved values. For EnMaaS, use the
 approved OpenAI-compatible `/v1` endpoint and exact served model ID. The
 controller does not read Kilo settings or expand Kilo credential references.
 
 ```bash
 set -euo pipefail
+set +x
 umask 077
-export ATG_LIVE_DIR="$(mktemp -d)"
+export ATG_LIVE_DIR="$(mktemp -d /tmp/atg-live.XXXXXXXX)"
 export ATG_LIVE_DB="atg-live-postgres-$(openssl rand -hex 6)"
 printf 'Run directory: %s\nDatabase container: %s\n' "$ATG_LIVE_DIR" "$ATG_LIVE_DB"
 cp workers/generation/policy-pydantic.example.json "$ATG_LIVE_DIR/policy.json"
@@ -361,12 +364,15 @@ policy["limits"].update(timeout_seconds=600, max_requests=1, max_output_tokens=3
 path.write_text(json.dumps(policy, indent=2) + "\n")
 PY
 
-# Example for EnMaaS: load ENMAAS_API_KEY from your approved secret store first.
-# For another provider, use that provider's key in the same private file format.
-: "${ENMAAS_API_KEY:?Load the provider key from your approved secret store}"
-(umask 077; printf '%s' "$ENMAAS_API_KEY" > "$ATG_LIVE_DIR/model-key")
+# Use a key supplied by your approved secret store or read it without echo.
+if [[ -z ${ENMAAS_API_KEY:-} ]]; then
+  IFS= read -r -s -p 'Approved EnMaaS API key: ' ENMAAS_API_KEY
+  printf '\n' >&2
+fi
+: "${ENMAAS_API_KEY:?A provider key is required}"
+printf '%s' "$ENMAAS_API_KEY" > "$ATG_LIVE_DIR/model-key"
 unset ENMAAS_API_KEY
-(umask 077; openssl rand -hex 24 > "$ATG_LIVE_DIR/control-token")
+openssl rand -hex 24 > "$ATG_LIVE_DIR/control-token"
 
 podman run --detach --rm --name "$ATG_LIVE_DB" \
   -p 127.0.0.1:55434:5432 -e POSTGRES_USER=atg -e POSTGRES_DB=atg \
@@ -380,11 +386,11 @@ podman exec "$ATG_LIVE_DB" pg_isready -h 127.0.0.1 -U atg -d atg
 
 If PostgreSQL is still starting, repeat `pg_isready` before launching. The
 database password above is only for this disposable loopback instance. The
-model key is separate from the control bearer token and the database password.
-Never put the model key in command arguments, policy JSON, test artifacts,
-logs, or tracked files. If you already have a private regular nonsymlink key
-file, point `ATG_GENERATION_CREDENTIAL_FILE` at it instead and leave the
-original file in place during cleanup.
+model key is written as a private file (`0600`) for the generation worker.
+The separately generated control bearer token authenticates local API calls;
+it is not the model key or the disposable database password. Never put keys
+or tokens in command arguments, shell history, policy JSON, screenshots,
+logs, or tracked files. Only pass the control token to the client.
 
 The temporary policy above is the configuration used for the successful
 2026-12-03 CreditCheck rerun: `pydantic_ai`, an `openai_compatible` provider, one
@@ -454,8 +460,8 @@ repositories or validate the differential quality gate.
 **4. Retain evidence, then clean up.** Follow
 [evidence retention and troubleshooting](#evidence-retention-and-troubleshooting)
 before stopping the database. A summary is not a replacement for retained
-reports, tasks, operation receipts, or run state. Remove only credentials and
-resources created for this run; keep the private evidence directory.
+reports, tasks, operation receipts, or run state. The retention step removes
+temporary credentials before moving the evidence into Git-ignored `results/`.
 
 ### Standalone ATG Demo With Admission
 
@@ -465,6 +471,90 @@ and reviewed scenario. The Go control service, PostgreSQL, artifact store,
 and containers run locally; the generation worker calls only the approved
 model endpoint. Profile-approved source and dependency fetches may still
 need network access. No Python reference controller or VPE/VEX is required.
+
+**One-command deployment and verification.** From the repository root:
+
+```bash
+python3 scripts/deploy_test_atg.py --dry-run
+ATG_GENERATION_REVIEW_GATE_MODE=automatic \
+  python3 scripts/deploy_test_atg.py --scenario creditcheck --allow-model-calls
+```
+
+The wrapper builds the controller and images, probes the generation worker,
+starts disposable PostgreSQL and the loopback controller, and runs the same
+verifier as the step-by-step instructions below. It accepts a private
+`--credential-file` outside the checkout, uses `ENMAAS_API_KEY` if already
+loaded from a secret store, or prompts without echo. It never needs a key for
+`--dry-run`. Use `--help` for the model, image, port, and timeout options. Use
+`--skip-build` only with a binary and images built from the intended revision;
+it still configures and deploys a fresh stack.
+
+To test an **already running** canonical-admission service, select the scenario
+that matches its configured profile and load its bearer token from your private
+token file. For example:
+
+```bash
+ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
+  python3 scripts/deploy_test_atg.py --test-only --scenario creditcheck --allow-model-calls
+```
+
+`--test-only` submits a new run for the selected scenario and keeps the verifier summary,
+logs, and API run/operation records. It doesn't change the running service's
+profile, provider, or review mode and doesn't stop it or export its database.
+Use `--port` to match the existing service. Woodstox submissions require the
+service to be in manual review mode; a mismatch is rejected before dispatch.
+Use the step-by-step instructions below to observe an existing run.
+
+CreditCheck defaults to `automatic` review; these approvals are not human
+sign-off. `--scenario woodstox-inventory` requires `manual` review. For either
+scenario in manual mode, set `ATG_DEVELOPMENT_REVIEWER_ID`,
+`ATG_DEVELOPMENT_REVIEWER_ROLE`, and `ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF`.
+The wrapper prints the local URL and temporary token file for your review
+terminal. The verifier timeout includes time spent waiting for reviews.
+
+The terminal shows the run ID, current state, and the checkpoint awaiting
+review. The final `PASS` means the verifier checked the evidence, not just
+that the run reached `completed`. For CreditCheck, a base assertion failure
+is the expected outcome, not a demo failure. The terminal lists verified test
+outcomes by subject. The results directory contains `summary.json` and the
+full `verifier.log`. Retention or cleanup errors are reported separately and
+still cause a nonzero exit.
+The verdict also lists the recorded approvals, recovered protocol retries,
+pinned commits, and patch digest. These are provenance references, not a
+signed attestation. Final verification reruns the baseline and accepted tests;
+local patch finalization retains the patch and evidence without pushing a
+branch or opening a merge request.
+On failure, the wrapper explains recognized diagnostics, including structured
+output rejection, provider HTTP 502, and ambiguous worker status. It retains
+the original diagnostic and does not infer a cause for unrecognized failures.
+It lists failed or unresolved operations and, for a stack it
+started, saves a bounded worker state snapshot in `worker-diagnostics.json`
+before removing the workers. This is a later observation, not the original
+failed response; it excludes raw wrapper output, container logs, and secrets.
+For the original status observation, check `controller.log`: the controller
+records the response class, captured stdout byte count, and exec exit status,
+without recording the response text. These warnings can appear even if a
+subsequent observation of the same worker succeeds.
+If the wrapper's disposable PostgreSQL container fails to become ready, the
+wrapper saves up to 40 log lines (at most 16 KiB) in `postgres-startup.log`
+before removing it. Look under the reported results path. Logs
+are not printed to the terminal, and `--test-only` never collects container
+logs from an existing stack.
+
+The wrapper retains evidence under `results/<scenario>/<start-epoch-ms>/` on
+success or failure, even if setup fails before a run ID is issued. A numeric
+suffix prevents overwriting an existing report with the same timestamp. The
+terminal prints the UTC start time, controller run ID, and total elapsed time
+through evidence retention and cleanup (including any build and setup time).
+`summary.json` and
+`run.json` keep that ID when available. In fresh-stack modes, the wrapper removes
+temporary keys and stops the disposable stack on exit, including on verifier
+timeout. A timeout may leave the retained run in a nonterminal state; the
+wrapper is not a resume service. If the database export fails, it leaves the
+database running and prints its name so you can recover it.
+
+**Step-by-step deployment.** Use this path to keep the stack running across
+verifier invocations or to observe an existing run.
 
 Complete the image builds, probes, and disposable setup in step 1 above. Then
 select the CreditCheck profile and configure admission in the service terminal
@@ -487,19 +577,7 @@ and credential entry should stay off camera.
 ```bash
 : "${ATG_LIVE_DIR:?Set the private directory printed in step 1}"
 ATG_DEMO_PROFILE=workers/java17-maven/profile-quality-credit-check-online.json
-ATG_DEMO_OBJECTIVE_FILE="$ATG_LIVE_DIR/creditcheck-objective.json"
-cat > "$ATG_DEMO_OBJECTIVE_FILE" <<'JSON'
-{
-  "contract": "atg.objective",
-  "version": "1.0",
-  "objective_id": "demo-credit-check-query-encoding",
-  "statement": "Add exactly one new standalone JUnit 5 test class named CreditCheckQueryEncodingDemoTest in the service test package, with only one test method named encodesCustomerQueryBeforeCallingBureau for CreditCheckService#performCreditCheck. The new file must not match any existing path. Do not edit or replace an existing file. Use customer Grace Hopper and grace@example.com; assert both values are URL encoded in the bureau query. Use existing tests as the style guide. Do not change production code, dependencies, or any other test. The Plan must explicitly predict this test fails on the pinned base and passes on the pinned candidate, and name the exact new test class and method.",
-  "kind": "regression",
-  "priority": "medium",
-  "acceptance": ["The same accepted test fails by assertion on the pinned base and passes on the pinned candidate."],
-  "evidence_refs": []
-}
-JSON
+ATG_DEMO_OBJECTIVE_FILE=deploy/development-harness/creditcheck-objective.json
 curl --fail --silent --show-error http://127.0.0.1:18081/health/ready
 ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
   python3 scripts/validate_local_execution.py --live-model \
@@ -574,6 +652,37 @@ result: the same generated test failed by assertion on the pinned base and
 passed on the pinned candidate. Label the footage as a replay of a completed
 live run, not a new submission. Use selected, reviewed fields only; do not
 record credential setup, shell history, model payloads, or a database dump.
+
+### Woodstox Inventory Scenario
+
+Use this standalone scenario to verify that ATG can carry an ordinary objective
+and a canned CVE reference through admission, generation, review, and execution.
+The oracle is a single-revision test of Woodstox runtime dependency metadata,
+not a vulnerability reproduction or a base/candidate comparison. A pass does
+not establish affectedness, exploitability, or remediation.
+
+Follow [Standalone ATG Demo With Admission](#standalone-atg-demo-with-admission)
+for setup and admission identity. Before starting the service, set
+`ATG_SMOKE_PROFILE=workers/java17-maven/profile-unit-online.json` instead of the
+CreditCheck pair. In the submission terminal, use the same profile and replace
+the CreditCheck submission with:
+
+```bash
+: "${ATG_LIVE_DIR:?Set the private directory printed in step 1}"
+ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
+  python3 scripts/validate_local_execution.py --live-model \
+    --url http://127.0.0.1:18081 --profile workers/java17-maven/profile-unit-online.json \
+    --canonical-objective deploy/development-harness/woodstox-inventory-objective.json \
+    --context-input deploy/development-harness/woodstox-inventory-context.json \
+    --require-review-mode manual \
+    --output "$ATG_LIVE_DIR/woodstox-inventory-summary.json"
+```
+
+Retain the first outcome even if it fails. In addition to the verifier result,
+review the accepted test against the objective: it must read actual dependency
+metadata, not simply assert a hard-coded value. Use manual review for an
+explicit human check before execution. This scenario does not use or change the
+separate [canned CVE artifact-input pair](#standalone-local-execution).
 
 ### Live Differential Execution
 
@@ -684,11 +793,24 @@ inspect it before sharing, and never archive the model key or control token.
 Do not retain raw provider reasoning or introduce unredacted SDK logging.
 
 After collecting HTTP evidence, stop the foreground control service with Ctrl-C.
-From the terminal containing `ATG_LIVE_DB` and `ATG_LIVE_DIR`, export database state
-**before** removing its disposable container:
+From the repository root in the terminal containing `ATG_LIVE_DB` and
+`ATG_LIVE_DIR`, set `ATG_RUN_ID` to the ID printed by the client and
+`ATG_SCENARIO` to a short label such as `creditcheck` or `woodstox-inventory`.
+Save the database before removing its container, then move the evidence to
+`results/<scenario>/<run-id>/`. If a stack was reused across attempts, retain
+all of its evidence together under the final run ID.
 
 ```bash
 set -euo pipefail
+set +x
+umask 077
+: "${ATG_RUN_ID:?Set the run ID printed by the client}"
+: "${ATG_SCENARIO:?Set the scenario label}"
+[[ "$ATG_RUN_ID" =~ ^testgen-run-[0-9a-f]{32}$ ]]
+[[ "$ATG_SCENARIO" =~ ^[a-z0-9][a-z0-9-]*$ ]]
+result_dir="results/$ATG_SCENARIO/$ATG_RUN_ID"
+git check-ignore -q -- "$result_dir"
+test ! -e "$result_dir"
 podman image inspect --format '{{.Id}}' localhost/atg-java17-maven-v3:local \
   > "$ATG_LIVE_DIR/maven-image-id.txt"
 podman image inspect --format '{{.Id}}' localhost/atg-generation-pydantic-v8:local \
@@ -700,15 +822,29 @@ podman cp "$ATG_LIVE_DB:/tmp/atg-run-state.sql" "$ATG_LIVE_DIR/database.sql"
 # Stop here and fix retention if any command above fails.
 podman stop "$ATG_LIVE_DB"
 rm -f "$ATG_LIVE_DIR/model-key" "$ATG_LIVE_DIR/control-token"
+unset ATG_DEVELOPMENT_BEARER_TOKEN ATG_GENERATION_CREDENTIAL_FILE
+```
+
+Review the remaining files for credentials before moving them. If setup stopped
+before a run ID was issued, skip this retention sequence: stop any database
+container you started, remove the `model-key` and `control-token` files from
+the temporary run directory, and clear any exported bearer token.
+
+```bash
+mkdir -p "results/$ATG_SCENARIO"
+mv "$ATG_LIVE_DIR" "$result_dir"
+unset ATG_LIVE_DIR ATG_LIVE_DB
+printf 'Results: %s\n' "$result_dir"
 ```
 
 These image-ID commands assume tags have not been rebuilt since startup. The
 dispatch bindings and operation evidence are authoritative for the actual run;
 do not substitute a newer image when restoring or investigating it. The diff
 does not contain untracked source files; record any such build inputs separately
-after checking for secrets. Keep evidence on storage appropriate to its retention
-needs; an OS temporary directory is not durable archival storage. Do not archive
-the entire private directory without first excluding credentials.
+after checking for secrets. Clear any bearer token exported in other terminals.
+Git ignore rules prevent ordinary staging, not disclosure: don't force-add or
+share unreviewed results, which can contain source, model outputs, and database
+state. Keep evidence on storage appropriate for its retention needs.
 
 | Observation | Meaning and Next Step |
 | --- | --- |
