@@ -43,3 +43,54 @@ The [development demo](deploy/development-harness/README.md#development-demo-inp
 can use a pinned application profile and a reviewed objective, with an optional
 canned scenario or CVE reference as context. VPE/VEX is a separate input
 integration, not a prerequisite for this demo or driver-neutral lifecycle work.
+
+## ATG Service Flow
+
+![ATG service flow: admission, Analyze, Plan, Code, and Execute. The same generated test fails by assertion on the base and passes on the candidate.](docs/media/atg-demo.gif)
+
+The replay shows a request flowing through the ATG service, from admission
+through Analyze, Plan, Code, and Execute.
+[Run the demo locally](deploy/development-harness/README.md#standalone-atg-demo-with-admission).
+
+```mermaid
+flowchart TD
+    subgraph Admission[Admission]
+        Request[Submit request] --> Admit{Checks pass?}
+    end
+    subgraph Setup[Pre-generation setup]
+        Source[Resolve pinned source] --> Baseline[Run baseline tests]
+    end
+    subgraph Analysis[Analyze]
+        Analyze[Analyze context] --> AnalyzeReview[Review analysis]
+    end
+    subgraph Planning[Plan]
+        Plan[Draft test plan] --> PlanReview[Review plan]
+    end
+    subgraph Coding[Code]
+        Code[Generate tests] --> CodeReview[Review code]
+    end
+    subgraph Execution[Execute]
+        Focused[Run focused tests] -->|Expected results| Verify[Run final verification]
+    end
+
+    Admit -->|No| Blocked[Blocked: no dispatch]
+    Admit -->|Yes| Source
+    Baseline -->|Pass| Analyze
+    Baseline -->|Fail| Failed[Stop and retain evidence]
+    AnalyzeReview -->|Approved| Plan
+    PlanReview -->|Approved| Code
+    CodeReview -->|Approved| Focused
+    Focused -->|Retry allowed| Analyze
+    Focused -->|Cannot retry| Failed
+    Verify -->|Pass| Complete[Complete and retain evidence]
+    Verify -->|Fail| Failed
+```
+
+Analyze, Plan, and Code pause for review. Before Execute, accepted Plan
+feedback returns the run to Plan and requires fresh approval. The controller
+can retry a generation phase once after a retryable protocol validation
+failure; this is separate from starting a new generation attempt after focused
+execution. That loop returns to Analyze with retained failure feedback only
+if the failure is eligible and attempts remain. If dispatched work cannot be
+reconciled, the controller records `outcome_unknown` rather than automatically
+rerunning it.
