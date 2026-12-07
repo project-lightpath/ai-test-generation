@@ -186,8 +186,33 @@ func (s *Store) BeginTestGenerationOperation(ctx context.Context, claim testgenf
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
 		}
 		plan := run.CurrentPlanApproval(len(run.Attempts))
-		if plan == nil || key != testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0) {
+		if plan == nil {
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		base := testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0)
+		if key != base {
+			previous := base
+			authorized := false
+			for retry := 1; retry <= testgenflow.MaxProtocolValidationRetries; retry++ {
+				retryKey := testgenflow.GenerationProtocolRetryKey(base, retry)
+				if key == retryKey {
+					prior, err := scanTestGenerationOperation(tx.QueryRowContext(ctx, testGenerationOperationSelect+` WHERE run_id = $1 AND operation_key = $2`, claim.RunID, previous))
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return testgenflow.Operation{}, false, err
+					}
+					var result struct {
+						Status    string `json:"status"`
+						Retryable bool   `json:"retryable"`
+					}
+					authorized = err == nil && prior.Kind == kind && prior.State == "completed" &&
+						json.Unmarshal(prior.Result, &result) == nil && result.Status == "inconclusive" && result.Retryable
+					break
+				}
+				previous = retryKey
+			}
+			if !authorized {
+				return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+			}
 		}
 	}
 	op, err := scanTestGenerationOperation(tx.QueryRowContext(ctx, testGenerationOperationSelect+` WHERE run_id = $1 AND operation_key = $2`, claim.RunID, key))

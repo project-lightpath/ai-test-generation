@@ -148,10 +148,23 @@ func TestPostgresPlanFeedbackIsJournaledAndReplaysAfterRestart(t *testing.T) {
 	if _, created, err := store.BeginTestGenerationOperation(ctx, *claim, codeKey, "generation:code", run.RequestDigest); err != nil || !created {
 		t.Fatalf("prepare pre-feedback Code created=%t err=%v", created, err)
 	}
+	retryKey := testgenflow.GenerationProtocolRetryKey(codeKey, 1)
+	if _, _, err := store.BeginTestGenerationOperation(ctx, *claim, retryKey, "generation:code", run.RequestDigest); !errors.Is(err, testgenflow.ErrOperationConflict) {
+		t.Fatalf("prepared Code implicitly authorized a retry: %v", err)
+	}
 	if _, err := store.ApplyEvent(ctx, run.RunID, event); !errors.Is(err, testgenflow.ErrInvalidTransition) {
 		t.Fatalf("Plan feedback raced an unresolved Code operation: %v", err)
 	}
-	if err := store.FinishTestGenerationOperation(ctx, *claim, codeKey, "completed", json.RawMessage(`null`), ""); err != nil {
+	if err := store.FinishTestGenerationOperation(ctx, *claim, codeKey, "completed", json.RawMessage(`{"status":"inconclusive","retryable":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := store.BeginTestGenerationOperation(ctx, *claim, retryKey, "generation:code", run.RequestDigest); err != nil || !created {
+		t.Fatalf("retained validation failure did not authorize the bounded retry: created=%t err=%v", created, err)
+	}
+	if _, _, err := store.BeginTestGenerationOperation(ctx, *claim, testgenflow.GenerationProtocolRetryKey(codeKey, testgenflow.MaxProtocolValidationRetries+1), "generation:code", run.RequestDigest); !errors.Is(err, testgenflow.ErrOperationConflict) {
+		t.Fatalf("Code retry exceeded its configured bound: %v", err)
+	}
+	if err := store.FinishTestGenerationOperation(ctx, *claim, retryKey, "completed", json.RawMessage(`{"status":"completed"}`), ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.ReleaseTestGenerationClaim(ctx, *claim); err != nil {

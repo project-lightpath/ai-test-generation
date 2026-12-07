@@ -338,8 +338,8 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 			result = agentworker.StageResult{}
 			stageWork := baseStageWork
 			if validationRetry > 0 {
-				stageWork.IdempotencyKey = fmt.Sprintf("%s:protocol-retry:%d", baseStageWork.IdempotencyKey, validationRetry)
-				stageWork.RepairFeedback = appendProtocolFeedback(work.RepairFeedback, validationFeedback)
+				stageWork.IdempotencyKey = testgenflow.GenerationProtocolRetryKey(baseStageWork.IdempotencyKey, validationRetry)
+				stageWork.RepairFeedback = appendProtocolFeedback(baseStageWork.RepairFeedback, validationFeedback)
 			}
 			stagePlanRef := planRef
 			if phase == "plan" && len(run.PlanFeedback) > 0 {

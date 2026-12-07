@@ -3,6 +3,7 @@ package testgenflow
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -45,4 +46,8 @@ func GenerationCodeOperationKey(runID string, attempt int, planCheckpointID stri
 		key += ":plan:" + strings.TrimPrefix(planCheckpointID, "sha256:")
 	}
 	return key
+}
+
+func GenerationProtocolRetryKey(base string, retry int) string {
+	return base + ":protocol-retry:" + strconv.Itoa(retry)
 }
