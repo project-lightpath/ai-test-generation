@@ -3,6 +3,7 @@ import importlib.metadata
 import io
 import json
 import logging
+import os
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,9 @@ HAS_PINNED_SDK = (
     and importlib.util.find_spec("openai") is not None
     and importlib.util.find_spec("httpx2") is not None
 )
+
+if os.environ.get("ATG_TEST_REQUIRE_PINNED_SDK") == "1" and not HAS_PINNED_SDK:
+    raise RuntimeError("The generation image must contain the pinned Pydantic SDK and its transports")
 
 
 @unittest.skipUnless(HAS_PINNED_SDK, "Pydantic AI optional dependencies are not installed")

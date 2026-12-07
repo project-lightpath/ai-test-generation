@@ -463,6 +463,20 @@ before stopping the database. A summary is not a replacement for retained
 reports, tasks, operation receipts, or run state. The retention step removes
 temporary credentials before moving the evidence into Git-ignored `results/`.
 
+### Credential-Free Generation CI
+
+The `generation-e2e` PR job starts a disposable HTTPS model fixture and uses
+the real Go controller, PostgreSQL, and both worker images. It checks retained
+readiness and admission, all three automatic approvals, and execution of the
+exact accepted JUnit test. The fixture uses synthetic credentials and does not
+contact a model provider. The pinned application and its Maven dependencies
+still require network access. This complements the artifact-input E2E and is
+not evidence of live model behavior.
+
+To run the same check locally, build the controller and both default-tagged
+worker images as above, then run `python3 -B -m tests.component.run_generation_e2e`
+from the repository root. Results are retained under `results/ci-generation/`.
+
 ### Standalone ATG Demo With Admission
 
 Use this lane as the first FLPATH-5173 end-to-end gate, before integrating

@@ -14,7 +14,8 @@ import build_findings as findings  # noqa: E402
 class FindingsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self.temporary.name)
+        # macOS temp paths can start with /var, a symlink to /private/var.
+        self.root = pathlib.Path(self.temporary.name).resolve()
 
     def tearDown(self):
         self.temporary.cleanup()

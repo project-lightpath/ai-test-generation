@@ -7,6 +7,7 @@ on:
       - ".github/workflows/**"
       - "contracts/**"
       - "docs/**"
+      - "deploy/**"
       - "scripts/**"
       - "experiments/**"
       - "tests/**"
@@ -16,6 +17,7 @@ on:
     paths:
       - ".github/workflows/**"
       - "contracts/**"
+      - "deploy/**"
       - "scripts/**"
       - "experiments/**"
       - "tests/**"
@@ -42,6 +44,7 @@ jobs:
         run: |
           python -m unittest discover -s tests/component -p 'test_local_execution_validation.py' -v
           python -m unittest discover -s tests/component -p 'test_deploy_test_atg.py' -v
+          python -m unittest discover -s tests/component -p 'test_fake_generation_model.py' -v
           python -m unittest discover -s tests -p 'test_validate_local_quality.py' -v
       - name: Run contract tests
         env:
