@@ -457,6 +457,119 @@ before stopping the database. A summary is not a replacement for retained
 reports, tasks, operation receipts, or run state. Remove only credentials and
 resources created for this run; keep the private evidence directory.
 
+### Standalone ATG Demo With Admission
+
+Use this lane as the first FLPATH-5173 end-to-end gate, before integrating
+with SSC/Tekton or another demo host. Reuse the existing demo target profile
+and reviewed scenario. The Go control service, PostgreSQL, artifact store,
+and containers run locally; the generation worker calls only the approved
+model endpoint. Profile-approved source and dependency fetches may still
+need network access. No Python reference controller or VPE/VEX is required.
+
+Complete the image builds, probes, and disposable setup in step 1 above. Then
+select the CreditCheck profile and configure admission in the service terminal
+before starting step 2. If using a different supported target, substitute its
+profile and reviewed objective together.
+
+```bash
+export ATG_SMOKE_PROFILE=workers/java17-maven/profile-quality-credit-check-online.json
+export ATG_LOCAL_ADMISSION_REQUESTER_ID=local-demo-service
+export ATG_LOCAL_ADMISSION_TENANT_ID=local-demo
+export ATG_LOCAL_ADMISSION_AUTHORIZATION_REF=local-development-validation
+```
+
+Start the service with the rest of step 2. In a second terminal, set `ATG_LIVE_DIR`
+to the private directory printed in step 1 and run the following **instead of**
+the step 3 command. It uses the same profile and objective as the verified
+CreditCheck run. The endpoint and model still need operator approval; setup
+and credential entry should stay off camera.
+
+```bash
+: "${ATG_LIVE_DIR:?Set the private directory printed in step 1}"
+ATG_DEMO_PROFILE=workers/java17-maven/profile-quality-credit-check-online.json
+ATG_DEMO_OBJECTIVE_FILE="$ATG_LIVE_DIR/creditcheck-objective.json"
+cat > "$ATG_DEMO_OBJECTIVE_FILE" <<'JSON'
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "demo-credit-check-query-encoding",
+  "statement": "Add exactly one new standalone JUnit 5 test class named CreditCheckQueryEncodingDemoTest in the service test package, with only one test method named encodesCustomerQueryBeforeCallingBureau for CreditCheckService#performCreditCheck. The new file must not match any existing path. Do not edit or replace an existing file. Use customer Grace Hopper and grace@example.com; assert both values are URL encoded in the bureau query. Use existing tests as the style guide. Do not change production code, dependencies, or any other test. The Plan must explicitly predict this test fails on the pinned base and passes on the pinned candidate, and name the exact new test class and method.",
+  "kind": "regression",
+  "priority": "medium",
+  "acceptance": ["The same accepted test fails by assertion on the pinned base and passes on the pinned candidate."],
+  "evidence_refs": []
+}
+JSON
+curl --fail --silent --show-error http://127.0.0.1:18081/health/ready
+ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
+  python3 scripts/validate_local_execution.py --live-model \
+    --url http://127.0.0.1:18081 --profile "$ATG_DEMO_PROFILE" \
+    --canonical-objective "$ATG_DEMO_OBJECTIVE_FILE" \
+    --output "$ATG_LIVE_DIR/admission-demo-summary.json"
+```
+
+For other scenarios, use the [supported objective shape](../../services/control/README.md#local-canonical-admission)
+and include any per-subject expected outcomes in `statement`, which is passed
+to the worker. An optional canned scenario label in `--context-input` does not
+authorize work.
+
+A pass requires admitted status, the same retained admission through
+completion, and the generation, review, and execution evidence described
+above. To resume observation, pass `--run-id` and the same
+`--canonical-objective`, omit `--context-input`, and use a fresh output file.
+Retain the submitted objective, any context file, and the admission documents
+alongside the normal evidence. Use the model-free Go admission tests for the
+blocked case. Historical live execution runs that did not exercise this
+admission path do not count as a pass. Follow step 4 above to retain evidence
+before stopping the service and disposable database.
+
+**Read the progress output.** `status` and `stage` tell you where the run is.
+`revision` identifies the durable version of that run's state. It is not a
+progress percentage, a model-call count, a Git commit, or a Plan revision
+(which identifies a version of the Plan under review). Polling shows snapshots
+and may skip revisions even though the journal retains every transition.
+
+In the verified CreditCheck example, revision 1 recorded admission, 2 resolved
+source, 3 completed baseline, and 4 started generation. Revisions 5-10 recorded
+the three checkpoints and their decisions (two revisions per gate). Revision
+11 completed generation, 12 completed focused tests, 13 completed final
+verification, and 14 published the patch-only result. These numbers describe
+one run, not a pass criterion. Look for `completed` / `done` and a passing
+verifier: the same accepted test fails by assertion on the pinned base and
+passes on the pinned candidate.
+
+**Run with human review.** In step 2, set
+`ATG_GENERATION_REVIEW_GATE_MODE=manual` instead of `automatic`, and configure
+the reviewer identity, role, and authorization reference for the authorized
+human reviewer rather than using the example's automatic reviewer attribution.
+
+1. Run `scripts/validate_local_execution.py` with the standalone demo command
+   above. It submits the run, prints its ID, and waits for completion. It does
+   not prompt for or submit reviews.
+2. When it reports `waiting_review`, copy the run ID and leave the script
+   watching. In a separate terminal, use the development bearer token to fetch
+   `GET /test-generation-runs/{runID}` and inspect the checkpoint's artifact.
+   Submit the [review API request](#generation-verification-gates) against that
+   exact run revision, checkpoint, and artifact. Repeat for each review gate.
+3. If the verification script times out while awaiting input, resume with
+   `--run-id`, the same profile and `--canonical-objective`, and a fresh
+   `--output` path. The timeout does not cancel the run or require a new one.
+
+Before Execute, use [`return_to_plan`](../../services/control/README.md#reviews-and-artifacts)
+to give feedback on the current approved Plan. Its successor needs fresh
+approval. Run revisions let you add human input without editing stored state
+or interrupting a worker. If the service rejects a stale review, fetch and
+review the current state again rather than resubmitting with only a bumped
+revision.
+
+**Record a walkthrough without a new model call.** Use macOS screen recording
+(`Shift-Command-5`) or OBS to capture one terminal. Show the submitted objective,
+then the saved run timeline and reviewed summary. Finish with the differential
+result: the same generated test failed by assertion on the pinned base and
+passed on the pinned candidate. Label the footage as a replay of a completed
+live run, not a new submission. Use selected, reviewed fields only; do not
+record credential setup, shell history, model payloads, or a database dump.
+
 ### Live Differential Execution
 
 The workflow is profile-driven. Select a supported execution profile and a
@@ -647,10 +760,12 @@ supplies the exact observed revision and artifact, for example:
 }
 ```
 
-The revision is illustrative, not a fixed sequence. Reviewer identity, role and
-authorization reference are configured server-side. Code approval additionally
-supplies independently confirmed `expected_test_ids`; neither suggested IDs nor
-a model's approval claim authorizes execution. No SCM publication is enabled.
+`expected_revision` is the observed run revision, not a fixed sequence or the
+Plan revision. Re-read the current checkpoint if it conflicts. Reviewer identity,
+role, and authorization reference are configured server-side. Code approval
+additionally supplies independently confirmed `expected_test_ids`; neither
+suggested IDs nor a model's approval claim authorizes execution. No SCM
+publication is enabled.
 
 One generation recipe serves both local and eventual Tekton use. It has no
 default Python base; the local Pydantic build used the digest-pinned official

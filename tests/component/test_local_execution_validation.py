@@ -218,6 +218,20 @@ class LocalExecutionValidationTests(unittest.TestCase):
         result = MODULE.verify_result(FixtureClient(), run, None, profile)
         self.assertEqual(result["mode"], "model_generation_patch_only")
         self.assertEqual(result["test_counts"], {"package": 1, "focused_tests": 1, "verify": 2})
+        code_op = next(op for op in manifest["operations"] if op["kind"] == "generation:code")
+        code_op["key"] = "code-key:protocol-retry:1"
+        manifest["operations"].append({"key": "code-key", "kind": "generation:code", "state": "completed",
+                                       "result": {"status": "inconclusive", "retryable": True, "artifact_ref": "code-failure"}})
+        artifacts["code-failure"] = b'{"phase":"code","status":"inconclusive"}'
+        manifest["worker_evidence"].append("code-failure")
+        artifacts["manifest"] = json.dumps(manifest).encode()
+        self.assertEqual(MODULE.verify_result(FixtureClient(), run, None, profile)["result_artifact_ref"], run["result_artifact_ref"])
+        code_op["key"] = "wrong-key:protocol-retry:1"
+        artifacts["manifest"] = json.dumps(manifest).encode()
+        with self.assertRaisesRegex(ValueError, "protocol retry does not bind"):
+            MODULE.verify_result(FixtureClient(), run, None, profile)
+        code_op["key"] = "code-key:protocol-retry:1"
+        artifacts["manifest"] = json.dumps(manifest).encode()
 
         pair_profile = {**profile, "execution_pair": {"base_commit": source_commit, "candidate_commit": "b" * 40}}
         artifacts["plan-result"] = json.dumps({"phase": "plan", "status": "completed", "result_ref": "plan-output"}).encode()
@@ -281,6 +295,81 @@ class LocalExecutionValidationTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "context input exceeds"):
                 MODULE.main()
             client.json.assert_not_called()
+
+    def test_standalone_live_smoke_submits_and_verifies_retained_admission(self):
+        profile_path = ROOT / "workers/java17-maven/profile-unit-online.json"
+        profile = json.loads(profile_path.read_bytes())
+        objective = {"contract": "atg.objective", "version": "1.0", "objective_id": "demo-display",
+                     "statement": "Verify ordinary account display formatting.", "kind": "behavior",
+                     "priority": "medium", "acceptance": ["The display matches the documented format."],
+                     "evidence_refs": []}
+        source = {"kind": "operator-submission", "id": "source", "digest": "sha256:" + "a" * 64}
+        repository = {"kind": "git-repository", "id": profile["repository_url"], "version": profile["commit"]}
+        environment = {"id": profile["id"], "version": profile["version"], "digest": "sha256:" + "b" * 64}
+        principal = {"requested_by": "operator", "tenant_id": "demo", "authorization_ref": "test-policy"}
+        capabilities = ["local-test-generation"]
+        context = {"scenario_label": "local-display"}
+        submitted = {"contract": "atg.request", "version": "1.0", "request_id": "request-run", "run_id": "run",
+                     "source": {"identity": source, "content_digest": source["digest"]},
+                     "repository": repository, "environment": environment, "objective_ids": ["demo-display"],
+                     "requested_capabilities": capabilities, **principal}
+        decision = {"contract": "atg.run_admission", "version": "1.0", "status": "admitted", "run_id": "run",
+                    "request_id": "request-run", "admission_id": "admission-run", "request_digest": "sha256:" + "c" * 64,
+                    "admitted_capabilities": capabilities, "limitations": [{"code": "no-vpe-policy"}],
+                    "checks": [{"required_check": True, "status": "pass"}],
+                    "identities": {"source": source, "repository": repository, "environment": environment,
+                                   "tenant": {"id": "demo"}, "authorization": {"id": "test-policy"}}}
+        admission = {"request": submitted, "result": decision, "objective": objective}
+        run = {"run_id": "run", "request": {"repository_url": profile["repository_url"], "revision": profile["commit"],
+               "profile_digest": environment["digest"], "generation": {"objective": objective["statement"],
+               "context_input": context}, "admission": {"principal": principal}}, "admission": admission}
+        completed = {**run, "status": "completed", "stage": "done", "revision": 12}
+
+        with TemporaryDirectory() as directory:
+            objective_path = Path(directory) / "objective.json"
+            context_path = Path(directory) / "context.json"
+            output_path = Path(directory) / "summary.json"
+            objective_path.write_text(json.dumps(objective), encoding="utf-8")
+            context_path.write_text(json.dumps(context), encoding="utf-8")
+            args = ["validate_local_execution.py", "--live-model", "--canonical-objective", str(objective_path),
+                    "--profile", str(profile_path)]
+            submit_args = [*args, "--context-input", str(context_path)]
+            client = Mock()
+            client.json.side_effect = [{"status": "ready"}, {"run": run}, {"run": completed}]
+            with patch.object(MODULE, "Client", return_value=client), \
+                    patch.object(MODULE, "verify_result", return_value={"status": "completed"}) as verify, \
+                    patch("sys.argv", [*submit_args, "--output", str(output_path)]), redirect_stdout(io.StringIO()):
+                self.assertEqual(MODULE.main(), 0)
+                verify.assert_called_once_with(client, completed, None, profile)
+            path, body, key = client.json.call_args_list[1].args
+            self.assertEqual(path, "/test-generation-runs")
+            self.assertTrue(key.startswith("local-validation:"))
+            self.assertEqual(json.loads(body), {"canonical_objective": objective, "requested_capabilities": capabilities,
+                                                "context_input": context})
+            self.assertEqual(json.loads(output_path.read_bytes())["admission"], admission)
+
+            changed = {**admission, "result": {**decision, "admission_id": "different-admission"}}
+            denied = {**admission, "result": {**decision, "status": "blocked"}, "terminal": {"status": "blocked"}}
+            for responses, message in (
+                ([{"status": "ready"}, {"run": {**run, "admission": None}}], "no retained canonical admission"),
+                ([{"status": "ready"}, {"run": {**run, "admission": denied}}], "did not authorize this run: blocked"),
+                ([{"status": "ready"}, {"run": run}, {"run": {**completed, "admission": changed}}], "admission changed"),
+            ):
+                with self.subTest(message=message):
+                    client.json.side_effect = responses
+                    with patch.object(MODULE, "Client", return_value=client), \
+                            patch.object(MODULE, "verify_result") as verify, patch("sys.argv", submit_args), \
+                            redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, message):
+                        MODULE.main()
+                    verify.assert_not_called()
+
+            client.reset_mock()
+            client.json.side_effect = [{"run": completed}]
+            with patch.object(MODULE, "Client", return_value=client), \
+                    patch.object(MODULE, "verify_result", return_value={"status": "completed"}), \
+                    patch("sys.argv", [*args, "--run-id", "run"]), redirect_stdout(io.StringIO()):
+                self.assertEqual(MODULE.main(), 0)
+            client.json.assert_called_once_with("/test-generation-runs/run")
 
 
 if __name__ == "__main__":

@@ -95,6 +95,29 @@ The separately configured admission mode proves the canonical binding with a
 non-VPE fixture at the same run boundary. Do not invent a VPE identity or infer
 policy or applicability from a CVE reference.
 
+Before SSC/Tekton or any other demo integration, pass the
+[standalone local ATG demo](../../deploy/development-harness/README.md#standalone-atg-demo-with-admission)
+with the existing target and reviewed scenario. A fresh run must exercise
+admission, Analyze, Plan, Code, and Execute through Go with a real, explicitly
+approved model call and retained evidence. Keep the denied path model-free.
+The active Python generation worker is not the reference controller being
+retired. The demo does not replace the per-capability retirement checks below.
+
+On 2026-12-07 the standalone Go service completed the existing Spring Boot
+CreditCheck differential scenario with EnMaaS DeepSeek. Run
+`testgen-run-27cc65760caf35a213065a6383afa4f6` retained non-VPE admission and
+attributed automatic Analyze, Plan, and Code approvals. Baseline passed all
+seven tests on the base. The same generated test failed by assertion on base
+and passed on candidate; final verification ran eight tests on each subject.
+The smoke client verified 39 digest-bound artifacts on read-only observation
+after correcting its baseline receipt check. No SSC/Tekton integration, human
+review, or canonical quality decision is claimed by this run.
+
+A fresh follow-up from the root README's instructions passed on its first
+submission as `testgen-run-c1f45476599abcd434a841725ec80cad`. The documented
+command verified the same differential outcomes and 39 digest-bound artifacts
+without changing the profile, objective, or verifier for the follow-up.
+
 Plan feedback now revises the existing run through its event/revision/checkpoint
 authority during generation. It binds to the reviewed Plan artifact and creates
 a fresh review for the successor; it does not create a parallel Plan lifecycle

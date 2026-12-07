@@ -19,6 +19,8 @@ import xml.etree.ElementTree as ET
 
 MAX_ARTIFACT_BYTES = 40 * 1024 * 1024
 MAX_CONTEXT_BYTES = 64 * 1024
+MAX_OBJECTIVE_BYTES = 32 * 1024
+MAX_RUN_REQUEST_BYTES = 80 * 1024
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 REVIEW_PHASES = {"analysis": "analyze", "plan": "plan", "code": "code"}
 
@@ -157,6 +159,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     require(baseline and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
     counts, worker_ids, images = {}, {}, set()
     model_refs = {}
+    protocol_retries = {}
     materialized = False
     pair = profile.get("execution_pair")
     oracle = approved_test_oracle(client, manifest, reviews, supplied["expected_test_ids"]) if live and pair else {}
@@ -171,6 +174,11 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
                         and result["PatchDigest"] == manifest["patch_digest"], "materialized result does not match published artifacts")
                 materialized = True
             else:
+                if result["status"] == "inconclusive" and result.get("retryable") is True:
+                    require(phase not in protocol_retries and phase in REVIEW_PHASES.values(),
+                            "unexpected extra model protocol failure")
+                    protocol_retries[phase] = (op["key"], result["artifact_ref"])
+                    continue
                 require(phase not in model_refs and result["status"] == "completed", "duplicate or unsuccessful model operation")
                 model_refs[phase] = result["artifact_ref"]
         if not op["kind"].startswith(("execution:", "maven:")):
@@ -181,7 +189,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
         phase = op["kind"].split(":", 1)[1]
         expected = {"package": baseline, "focused_tests": candidate, "verify": baseline | candidate}[phase]
         require(phase not in counts, "duplicate phase evidence")
-        if pair:
+        if pair and phase != "package":
             require("subjects" in evidence and evidence["phase"] == phase and evidence["run_id"] == run["run_id"]
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "pair worker provenance mismatch")
             subjects, phase_workers = {}, {}
@@ -200,7 +208,9 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
             require(set(subjects) == {"base", "candidate"}, "pair evidence must contain both subjects")
             counts[phase], worker_ids[phase] = {role: len(expected) for role in subjects}, phase_workers
         else:
-            require("subjects" not in evidence and evidence["phase"] == phase and evidence["source_commit"] == profile["commit"]
+            # The baseline package operation runs on the source checkout only.
+            expected_commit = pair["base_commit"] if pair else profile["commit"]
+            require("subjects" not in evidence and evidence["phase"] == phase and evidence["source_commit"] == expected_commit
                     and evidence["profile_digest"] == run["request"]["profile_digest"], "worker provenance mismatch")
             verify_reports(client, evidence, expected)
             counts[phase], worker_ids[phase] = len(expected), evidence["worker_id"]
@@ -211,8 +221,19 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
         require(all(review["artifact_ref"] == model_refs[REVIEW_PHASES[review["stage"]]] for review in reviews),
                 "reviewed artifacts do not match generation results")
         require(set(model_refs.values()).issubset(manifest["worker_evidence"]), "model stage evidence is missing from result")
+        for phase, (prior_key, ref) in protocol_retries.items():
+            require(ref in manifest["worker_evidence"] and any(
+                op.get("key") == prior_key + ":protocol-retry:1" and op["kind"] == "generation:" + phase
+                and op["result"]["artifact_ref"] == model_refs[phase] for op in manifest["operations"]),
+                "model protocol retry does not bind the retained failure and accepted result")
+            failure = json.loads(client.artifact(ref))
+            require(failure["phase"] == phase and failure["status"] == "inconclusive",
+                    "model protocol failure evidence does not match its operation")
     source_seen = False
+    retry_refs = {ref for _, ref in protocol_retries.values()}
     for ref in manifest["worker_evidence"]:
+        if ref in retry_refs:
+            continue
         evidence = json.loads(client.artifact(ref))
         if ref in model_refs.values():
             require(model_refs.get(evidence["phase"]) == ref and evidence["status"] == "completed",
@@ -234,7 +255,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
 
 
 def approved_test_oracle(client: Client, manifest: dict, reviews: list[dict], expected_ids: list[str]) -> dict[str, dict[str, str]]:
-    plan_ops = [op for op in manifest["operations"] if op["kind"] == "generation:plan"]
+    plan_ops = [op for op in manifest["operations"] if op["kind"] == "generation:plan"
+                and op["state"] == "completed" and op["result"]["status"] == "completed"]
     require(len(plan_ops) == 1 and plan_ops[0]["state"] == "completed", "missing accepted Plan operation")
     evidence_ref = plan_ops[0]["result"]["artifact_ref"]
     accepted_attempt = manifest.get("accepted_attempt")
@@ -280,6 +302,55 @@ def verify_cancellation(client: Client, run: dict, profile: dict) -> dict:
             "partial_evidence_refs": partial, "verified_artifacts": len(client.cache)}
 
 
+def verify_admission(run: dict, profile: dict, objective: dict) -> dict:
+    admission = run.get("admission")
+    require(isinstance(admission, dict), "run has no retained canonical admission")
+    submitted, decision = admission["request"], admission["result"]
+    require(decision["status"] == "admitted" and "terminal" not in admission,
+            "canonical admission did not authorize this run: " + decision["status"])
+    require(admission["objective"] == objective and submitted["objective_ids"] == [objective["objective_id"]]
+            and run["request"]["generation"]["objective"] == objective["statement"],
+            "canonical admission does not bind the reviewed objective")
+    require(submitted["contract"] == "atg.request" and decision["contract"] == "atg.run_admission"
+            and submitted["version"] == decision["version"] == "1.0"
+            and decision["run_id"] == submitted["run_id"] == run["run_id"]
+            and submitted["request_id"] == decision["request_id"]
+            and decision["admission_id"]
+            and DIGEST.fullmatch(decision["request_digest"]) is not None,
+            "canonical admission does not bind this request and run")
+    repo_url = profile["repository_url"]
+    repo_id = repo_url if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", repo_url) else (
+        "sha256:" + hashlib.sha256(repo_url.encode()).hexdigest())
+    require(submitted["repository"] == {"kind": "git-repository", "id": repo_id, "version": profile["commit"]}
+            and run["request"]["repository_url"] == repo_url
+            and run["request"]["revision"] == profile["commit"]
+            and submitted["environment"]["digest"] == run["request"]["profile_digest"]
+            and submitted["environment"]["id"] == profile["id"]
+            and submitted["environment"]["version"] == profile["version"],
+            "canonical admission does not bind the expected repository and profile")
+    source = submitted["source"]
+    identities = decision["identities"]
+    require(source["identity"]["kind"] == "operator-submission"
+            and DIGEST.fullmatch(source["content_digest"]) is not None
+            and source["content_digest"] == source["identity"]["digest"]
+            and identities["source"] == source["identity"]
+            and identities["repository"] == submitted["repository"]
+            and identities["environment"] == submitted["environment"],
+            "canonical admission does not bind source and target provenance")
+    principal = run["request"]["admission"]["principal"]
+    require(all(submitted[field] and principal[field] == submitted[field]
+                for field in ("requested_by", "tenant_id", "authorization_ref"))
+            and identities["tenant"]["id"] == submitted["tenant_id"]
+            and identities["authorization"]["id"] == submitted["authorization_ref"]
+            and submitted["requested_capabilities"] == decision["admitted_capabilities"] == ["local-test-generation"]
+            and any(item["code"] == "no-vpe-policy" for item in decision["limitations"]),
+            "canonical admission lacks local attribution, capability, or no-VPE limitation")
+    required = [check for check in decision["checks"] if check["required_check"]]
+    require(required and all(check["status"] == "pass" for check in required),
+            "canonical admission has missing or unsuccessful required checks")
+    return admission
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:18080")
@@ -287,7 +358,10 @@ def main() -> int:
     parser.add_argument("--profile", type=Path, default=Path("workers/java17-maven/profile.json"))
     parser.add_argument("--run-id", help="observe an existing run instead of submitting another")
     parser.add_argument("--live-model", action="store_true", help="validate model generation through the control service")
-    parser.add_argument("--objective", default="Add one small deterministic Java unit test for ordinary account domain behavior, such as formatting or a normal value boundary. Follow existing test conventions. Do not test security vulnerabilities, XML parser behavior, or resource exhaustion. No production or dependency changes.")
+    objective_group = parser.add_mutually_exclusive_group()
+    objective_group.add_argument("--objective", default="Add one small deterministic Java unit test for ordinary account domain behavior, such as formatting or a normal value boundary. Follow existing test conventions. Do not test security vulnerabilities, XML parser behavior, or resource exhaustion. No production or dependency changes.")
+    objective_group.add_argument("--canonical-objective", type=Path,
+                                 help="reviewed atg.objective JSON for submitting or observing a live admission run")
     parser.add_argument("--context-input", type=Path, help="optional JSON context file for a new live-model run")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--output", type=Path, help="write verified summary to a new file")
@@ -297,24 +371,36 @@ def main() -> int:
     require(1 <= args.timeout_seconds <= 3600, "timeout must be between 1 and 3600 seconds")
     require(not args.context_input or (args.live_model and not args.run_id),
             "--context-input requires a new --live-model submission")
+    require(not args.canonical_objective or args.live_model, "--canonical-objective requires --live-model")
+    canonical = None
+    if args.canonical_objective:
+        with args.canonical_objective.open("rb") as objective_file:
+            raw = objective_file.read(MAX_OBJECTIVE_BYTES + 1)
+        require(len(raw) <= MAX_OBJECTIVE_BYTES, "canonical objective exceeds 32 KiB")
+        canonical = json.loads(raw.decode("utf-8"))
+        require(isinstance(canonical, dict) and canonical.get("contract") == "atg.objective"
+                and canonical.get("version") == "1.0", "expected an atg.objective v1.0 object")
     client = Client(args.url, os.environ.get("ATG_DEVELOPMENT_BEARER_TOKEN", ""))
     require(not (args.live_model and args.cancel_after_baseline_start), "live model mode checks successful completion, not cancellation")
     supplied_raw = b"null" if args.live_model else args.artifact.read_bytes()
     profile_raw = args.profile.read_bytes()
     require(len(supplied_raw) <= 1_048_576 and len(profile_raw) <= 131072, "fixture input exceeds limit")
     supplied, profile = json.loads(supplied_raw), json.loads(profile_raw)
+    initial_admission = None
     if args.run_id:
         require(re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", args.run_id) is not None, "invalid run ID")
         run_id = args.run_id
     else:
         if args.live_model:
-            payload = {"objective": args.objective}
+            payload = ({"canonical_objective": canonical, "requested_capabilities": ["local-test-generation"]}
+                       if canonical is not None else {"objective": args.objective})
             if args.context_input:
                 with args.context_input.open("rb") as context_file:
                     context_bytes = context_file.read(MAX_CONTEXT_BYTES + 1)
                 require(len(context_bytes) <= MAX_CONTEXT_BYTES, "context input exceeds 64 KiB")
                 payload["context_input"] = json.loads(context_bytes.decode("utf-8"))
             body = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+            require(len(body) <= MAX_RUN_REQUEST_BYTES, "live run request exceeds 80 KiB")
             ready = client.json("/health/ready")
             require(ready.get("status") == "ready",
                     "test generation service is not ready")
@@ -325,6 +411,11 @@ def main() -> int:
                               body,
                               "local-validation:" + uuid.uuid4().hex)
         run_id = created["run"]["run_id"]
+        if canonical is not None:
+            print(json.dumps({"run_id": run_id, "action": "verify_admission"}), flush=True)
+            initial_admission = verify_admission(created["run"], profile, canonical)
+            require(created["run"]["request"]["generation"].get("context_input") == payload.get("context_input"),
+                    "canonical admission did not retain the submitted context")
     print(json.dumps({"run_id": run_id, "action": "observe_live_model" if args.live_model else "observe_execution_only"}), flush=True)
     deadline, previous = time.monotonic() + args.timeout_seconds, None
     cancel_at, cancel_sent = None, False
@@ -351,15 +442,21 @@ def main() -> int:
                 cancel_sent = True
         expected_terminal = "cancelled" if args.cancel_after_baseline_start else "completed"
         if run["status"] == expected_terminal:
+            if canonical is not None:
+                admission = verify_admission(run, profile, canonical)
+                require(initial_admission is None or admission == initial_admission,
+                        "retained admission changed between submission and completion")
             summary = (verify_cancellation(client, run, profile) if args.cancel_after_baseline_start
                        else verify_result(client, run, supplied, profile))
+            if canonical is not None:
+                summary["admission"] = admission
             if args.output:
                 with args.output.open("x", encoding="utf-8") as output:
                     json.dump(summary, output, indent=2)
                     output.write("\n")
             print(json.dumps(summary, indent=2), flush=True)
             return 0
-        require(run["status"] not in ("completed", "failed", "cancelled", "outcome_unknown", "blocked", "inconclusive"),
+        require(run["status"] not in ("completed", "failed", "cancelled", "outcome_unknown", "blocked", "inconclusive", "rejected"),
                 "run terminated without success: " + run["status"] + "; inspect authenticated status/operations/evidence")
         time.sleep(1)
     raise ValueError("validation deadline reached; run remains inspectable and was not automatically cancelled")
