@@ -264,7 +264,7 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 		}
 		value := strings.TrimSpace(string(status))
 		if code, parseErr := strconv.Atoi(value); parseErr == nil {
-			result, evidenceErr := w.collect(ctx, state, input, phase, code, a, r.TestArtifactDigest, false, subject)
+			result, evidenceErr := w.collect(ctx, state, r.RunID, input, phase, code, a, r.TestArtifactDigest, false, subject)
 			if evidenceErr != nil {
 				return testgenflow.ExecutionResult{}, unknown("completed worker evidence retention failed", evidenceErr)
 			}

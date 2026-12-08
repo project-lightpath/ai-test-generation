@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 	"sort"
 	"strconv"
@@ -44,20 +45,28 @@ type Evidence struct {
 	Diagnostic         string            `json:"diagnostic,omitempty"`
 }
 
+type artifactRetentionError struct {
+	step string
+	err  error
+}
+
+func (e *artifactRetentionError) Error() string { return e.step + " failed" }
+func (e *artifactRetentionError) Unwrap() error { return e.err }
+
 func (w *Worker) put(ctx context.Context, raw []byte) (string, error) {
 	ref, err := w.store.Put(ctx, raw)
 	if err != nil {
-		return "", err
+		return "", &artifactRetentionError{"artifact_write", err}
 	}
 	if ref.Digest != artifact.Digest(raw) || ref.SizeBytes != int64(len(raw)) {
-		return "", artifact.ErrCorrupt
+		return "", &artifactRetentionError{"artifact_write_receipt", artifact.ErrCorrupt}
 	}
 	got, err := w.get(ctx, ref.Digest, int64(len(raw))+1)
 	if err != nil {
-		return "", err
+		return "", &artifactRetentionError{"artifact_readback", err}
 	}
 	if !bytes.Equal(got, raw) {
-		return "", artifact.ErrCorrupt
+		return "", &artifactRetentionError{"artifact_readback", artifact.ErrCorrupt}
 	}
 	return ref.Digest, nil
 }
@@ -170,16 +179,38 @@ func summarize(files map[string][]byte, expected []string) (report.Summary, erro
 	return combined, nil
 }
 
-func (w *Worker) collect(ctx context.Context, state containerState, input, phase string, code int, a TestArtifact, testArtifactDigest string, partial bool, subject executionSubject) (testgenflow.ExecutionResult, error) {
+func (w *Worker) collect(ctx context.Context, state containerState, runID, input, phase string, code int, a TestArtifact, testArtifactDigest string, partial bool, subject executionSubject) (_ testgenflow.ExecutionResult, retErr error) {
+	step, exitCode, stdoutBytes := "collect_exec", -1, 0
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		var storeErr *artifactRetentionError
+		if errors.As(retErr, &storeErr) {
+			step = storeErr.step
+		}
+		// Never log the error itself: engine stderr and evidence may contain untrusted data.
+		slog.WarnContext(ctx, "execution worker evidence retention failed", "run_id", runID, "phase", phase,
+			"subject", subject.name, "partial", partial, "step", step, "collect_exit_code", exitCode, "stdout_bytes", stdoutBytes)
+	}()
 	args := []string{"exec", state.ID, "/bin/bash", "/opt/atg/worker.sh", "collect"}
 	if partial {
 		args = append(args, "partial")
 	}
 	raw, err := w.exec(ctx, nil, MaxEvidenceBytes, args...)
 	if err != nil {
+	stdoutBytes = len(raw)
 		return testgenflow.ExecutionResult{}, err
+		var execErr *engineError
+		if errors.As(err, &execErr) {
+			exitCode, stdoutBytes = execErr.code, execErr.stdoutBytes
+		}
 	}
 	files, err := decodeCollection(raw)
+	exitCode, step = 0, "archive_validation"
+	if len(raw) == 0 {
+		return testgenflow.ExecutionResult{}, fmt.Errorf("worker collection returned no archive")
+	}
 	if err != nil {
 		return testgenflow.ExecutionResult{}, err
 	}
@@ -204,6 +235,7 @@ func (w *Worker) collect(ctx context.Context, state containerState, input, phase
 	actualCode, codeErr := strconv.Atoi(strings.TrimSpace(string(files["exit"])))
 	if !partial && (codeErr != nil || actualCode != code) {
 		return testgenflow.ExecutionResult{}, fmt.Errorf("worker exit record missing or inconsistent")
+		step = "exit_record_validation"
 	}
 	e.Succeeded = !partial && code == 0 && validSource
 	if phase != "source" {
@@ -232,6 +264,7 @@ func (w *Worker) collect(ctx context.Context, state containerState, input, phase
 	content, marshalErr := json.Marshal(e)
 	if marshalErr != nil {
 		return testgenflow.ExecutionResult{}, marshalErr
+		step = "evidence_encoding"
 	}
 	ref, err := w.put(ctx, content)
 	if err != nil {
@@ -421,7 +454,7 @@ func (w *Worker) subjectFromState(state containerState) executionSubject {
 }
 
 func (w *Worker) cancelContainer(ctx context.Context, state containerState, input string) error {
-	result, collectErr := w.collect(ctx, state, input, "cancelled", -1, TestArtifact{}, "", true, w.subjectFromState(state))
+	result, collectErr := w.collect(ctx, state, "", input, "cancelled", -1, TestArtifact{}, "", true, w.subjectFromState(state))
 	if collectErr == nil {
 		if err := w.seal(ctx, state.ID, result.EvidenceRef, true); err == nil {
 			return nil

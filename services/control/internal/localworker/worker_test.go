@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -1505,6 +1506,71 @@ func TestReportInventoryNeverPassesMissingSkippedStaleOrDuplicate(t *testing.T) 
 	xml := []byte(`<testsuite><testcase classname="a.BTest" name="one"/></testsuite>`)
 	if _, err := summarize(map[string][]byte{"reports/TEST-one.xml": xml, "reports/TEST-two.xml": xml}, expected); err == nil {
 		t.Fatal("accepted duplicated tests across files")
+	}
+}
+
+type failingCollectionStore struct {
+	*memoryStore
+	writeErr, readErr error
+}
+
+func (s failingCollectionStore) Put(ctx context.Context, raw []byte) (artifact.Ref, error) {
+	if s.writeErr != nil {
+		return artifact.Ref{}, s.writeErr
+	}
+	return s.memoryStore.Put(ctx, raw)
+}
+
+func (s failingCollectionStore) Get(ctx context.Context, ref string, limit int64) ([]byte, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	return s.memoryStore.Get(ctx, ref, limit)
+}
+
+func TestCollectionLogsSafeRetentionFailureDetails(t *testing.T) {
+	const sensitive = "untrusted evidence must not appear in logs"
+	cause := errors.New(sensitive)
+	archive := bundle(t, map[string][]byte{"exit": []byte("1\n")})
+	for _, tc := range []struct {
+		step                       string
+		output                     []byte
+		execErr, writeErr, readErr error
+		exitCode, stdoutBytes      int
+	}{
+		{step: "collect_exec", execErr: &engineError{code: 125, stdoutBytes: 17, cause: cause}, exitCode: 125, stdoutBytes: 17},
+		{step: "archive_validation"},
+		{step: "archive_validation", output: []byte(sensitive), stdoutBytes: len(sensitive)},
+		{step: "artifact_write", output: archive, writeErr: cause, stdoutBytes: len(archive)},
+		{step: "artifact_readback", output: archive, readErr: cause, stdoutBytes: len(archive)},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			w, _, store := fixture(t)
+			w.store = failingCollectionStore{store, tc.writeErr, tc.readErr}
+			w.exec = func(context.Context, []byte, int64, ...string) ([]byte, error) { return tc.output, tc.execErr }
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			_, err := w.collect(t.Context(), containerState{}, "demo-run", "input", "verify", 1, TestArtifact{}, "", false, executionSubject{name: "base"})
+			if err == nil {
+				t.Fatal("failed collection succeeded")
+			}
+			var record struct {
+				RunID       string `json:"run_id"`
+				Phase       string `json:"phase"`
+				Subject     string `json:"subject"`
+				Step        string `json:"step"`
+				ExitCode    *int   `json:"collect_exit_code"`
+				StdoutBytes *int   `json:"stdout_bytes"`
+			}
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil || record.RunID != "demo-run" ||
+				record.Phase != "verify" || record.Subject != "base" || record.Step != tc.step ||
+				record.ExitCode == nil || *record.ExitCode != tc.exitCode || record.StdoutBytes == nil ||
+				*record.StdoutBytes != tc.stdoutBytes || strings.Contains(logs.String(), sensitive) {
+				t.Fatalf("incorrect or unsafe retention diagnostic: %s", logs.String())
+			}
+		})
 	}
 }
 
