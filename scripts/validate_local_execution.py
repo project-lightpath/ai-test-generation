@@ -131,6 +131,179 @@ def verify_reports(client: Client, evidence: dict, expected: set[str], expected_
     require(reports > 0 and observed == expected, "raw XML does not substantiate the expected inventory")
 
 
+def verify_patch(client: Client, digest: str, files: list[dict]) -> None:
+    expected = ""
+    for file in sorted(files, key=lambda f: f["path"]):
+        lines = file["content"].removesuffix("\n").split("\n")
+        path = file["path"]
+        expected += (f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n"
+                     f"+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
+                     + "".join("+" + line + "\n" for line in lines))
+    require(client.artifact(digest) == expected.encode(), "retained patch differs from the supplied test files")
+
+
+def attempt_reviews(client: Client, run: dict, number: int, digest: str, expected_ids: list[str]) -> list[dict]:
+    reviews = [review for review in run["reviews"] if review["attempt"] == number]
+    require([review["stage"] for review in reviews] == list(REVIEW_PHASES),
+            f"missing retained Analyze, Plan, and Code approvals for attempt {number}")
+    for review in reviews:
+        require(review["action"] == "approve" and review["reviewer_id"] and review["reviewer_role"]
+                and review["authorization_ref"], "missing attributable approval")
+        client.artifact(review["artifact_ref"])
+    _, plan, code = reviews
+    require(plan["plan_revision"] > 0 and code["plan_revision"] == plan["plan_revision"]
+            and code["plan_checkpoint_id"] == plan["checkpoint_id"], "Code approval did not bind the reviewed Plan")
+    require(code["approved_test_artifact_digest"] == digest
+            and code["expected_test_ids"] == expected_ids, "Code approval did not bind executed tests")
+    return reviews
+
+
+def verify_repair_history(client: Client, run: dict, manifest: dict, profile: dict) -> tuple[set[str], set[str]]:
+    run_id, profile_digest = run["run_id"], run["request"]["profile_digest"]
+    prefix = "sha256:" + hashlib.sha256(run_id.encode()).hexdigest()
+    number, attempts = manifest["accepted_attempt"], run["generation_attempts"]
+    require(len(attempts) == number and attempts[-1]["number"] == number
+            and attempts[-1]["status"] == "accepted", "invalid repair attempt history")
+    accepted = attempts[-1]
+    for field in ("test_artifact_digest", "patch_digest", "changed_test_paths"):
+        require(accepted.get(field) == manifest[field], "accepted repair attempt does not match published artifacts")
+
+    ops = {op["key"]: op for op in manifest["operations"]}
+    require(len(ops) == len(manifest["operations"]), "duplicate repair operation key")
+
+    def operation(key, *kinds):
+        op = ops.get(key)
+        require(op is not None and op["kind"] in kinds and op["run_id"] == run_id
+                and op["state"] == "completed", "missing or mismatched repair operation: " + key)
+        return op["result"]
+
+    accepted_focus = operation(f"{prefix}:focused_tests:{number}", "execution:focused_tests", "maven:focused_tests")
+    require(accepted_focus["Succeeded"] is True and accepted_focus["EvidenceRef"] == accepted["focused_test_evidence_ref"],
+            "accepted focused execution does not match retained attempt")
+    historical_keys, model_refs = set(), set()
+    seen_refs = {accepted_focus["EvidenceRef"], *(r["artifact_ref"] for r in run["reviews"] if r["attempt"] == number)}
+    worker_refs = set(manifest["worker_evidence"])
+    for index, attempt in enumerate(attempts[:-1], 1):
+        focus_ref = attempt["focused_test_evidence_ref"]
+        require(attempt["number"] == index and attempt["status"] == "failed" and focus_ref not in seen_refs,
+                "missing or reused retained failed attempt")
+        seen_refs.add(focus_ref)
+        test_digest, patch_digest = attempt["test_artifact_digest"], attempt["patch_digest"]
+        test = json.loads(client.artifact(test_digest))
+        paths = sorted(file["path"] for file in test["files"])
+        ids = test["expected_test_ids"]
+        require(paths and len(set(paths)) == len(paths) and paths == attempt["changed_test_paths"]
+                and ids and len(set(ids)) == len(ids), "invalid historical test artifact inventory")
+        verify_patch(client, patch_digest, test["files"])
+        reviews = attempt_reviews(client, run, index, test_digest, ids)
+        generation = f"{prefix}:generate:{index}:"
+        for review in reviews:
+            phase = REVIEW_PHASES[review["stage"]]
+            key = generation + phase
+            result = operation(key, "generation:" + phase)
+            if result["status"] == "inconclusive" and result.get("retryable") is True:
+                refs = [(key, result["artifact_ref"], "inconclusive")]
+                key += ":protocol-retry:1"
+                result = operation(key, "generation:" + phase)
+            else:
+                refs = []
+            require(result["status"] == "completed" and result["artifact_ref"] == review["artifact_ref"],
+                    "historical model operation does not match its review")
+            for key, ref, status in [*refs, (key, result["artifact_ref"], "completed")]:
+                require(ref in worker_refs and ref not in seen_refs, "missing or reused historical model evidence")
+                receipt = json.loads(client.artifact(ref))
+                require(receipt["run_id"] == run_id and receipt["phase"] == phase and receipt["status"] == status,
+                        "historical model evidence does not match its operation")
+                model_refs.add(ref)
+                seen_refs.add(ref)
+                historical_keys.add(key)
+
+        key = generation + "materialize"
+        result = operation(key, "generation:materialize")
+        require(result["TestArtifactDigest"] == test_digest and result["PatchDigest"] == patch_digest
+                and result["ChangedTestPaths"] == paths, "historical materialization does not match retained attempt")
+        historical_keys.add(key)
+        key = f"{prefix}:focused_tests:{index}"
+        result = operation(key, "execution:focused_tests", "maven:focused_tests")
+        worker_succeeded = result["Succeeded"]
+        require(type(worker_succeeded) is bool and result["EvidenceRef"] == focus_ref,
+                "historical focused failure does not match retained attempt")
+        historical_keys.add(key)
+        evidence = json.loads(client.artifact(focus_ref))
+        pins = {"phase": "focused_tests", "profile_digest": profile_digest,
+                "test_artifact_digest": test_digest, "patch_digest": patch_digest}
+        pair = profile.get("execution_pair")
+        if pair:
+            require(all(evidence.get(k) == v for k, v in pins.items()) and evidence.get("run_id") == run_id
+                    and evidence.get("succeeded") is worker_succeeded,
+                    "historical focused pair provenance or outcome mismatch")
+            subjects = evidence["subjects"]
+            require(sorted(s["subject"] for s in subjects) == ["base", "candidate"], "invalid historical focus subjects")
+            by_role = {s["subject"]: s for s in subjects}
+            require(by_role["candidate"]["succeeded"] is worker_succeeded and evidence.get("differential_observed") is (
+                worker_succeeded and not by_role["base"]["succeeded"]), "historical focused pair outcome mismatch")
+            # The controller can reject a worker-successful pair when it misses the approved oracle.
+            oracle = approved_test_oracle(client, {**manifest, "accepted_attempt": index}, reviews, ids) if worker_succeeded else {}
+            oracle_mismatch = False
+            for subject in subjects:
+                role, ref = subject["subject"], subject["evidence_ref"]
+                require(subject["commit"] == pair[role + "_commit"] and ref in worker_refs and ref not in seen_refs,
+                        "historical focused subject pin mismatch")
+                seen_refs.add(ref)
+                receipt = json.loads(client.artifact(ref))
+                verify_historical_receipt(client, receipt, {**pins, "subject": role, "source_commit": subject["commit"]},
+                                          subject["succeeded"], ids)
+                if worker_succeeded:
+                    expected_failures = {test_id for test_id, outcomes in oracle.items() if outcomes[role] == "fail"}
+                    try:
+                        verify_reports(client, receipt, set(ids), expected_failures)
+                    except ValueError:
+                        oracle_mismatch = True
+                    oracle_mismatch |= (receipt["exit_code"] == 0) == bool(expected_failures)
+            require(not worker_succeeded or oracle_mismatch, "historical successful pair matches the approved oracle")
+        else:
+            require(not worker_succeeded and focus_ref in worker_refs and "subjects" not in evidence,
+                    "missing historical focused worker evidence")
+            verify_historical_receipt(client, evidence, {**pins, "source_commit": profile["commit"]}, False, ids)
+
+    for key, op in ops.items():
+        if key in historical_keys:
+            continue
+        kind = op["kind"]
+        if kind.startswith("generation:"):
+            phase = kind.split(":", 1)[1]
+            expected = f"{prefix}:generate:{number}:{phase}"
+            require(op["run_id"] == run_id and (key == expected or (
+                phase in REVIEW_PHASES.values() and key == expected + ":protocol-retry:1")),
+                    "unexpected generation operation in repaired run")
+    return historical_keys, model_refs
+
+
+def verify_historical_receipt(client: Client, receipt: dict, pins: dict, succeeded: bool, ids: list[str]) -> None:
+    require(all(receipt.get(k) == v for k, v in pins.items()) and isinstance(succeeded, bool)
+            and receipt.get("succeeded") is succeeded and receipt.get("partial") is False
+            and receipt.get("expected_test_ids") == ids and receipt.get("worker_id") and receipt.get("image_id"),
+            "historical focused worker provenance or outcome mismatch")
+    artifacts = {name: client.artifact(ref) for name, ref in receipt["artifacts"].items()}
+    exit_code = receipt["exit_code"]
+    require(type(exit_code) is int and artifacts.get("exit", b"").strip() == str(exit_code).encode()
+            and artifacts.get("source-identity", b"").startswith(pins["source_commit"].encode() + b"\n")
+            and artifacts.get("command.log"), "historical focused receipt lacks bound command or source evidence")
+    if succeeded:
+        verify_reports(client, receipt, set(ids))
+        return
+    summary = receipt["summary"]
+    require(exit_code != 0 or summary.get("evidence_complete") is False
+            or summary.get("failed_test_ids") or summary.get("skipped_test_ids"), "historical focused worker has no failed outcome")
+    if not any(name.startswith("reports/TEST-") and name.endswith(".xml") for name in artifacts):
+        # A compile failure has an exit record but no executed tests or JUnit reports.
+        require(exit_code != 0 and summary.get("evidence_complete") is False
+                and summary.get("missing_test_ids") == sorted(ids)
+                and all(field in summary and summary[field] in (None, []) for field in
+                        ("reported_test_ids", "executed_test_ids", "failed_test_ids", "skipped_test_ids", "unexpected_test_ids")),
+                "historical focused failure without XML lacks evidence of a failed command before tests ran")
+
+
 def verify_result(client: Client, run: dict, supplied: dict | None, profile: dict) -> dict:
     require(run["status"] == "completed" and run["stage"] == "done", "run did not complete")
     live = supplied is None
@@ -145,36 +318,19 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     require(manifest["request"] == run["request"] and manifest["patch_digest"] == run["patch_digest"], "result input/candidate binding mismatch")
     client.artifact(manifest["provisional_ref"])
     retained = json.loads(client.artifact(manifest["test_artifact_digest"]))
+    historical_keys, historical_model_refs = set(), set()
+    accepted_attempt = 0
     if live:
-        reviews = run["reviews"]
-        require(manifest["reviews"] == reviews and [review["stage"] for review in reviews] == list(REVIEW_PHASES),
-                 "missing retained Analyze, Plan, and Code approvals")
         accepted_attempt = manifest["accepted_attempt"]
-        require(accepted_attempt > 0 and all(review["attempt"] == accepted_attempt for review in reviews),
-                 "reviews do not bind the accepted attempt")
-        for review in reviews:
-            require(review["action"] == "approve" and review["reviewer_id"] and review["reviewer_role"]
-                    and review["authorization_ref"],
-                    "missing attributable approval")
-            client.artifact(review["artifact_ref"])
-        _, plan, code = reviews
-        require(plan["plan_revision"] > 0 and code["plan_revision"] == plan["plan_revision"]
-                and code["plan_checkpoint_id"] == plan["checkpoint_id"], "Code approval did not bind the reviewed Plan")
-        require(code["approved_test_artifact_digest"] == manifest["test_artifact_digest"]
-                and code["expected_test_ids"] == retained["expected_test_ids"], "Code approval did not bind executed tests")
+        require(manifest["reviews"] == run["reviews"] and accepted_attempt > 0, "reviews do not bind the accepted attempt")
+        reviews = attempt_reviews(client, run, accepted_attempt, manifest["test_artifact_digest"], retained["expected_test_ids"])
+        if accepted_attempt > 1:
+            historical_keys, historical_model_refs = verify_repair_history(client, run, manifest, profile)
         supplied = retained
     require(retained == supplied, "retained test artifact differs from admitted input")
     paths = sorted(f["path"] for f in supplied["files"])
     require(bool(paths) and run["changed_test_paths"] == paths and run["tests_added"] == len(paths), "accepted paths do not match supplied files")
-    patch = client.artifact(manifest["patch_digest"]).decode("utf-8")
-    expected_patch = ""
-    for file in sorted(supplied["files"], key=lambda f: f["path"]):
-        lines = file["content"].removesuffix("\n").split("\n")
-        path = file["path"]
-        expected_patch += (f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n"
-                           f"+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
-                           + "".join("+" + line + "\n" for line in lines))
-    require(patch == expected_patch, "retained patch differs from the supplied test files")
+    verify_patch(client, manifest["patch_digest"], supplied["files"])
     baseline = {class_name + "#" + method for class_name, methods in profile["baseline_tests"].items() for method in methods}
     candidate = set(supplied["expected_test_ids"])
     require(baseline and candidate and baseline.isdisjoint(candidate), "invalid independent fixture inventory")
@@ -186,6 +342,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     oracle = approved_test_oracle(client, manifest, reviews, supplied["expected_test_ids"]) if live and pair else {}
     for op in manifest["operations"]:
         require(op["state"] == "completed", "unresolved operation in completed result")
+        if op.get("key") in historical_keys:
+            continue
         if op["kind"].startswith("generation:"):
             require(live, "unexpected generation operation")
             phase = op["kind"].split(":", 1)[1]
@@ -257,7 +415,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
     source_seen = False
     retry_refs = {ref for _, ref in protocol_retries.values()}
     for ref in manifest["worker_evidence"]:
-        if ref in retry_refs:
+        if ref in retry_refs or ref in historical_model_refs:
             continue
         evidence = json.loads(client.artifact(ref))
         if ref in model_refs.values():
@@ -277,6 +435,7 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
              "source_commits": ({role: pair[role + "_commit"] for role in ("base", "candidate")}
                                 if pair else {"target": run["resolved_commit"]}),
              "patch_digest": manifest["patch_digest"],
+             "accepted_attempt": accepted_attempt,
              "accepted_test_paths": paths, "accepted_test_ids": supplied["expected_test_ids"],
              "approved_pair_expectations": oracle,
              "approvals": [{"stage": REVIEW_PHASES[review["stage"]],
@@ -289,8 +448,11 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
 
 
 def approved_test_oracle(client: Client, manifest: dict, reviews: list[dict], expected_ids: list[str]) -> dict[str, dict[str, str]]:
+    approved_refs = {review["artifact_ref"] for review in reviews if review["stage"] == "plan"
+                     and review["action"] == "approve" and review["attempt"] == manifest.get("accepted_attempt")}
     plan_ops = [op for op in manifest["operations"] if op["kind"] == "generation:plan"
-                and op["state"] == "completed" and op["result"]["status"] == "completed"]
+                and op["state"] == "completed" and op["result"]["status"] == "completed"
+                and op["result"]["artifact_ref"] in approved_refs]
     require(len(plan_ops) == 1 and plan_ops[0]["state"] == "completed", "missing accepted Plan operation")
     evidence_ref = plan_ops[0]["result"]["artifact_ref"]
     accepted_attempt = manifest.get("accepted_attempt")
