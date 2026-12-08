@@ -352,7 +352,7 @@ export ATG_LIVE_DB="atg-live-postgres-$(openssl rand -hex 6)"
 printf 'Run directory: %s\nDatabase container: %s\n' "$ATG_LIVE_DIR" "$ATG_LIVE_DB"
 cp workers/generation/policy-pydantic.example.json "$ATG_LIVE_DIR/policy.json"
 export ATG_MODEL_ENDPOINT=https://api.enmaas.devshift.net/v1
-export ATG_MODEL_ID=rits/deepseek-ai/DeepSeek-V4.1-Flash-1017
+export ATG_MODEL_ID=rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4
 python3 - "$ATG_LIVE_DIR/policy.json" <<'PY'
 import json
 import os
@@ -396,9 +396,9 @@ it is not the model key or the disposable database password. Never put keys
 or tokens in command arguments, shell history, policy JSON, screenshots,
 logs, or tracked files. Only pass the control token to the client.
 
-The temporary policy above is the configuration used for the successful
-2026-12-03 CreditCheck rerun: `pydantic_ai`, an `openai_compatible` provider, one
-request per phase, 32,768 maximum output tokens, and a 600-second phase timeout.
+The temporary policy above selects Muse Spark on EnMaaS with `pydantic_ai`,
+an `openai_compatible` provider, one request per phase, 32,768 maximum output
+tokens, and a 600-second phase timeout.
 The template's 262,144-byte context/output limits remain unchanged. The worker
 currently permits at most 32,768 output tokens. Do not silently change budgets,
 enable additional requests, or assume another endpoint has the same usage terms.
@@ -785,7 +785,7 @@ declared oracle to obtain a pass. The approved Plan must bind test IDs, target
 symbols, and explicit per-subject outcomes. Generated source is untrusted; the
 automatic smoke gate is not human approval or authorization for arbitrary code.
 
-On 2026-12-03, DeepSeek with the temporary policy above completed run
+On 2026-12-03, the then-configured EnMaaS DeepSeek model completed run
 `testgen-run-2db2fb7b022600be6f0d66405eba6b40`: seven baseline tests passed, the
 one generated test failed by assertion on base and passed on candidate in
 focused execution, and final verification ran eight tests per subject with only

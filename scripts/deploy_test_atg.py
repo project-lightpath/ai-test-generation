@@ -81,7 +81,7 @@ def options(argv=None):
         p.error("--test-only does not take build, image, model, or provider credential options")
     if not a.test_only:
         a.model_endpoint = a.model_endpoint if a.model_endpoint is not None else os.getenv("ATG_MODEL_ENDPOINT", "https://api.enmaas.devshift.net/v1")
-        a.model_id = a.model_id if a.model_id is not None else os.getenv("ATG_MODEL_ID", "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        a.model_id = a.model_id if a.model_id is not None else os.getenv("ATG_MODEL_ID", "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4")
         a.maven_image = a.maven_image if a.maven_image is not None else "localhost/atg-java17-maven-v3:local"
         a.generation_image = a.generation_image if a.generation_image is not None else "localhost/atg-generation-pydantic-v8:local"
         endpoint = urlsplit(a.model_endpoint)
