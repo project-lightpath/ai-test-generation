@@ -222,7 +222,7 @@ func (a *TestGenerationAPI) reconcileGeneration(w http.ResponseWriter, r *http.R
 	if err != nil {
 		var failure *testgenflow.WorkerFailure
 		switch {
-		case errors.Is(err, testgenflow.ErrRevisionConflict), errors.Is(err, testgenflow.ErrFlowClaimLost):
+		case errors.Is(err, testgenflow.ErrRevisionConflict), errors.Is(err, testgenflow.ErrFlowClaimLost), errors.Is(err, testgenflow.ErrEventConflict), errors.Is(err, testgenflow.ErrInvalidEvent), errors.Is(err, testgenflow.ErrInvalidRun):
 			writeTestGenerationError(w, http.StatusConflict, "generation_reconciliation_conflict")
 		case errors.Is(err, testgenflow.ErrInvalidTransition):
 			writeTestGenerationError(w, http.StatusConflict, "generation_reconciliation_not_applicable")

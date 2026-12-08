@@ -38,6 +38,34 @@ func TestValidReviewerBindsReviewGateMode(t *testing.T) {
 	}
 }
 
+func TestGenerationReconciliationMapsApplyConflicts(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	for _, tt := range []struct {
+		err  error
+		want int
+		code string
+	}{
+		{testgenflow.ErrInvalidEvent, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrInvalidRun, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrEventConflict, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrInvalidTransition, http.StatusConflict, "generation_reconciliation_not_applicable"},
+		{errors.New("backend unavailable"), http.StatusServiceUnavailable, "generation_reconciliation_unavailable"},
+	} {
+		t.Run(tt.err.Error(), func(t *testing.T) {
+			f.api.ReconcileGeneration = func(_ context.Context, runID string, revision int64) (testgenflow.Run, error) {
+				if runID != "test-run" || revision != 4 {
+					t.Fatalf("reconcile got %q at revision %d", runID, revision)
+				}
+				return testgenflow.Run{}, fmt.Errorf("apply recovery: %w", tt.err)
+			}
+			response := testGenerationRequest(NewTestGenerationHandler(f.api), http.MethodPost, "/test-generation-runs/test-run/reconcile", `{"expected_revision":4}`, "", f.api.Config.BearerToken)
+			if response.Code != tt.want || !strings.Contains(response.Body.String(), `"`+tt.code+`"`) {
+				t.Fatalf("reconcile = %d %s; want %d %s", response.Code, response.Body.String(), tt.want, tt.code)
+			}
+		})
+	}
+}
+
 func TestGenerationReviewCreateUsesServerPolicyAndRequiresAuthentication(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	for _, token := range []string{"", "incorrect-token"} {

@@ -119,6 +119,14 @@ func TestPostgresGenerationReviewSurvivesRestartAndBindsReplayedPayload(t *testi
 	if err != nil || claim == nil || claim.RunID != run.RunID {
 		t.Fatalf("approval did not resume model work: %#v, %v", claim, err)
 	}
+	// A corrupt snapshot is a read failure, not an operation-identity conflict.
+	if _, err := restarted.db.ExecContext(ctx, `UPDATE development_test_generation_runs SET state_bytes = $2 WHERE run_id = $1`, run.RunID, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	codeKey := testgenflow.GenerationCodeOperationKey(run.RunID, 1, checkpoint.ID, false)
+	if _, _, err := restarted.BeginTestGenerationOperation(ctx, *claim, codeKey, "generation:code", run.RequestDigest); !errors.Is(err, testgenflow.ErrRunCorrupt) {
+		t.Fatalf("Code operation hid a corrupt run snapshot: %v", err)
+	}
 }
 
 func TestPostgresPlanFeedbackIsJournaledAndReplaysAfterRestart(t *testing.T) {

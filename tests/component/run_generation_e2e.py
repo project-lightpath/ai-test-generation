@@ -21,6 +21,15 @@ def vacant_port():
         return sock.getsockname()[1]
 
 
+def cleanup(*command):
+    try:
+        result = subprocess.run(command, check=False, timeout=30)
+        if result.returncode:
+            print(f"Warning: fixture cleanup exited {result.returncode}: {' '.join(command)}", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Warning: fixture cleanup did not finish: {exc}", file=sys.stderr)
+
+
 def main():
     base_image = "localhost/atg-generation-pydantic-v8:local"
     image = "localhost/atg-generation-ci:" + secrets.token_hex(6)
@@ -29,7 +38,7 @@ def main():
     try:
         return run_fixture(container, base_image, image)
     finally:
-        subprocess.run(["podman", "rm", "-f", container], check=True, timeout=30)
+        cleanup("podman", "rm", "-f", container)
 
 
 def run_fixture(container, base_image, image):
@@ -115,8 +124,11 @@ USER 65532:65532
                 raise RuntimeError("missing verified readiness, automatic reviews, or focused execution")
             return 0
         finally:
-            demo.stop(fixture)
-            subprocess.run(["podman", "image", "rm", image], check=True, timeout=30)
+            try:
+                demo.stop(fixture)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"Warning: could not stop the fixture exec process: {exc}", file=sys.stderr)
+            cleanup("podman", "image", "rm", image)
 
 
 if __name__ == "__main__":

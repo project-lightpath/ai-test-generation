@@ -182,7 +182,10 @@ func (s *Store) BeginTestGenerationOperation(ctx context.Context, claim testgenf
 	defer tx.Rollback()
 	if kind == "generation:code" {
 		run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+` WHERE run_id = $1`, claim.RunID))
-		if err != nil || run.Status != testgenflow.StatusRunning || run.Checkpoint != nil {
+		if err != nil {
+			return testgenflow.Operation{}, false, fmt.Errorf("read Code operation run state: %w", err)
+		}
+		if run.Status != testgenflow.StatusRunning || run.Checkpoint != nil {
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
 		}
 		plan := run.CurrentPlanApproval(len(run.Attempts))

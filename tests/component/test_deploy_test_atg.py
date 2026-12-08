@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -86,6 +87,12 @@ class DeployTestATGTests(unittest.TestCase):
                     self.assertIn(message, stderr.getvalue())
 
     def test_retains_failed_run_and_removes_credentials(self):
+        self.check_failed_run_cleanup()
+
+    def test_repeated_signals_do_not_interrupt_cleanup(self):
+        self.check_failed_run_cleanup(interrupted=True)
+
+    def check_failed_run_cleanup(self, interrupted=False):
         run_id = "testgen-run-" + "a" * 32
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -105,12 +112,17 @@ class DeployTestATGTests(unittest.TestCase):
             verifier = Mock()
             verifier.stdout = io.StringIO(json.dumps({"run_id": run_id}) + "\nverification failed\n")
             verifier.wait.return_value = 7
+            if interrupted:
+                verifier.wait.side_effect = lambda: signal.raise_signal(signal.SIGHUP)
+                controller.wait.side_effect = lambda **kwargs: signal.raise_signal(signal.SIGTERM)
             verifier.poll.return_value = 7
             client = Mock()
             client.json.return_value = {"status": "ready"}
             client.call.side_effect = [b"{}", json.dumps({"operations": [
+                None, [], {"state": "unknown"}, {"kind": ["invalid"], "state": {}},
+                {"kind": "generation:code", "state": "unknown", "diagnostic": {"invalid": "type"}},
                 {"kind": "generation:analyze", "state": "completed", "result": {"status": "failed",
-                 "diagnostic": "harness_failed:ModelServerError:http_502"}},
+                 "diagnostic": "harness_failed:ModelServerError:http_502; untrusted diagnostic tail"}},
                 {"kind": "generation:plan", "state": "unknown", "diagnostic": "invalid generation wrapper status"},
                 {"kind": "source", "state": "completed", "result": "commit"},
             ]}).encode()]
@@ -127,8 +139,14 @@ class DeployTestATGTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, stdout="running 0 false plan\n")
                 if args[:3] == ["podman", "exec", worker_id]:
                     return subprocess.CompletedProcess(args, 0, stdout="arbitrary worker output\n")
+                if args[:4] == ["podman", "exec", "db-id", "pg_dump"]:
+                    self.assertFalse((work / "model-key").exists())
+                    self.assertFalse((work / "control-token").exists())
+                    if interrupted:
+                        signal.raise_signal(signal.SIGINT)
                 return subprocess.CompletedProcess(args, 0)
 
+            original_handlers = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
             with patch.multiple(demo, ROOT=root, JAVA=root / "workers/java17-maven", HARNESS=root / "deploy/development-harness"), \
                     patch.dict(os.environ, {"ENMAAS_API_KEY": "fake-key", "ATG_LOCAL_QUALITY_PROFILE_APPROVAL": "not-for-demo"}, clear=True), \
                     patch.object(demo.os, "umask"), patch.object(demo.socket, "socket"), \
@@ -138,13 +156,17 @@ class DeployTestATGTests(unittest.TestCase):
                     patch.object(demo, "Client", return_value=client), \
                     patch.object(demo.subprocess, "Popen", side_effect=[controller, verifier]) as spawn, \
                     patch.object(demo.subprocess, "run", side_effect=command) as commands, \
-                    contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls"]), 7)
-            self.assertIn("FAIL: demo verification did not pass", output.getvalue())
+                    contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls"]), 130 if interrupted else 7)
+            self.assertEqual([signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], original_handlers)
+            verdict = "demo verification interrupted" if interrupted else "demo verification did not pass"
+            self.assertIn(f"FAIL: {verdict}", output.getvalue())
             self.assertNotIn("PASS:", output.getvalue())
-            self.assertIn("Operation: generation:plan / unknown: invalid generation wrapper status", output.getvalue())
-            self.assertIn("Operation: generation:analyze / completed (reported failed): harness_failed:ModelServerError:http_502", output.getvalue())
+            self.assertIn("Operation: generation:plan / unknown", output.getvalue())
+            self.assertIn("Operation: generation:analyze / completed (reported failed)", output.getvalue())
             self.assertIn("Analyze failed: the model endpoint returned HTTP 502", output.getvalue())
+            self.assertNotIn("untrusted diagnostic tail", output.getvalue() + errors.getvalue())
+            self.assertNotIn("fake-key", output.getvalue() + errors.getvalue())
             self.assertNotIn("Operation: source", output.getvalue())
             saved = root / "results/creditcheck/1764547200123"
             self.assertIn("Started: 2025-12-01T00:00:00.123Z", output.getvalue())
@@ -168,6 +190,76 @@ class DeployTestATGTests(unittest.TestCase):
             self.assertFalse(any(args[:2] == ["podman", "logs"] for args in calls))
             controller.terminate.assert_called_once()
 
+    def test_malformed_cidfile_does_not_skip_scrubbing_or_retention(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            key = "fake-private-model-key"
+
+            def fail_after_credentials(*args, **kwargs):
+                self.assertEqual((work / "model-key").read_text(), key)
+                self.assertTrue((work / "control-token").is_file())
+                (work / "postgres.cid").write_bytes(b"\xff")
+                raise OSError(key)
+
+            with patch.dict(os.environ, {"ENMAAS_API_KEY": key}, clear=True), \
+                    patch.object(demo.os, "umask"), patch.object(demo.socket, "socket"), \
+                    patch.object(demo.tempfile, "mkdtemp", return_value=str(work)), \
+                    patch.object(demo.subprocess, "run", side_effect=fail_after_credentials), \
+                    patch.object(demo, "save_results", return_value="retained") as save, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls"]), 1)
+            save.assert_called_once()
+            self.assertFalse((work / "model-key").exists())
+            self.assertFalse((work / "control-token").exists())
+            self.assertIn("Could not read the disposable PostgreSQL container ID.", errors.getvalue())
+            self.assertNotIn(key, output.getvalue() + errors.getvalue())
+
+    def test_evidence_scan_checks_nested_files_across_chunks_and_fails_closed_on_limits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            nested = work / "artifacts"
+            nested.mkdir()
+            data = nested / "report"
+            data.write_bytes(b"1234private-key")
+            with patch.object(demo, "EVIDENCE_SCAN_CHUNK", 6), self.assertRaises(ValueError):
+                demo.check_evidence(work, {"private-key"})
+            with patch.object(demo, "EVIDENCE_SCAN_BYTES", 8), self.assertRaises(ValueError):
+                demo.check_evidence(work, {"different-key"})
+            with patch.object(demo, "EVIDENCE_SCAN_ENTRIES", 1), self.assertRaises(ValueError):
+                demo.check_evidence(work, {"different-key"})
+            demo.check_evidence(work, {"different-key"})
+            (nested / "alias").symlink_to(data)
+            with self.assertRaises(ValueError):
+                demo.check_evidence(work, {"different-key"})
+
+    def test_test_only_withholds_echoed_bearer_from_terminal_and_evidence(self):
+        token = "a" * 48
+        run_id = "testgen-run-" + "b" * 32
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp) / "private"
+            work.mkdir()
+            lines = [json.dumps({"run_id": run_id, "revision": 1}),
+                     json.dumps({"status": "running", "stage": token, "revision": 2}),
+                     "local execution validation failed: " + token]
+            verifier = Mock(stdout=io.StringIO("\n".join(lines) + "\n"))
+            verifier.wait.return_value = verifier.poll.return_value = 7
+            client = Mock(url="http://127.0.0.1:18081", token=token)
+            client.call.side_effect = [b"{}", json.dumps([{"diagnostic": token}]).encode()]
+            with patch.dict(os.environ, {"ATG_DEVELOPMENT_BEARER_TOKEN": token}, clear=True), \
+                    patch.object(demo.os, "umask"), patch.object(demo.tempfile, "mkdtemp", return_value=str(work)), \
+                    patch.object(demo, "Client", return_value=client), \
+                    patch.object(demo.subprocess, "Popen", return_value=verifier), \
+                    patch.object(demo, "save_results") as save, \
+                    contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(demo.main(["--test-only", "--allow-model-calls"]), 7)
+            self.assertNotIn(token, output.getvalue() + errors.getvalue())
+            self.assertIn("Results: not published", output.getvalue())
+            self.assertIn("Could not collect or interpret operations.json.", errors.getvalue())
+            self.assertIn("Evidence withheld", errors.getvalue())
+            self.assertTrue(work.is_dir())
+            self.assertIn("Unverified evidence remains private", errors.getvalue())
+            save.assert_not_called()
+
     def test_test_only_does_not_build_bind_ports_or_clean_up_existing_service(self):
         run_id = "testgen-run-" + "b" * 32
         with tempfile.TemporaryDirectory() as temp:
@@ -175,7 +267,7 @@ class DeployTestATGTests(unittest.TestCase):
             client = Mock()
             client.call.return_value = b"{}"
 
-            def verify(options, directory, profile, objective, context, env, connected, state):
+            def verify(options, directory, profile, objective, context, env, connected, state, credentials):
                 self.assertIs(connected, client)
                 self.assertTrue((directory / profile).is_file())
                 self.assertTrue((directory / objective).is_file())

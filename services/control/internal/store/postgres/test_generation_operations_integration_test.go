@@ -399,6 +399,56 @@ func TestPostgresClaimsUnknownModelRunOnlyForRevisionCheckedRecovery(t *testing.
 	if err != nil || recovered.Status != testgenflow.StatusWaitingReview || recovered.Checkpoint == nil || recovered.Checkpoint.ArtifactRef != checkpoint.ArtifactRef {
 		t.Fatalf("persist recovery checkpoint = %#v %v", recovered, err)
 	}
+	if err := store.ReleaseTestGenerationClaim(ctx, *claim); err != nil {
+		t.Fatal(err)
+	}
+	planReview := testgenflow.GenerationReview{DecisionID: testID(t, "plan-review"), CheckpointID: checkpoint.ID, CheckpointRevision: checkpoint.IssuedRevision, Stage: "plan", ArtifactRef: checkpoint.ArtifactRef, Attempt: 1, Action: "approve", ReviewerID: "plan-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "auth://local/plan-review", Rationale: "Approved retained plan", DecidedAt: recovered.UpdatedAt}
+	approved, err := store.ApplyEvent(ctx, run.RunID, testgenflow.Event{ID: testID(t, "plan-decision"), ExpectedRevision: recovered.Revision, Type: testgenflow.EventGenerationReviewDecided, OccurredAt: planReview.DecidedAt, Review: &planReview})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err = store.ClaimNextModelGenerationRun(ctx, "code-driver", profile, policy, time.Minute)
+	if err != nil || claim == nil || claim.RunID != run.RunID {
+		t.Fatalf("claim approved run for Code: %#v %v", claim, err)
+	}
+	codeKey := approved.GenerationOperationKey(1, "code")
+	inputDigest := testGenerationStateDigest([]byte("Code input"))
+	if _, created, err := store.BeginTestGenerationOperation(ctx, *claim, codeKey, "generation:code", inputDigest); err != nil || !created {
+		t.Fatalf("prepare Code operation: created=%t err=%v", created, err)
+	}
+	if err := store.FinishTestGenerationOperation(ctx, *claim, codeKey, "unknown", nil, unknownEvent.Diagnostic); err != nil {
+		t.Fatal(err)
+	}
+	unknownEvent.ID, unknownEvent.ExpectedRevision, unknownEvent.OccurredAt = testID(t, "code-unknown"), approved.Revision, approved.UpdatedAt.Add(time.Millisecond)
+	unknown, err := store.ApplyClaimedTestGenerationEvent(ctx, *claim, unknownEvent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseTestGenerationClaim(ctx, *claim); err != nil {
+		t.Fatal(err)
+	}
+	claim, err = store.ClaimUnknownModelGenerationRun(ctx, run.RunID, "code-recovery", profile, policy, unknown.Revision, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("claim unknown run for Code recovery: %#v %v", claim, err)
+	}
+	codeRef := testGenerationStateDigest([]byte("retained Code"))
+	result, err := json.Marshal(map[string]string{"status": "completed", "artifact_ref": codeRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishTestGenerationOperation(ctx, *claim, codeKey, "completed", result, ""); err != nil {
+		t.Fatal(err)
+	}
+	codeCheckpoint := testgenflow.GenerationCheckpoint{Stage: "code", ArtifactRef: codeRef, Attempt: 1, IssuedRevision: unknown.Revision + 1, ExpiresAt: unknown.UpdatedAt.Add(time.Hour), PlanCheckpointID: checkpoint.ID, PlanRevision: checkpoint.PlanRevision}
+	codeCheckpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "code", codeRef, codeCheckpoint.IssuedRevision)
+	codeRecovery := testgenflow.Event{ID: testID(t, "code-recovered"), ExpectedRevision: unknown.Revision, Type: testgenflow.EventGenerationRecovered, OccurredAt: unknown.UpdatedAt.Add(time.Millisecond), Checkpoint: &codeCheckpoint, Recovery: &testgenflow.GenerationRecovery{OperationKey: codeKey, InputDigest: inputDigest}}
+	resumed, err := store.ApplyClaimedTestGenerationEvent(ctx, *claim, codeRecovery)
+	if err != nil || resumed.Status != testgenflow.StatusWaitingReview || resumed.Checkpoint == nil || *resumed.Checkpoint != codeCheckpoint {
+		t.Fatalf("persist recovered Code checkpoint = %#v %v", resumed, err)
+	}
+	if rebuilt, err := store.RebuildTestGenerationRun(ctx, run.RunID); err != nil || !runsEqual(rebuilt, resumed) {
+		t.Fatalf("replay changed recovered Code checkpoint: %#v %v", rebuilt, err)
+	}
 }
 
 func TestPostgresTestGenerationOperationBindingsAndImmutableOutcomes(t *testing.T) {

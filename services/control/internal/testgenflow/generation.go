@@ -312,6 +312,21 @@ func (r Run) CurrentPlanApproval(attempt int) *GenerationReview {
 	return r.generationApproval(attempt, "plan")
 }
 
+// GenerationOperationKey identifies the dispatch for a worker phase, before any protocol retry.
+func (r Run) GenerationOperationKey(attempt int, phase string) string {
+	if len(r.PlanFeedback) > 0 {
+		switch phase {
+		case "plan":
+			return GenerationPlanFeedbackOperationKey(r.RunID, attempt, r.PlanFeedback[len(r.PlanFeedback)-1])
+		case "code":
+			if plan := r.CurrentPlanApproval(attempt); plan != nil {
+				return GenerationCodeOperationKey(r.RunID, attempt, plan.CheckpointID, true)
+			}
+		}
+	}
+	return WorkKey(r.RunID, "generate", attempt) + ":" + phase
+}
+
 func (r Run) validateGenerationEvent(event Event) error {
 	if event.Checkpoint != nil && event.Type != EventGenerationCheckpointRequested && event.Type != EventGenerationRecovered || event.CheckpointID != "" && event.Type != EventGenerationCheckpointExpired || event.Recovery != nil && event.Type != EventGenerationRecovered || event.Review != nil && event.Type != EventGenerationReviewDecided || event.PlanFeedback != nil && event.Type != EventGenerationPlanFeedback || event.Outcome != "" && event.Type != EventGenerationStopped {
 		return fmt.Errorf("%w: generation payload is not valid for this event type", ErrInvalidEvent)
@@ -322,16 +337,20 @@ func (r Run) validateGenerationEvent(event Event) error {
 		}
 	}
 	if event.Type == EventGenerationRecovered {
-		stage := ""
+		phase := ""
 		if event.Checkpoint != nil {
-			stage = event.Checkpoint.Stage
+			phase = event.Checkpoint.Stage
+			if phase == "analysis" {
+				phase = "analyze"
+			}
 		}
-		wantKey := WorkKey(r.RunID, "generate", len(r.Attempts)) + ":" + stage
-		if stage == "plan" && len(r.PlanFeedback) > 0 {
-			wantKey = GenerationPlanFeedbackOperationKey(r.RunID, len(r.Attempts), r.PlanFeedback[len(r.PlanFeedback)-1])
+		wantKey := r.GenerationOperationKey(len(r.Attempts), phase)
+		validKey := event.Recovery != nil && event.Recovery.OperationKey == wantKey
+		for retry := 1; !validKey && event.Recovery != nil && retry <= MaxProtocolValidationRetries; retry++ {
+			validKey = event.Recovery.OperationKey == GenerationProtocolRetryKey(wantKey, retry)
 		}
-		if event.Recovery == nil || event.Recovery.OperationKey != wantKey || !sha256Pattern.MatchString(event.Recovery.InputDigest) || event.Checkpoint == nil || stage != "analysis" && stage != "plan" {
-			return fmt.Errorf("%w: generation recovery must bind the current Analyze or Plan operation and checkpoint", ErrInvalidEvent)
+		if !validKey || !sha256Pattern.MatchString(event.Recovery.InputDigest) || phase != "analyze" && phase != "plan" && phase != "code" {
+			return fmt.Errorf("%w: generation recovery must bind the current operation and checkpoint", ErrInvalidEvent)
 		}
 	}
 	if r.Status == StatusWaitingReview && event.Type != EventGenerationReviewDecided && event.Type != EventGenerationCheckpointExpired && event.Type != EventGenerationPlanFeedback && event.Type != EventCancelRequested {
@@ -366,8 +385,9 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 		return fmt.Errorf("%w: generation event requires an active model generation attempt", ErrInvalidTransition)
 	}
 	switch event.Type {
-	case EventGenerationCheckpointRequested:
-		if r.Status != StatusRunning || r.Checkpoint != nil || event.Checkpoint == nil {
+	case EventGenerationCheckpointRequested, EventGenerationRecovered:
+		recovering := event.Type == EventGenerationRecovered
+		if recovering && r.Status != StatusOutcomeUnknown || !recovering && r.Status != StatusRunning || r.Checkpoint != nil || event.Checkpoint == nil {
 			return fmt.Errorf("%w: generation checkpoint is not expected", ErrInvalidTransition)
 		}
 		checkpoint := *event.Checkpoint
@@ -375,6 +395,9 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 			return err
 		}
 		planApproval := r.generationApproval(checkpoint.Attempt, "plan")
+		if recovering && checkpoint.Stage == "code" && (planApproval == nil || checkpoint.PlanCheckpointID != planApproval.CheckpointID || checkpoint.PlanRevision != planApproval.PlanRevision) {
+			return fmt.Errorf("%w: recovered Code checkpoint must bind the current approved Plan", ErrInvalidTransition)
+		}
 		planRevisionMismatch := checkpoint.Stage == "plan" && (checkpoint.PlanRevision > 0 && checkpoint.PlanRevision != r.NextPlanRevision(checkpoint.ArtifactRef) || r.PlanRevision > 0 && checkpoint.PlanRevision == 0)
 		if checkpoint.Stage == "code" && planApproval != nil && (checkpoint.PlanRevision > 0 && checkpoint.PlanRevision != planApproval.PlanRevision || planApproval.PlanRevision > 0 && checkpoint.PlanRevision == 0) {
 			planRevisionMismatch = true
@@ -389,6 +412,9 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 			next.PlanArtifactRef = checkpoint.ArtifactRef
 		}
 		next.Status = StatusWaitingReview
+		if recovering {
+			next.LastError = ""
+		}
 	case EventGenerationCheckpointExpired:
 		if r.Status != StatusWaitingReview || r.Checkpoint == nil || event.CheckpointID == "" || event.CheckpointID != r.Checkpoint.ID || event.OccurredAt.Before(r.Checkpoint.ExpiresAt) {
 			return fmt.Errorf("%w: only the current expired checkpoint may be resumed", ErrInvalidTransition)
@@ -396,23 +422,6 @@ func (next *Run) applyGenerationEvent(r Run, event Event) error {
 		next.ExpiredCheckpointIDs = append(slices.Clone(r.ExpiredCheckpointIDs), event.CheckpointID)
 		next.Checkpoint = nil
 		next.Status = StatusRunning
-	case EventGenerationRecovered:
-		if r.Status != StatusOutcomeUnknown || r.Checkpoint != nil || event.Checkpoint == nil {
-			return fmt.Errorf("%w: only an unknown run without a checkpoint can recover a completed generation stage", ErrInvalidTransition)
-		}
-		checkpoint := *event.Checkpoint
-		feedbackSupersedesMismatch := checkpoint.Stage == "plan" && (len(r.PlanFeedback) > 0 && checkpoint.SupersedesCheckpointID != r.PlanFeedback[len(r.PlanFeedback)-1].PlanCheckpointID || len(r.PlanFeedback) == 0 && checkpoint.SupersedesCheckpointID != "")
-		planRevisionMismatch := checkpoint.PlanRevision > 0 && checkpoint.PlanRevision != r.NextPlanRevision(checkpoint.ArtifactRef) || r.PlanRevision > 0 && checkpoint.PlanRevision == 0
-		if checkpoint.Stage != "analysis" && checkpoint.Stage != "plan" || checkpoint.Stage == "plan" && r.generationApproval(checkpoint.Attempt, "analysis") == nil || feedbackSupersedesMismatch || planRevisionMismatch || checkpoint.Validate(r) != nil || checkpoint.IssuedRevision != 0 && checkpoint.IssuedRevision != event.ExpectedRevision+1 || !checkpoint.ExpiresAt.After(event.OccurredAt) || slices.Contains(r.ExpiredCheckpointIDs, checkpoint.ID) {
-			return fmt.Errorf("%w: recovered stage checkpoint is invalid", ErrInvalidTransition)
-		}
-		next.Checkpoint = &checkpoint
-		if checkpoint.Stage == "plan" && checkpoint.PlanRevision > 0 {
-			next.PlanRevision = checkpoint.PlanRevision
-			next.PlanArtifactRef = checkpoint.ArtifactRef
-		}
-		next.Status = StatusWaitingReview
-		next.LastError = ""
 	case EventGenerationReviewDecided:
 		if event.Review == nil {
 			return fmt.Errorf("%w: generation review payload is required", ErrInvalidEvent)

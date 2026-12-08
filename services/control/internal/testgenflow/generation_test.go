@@ -234,8 +234,11 @@ func TestUnknownModelRunRecoversOnlyToEvidenceBoundPlanReview(t *testing.T) {
 		"wrong phase key": func(_ *GenerationCheckpoint, r *GenerationRecovery) {
 			r.OperationKey = WorkKey(unknown.RunID, "generate", 1) + ":code"
 		},
-		"wrong digest":    func(_ *GenerationCheckpoint, r *GenerationRecovery) { r.InputDigest = "not-a-digest" },
-		"code checkpoint": func(c *GenerationCheckpoint, _ *GenerationRecovery) { *c = modelCheckpoint(unknown, "code") },
+		"wrong digest": func(_ *GenerationCheckpoint, r *GenerationRecovery) { r.InputDigest = "not-a-digest" },
+		"Code without approved Plan": func(c *GenerationCheckpoint, r *GenerationRecovery) {
+			*c = modelCheckpoint(unknown, "code")
+			r.OperationKey = WorkKey(unknown.RunID, "generate", 1) + ":code"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, r := checkpoint, recovery
@@ -249,6 +252,31 @@ func TestUnknownModelRunRecoversOnlyToEvidenceBoundPlanReview(t *testing.T) {
 	}
 	assertGenerationEventRejected(t, unknown, Event{Type: EventGenerationCheckpointRequested, Checkpoint: &checkpoint})
 	assertGenerationEventRejected(t, updated, Event{Type: EventGenerationRecovered, Checkpoint: &checkpoint, Recovery: &recovery})
+}
+
+func TestUnknownCodeRecoveryRequiresCurrentPlanBinding(t *testing.T) {
+	run := approveModelReview(t, waitingModelReview(t, startGeneration(t, modelRun(t)), "plan"))
+	plan := run.CurrentPlanApproval(1)
+	unknown := apply(t, run, Event{Type: EventOutcomeUnknown, Diagnostic: "generation evidence retained but completion acknowledgement unknown"}, run.UpdatedAt.Add(time.Second))
+	checkpoint := modelCheckpoint(unknown, "code")
+	checkpoint.PlanCheckpointID = plan.CheckpointID
+	checkpoint.PlanRevision = plan.PlanRevision
+	recovery := GenerationRecovery{OperationKey: WorkKey(unknown.RunID, "generate", 1) + ":code", InputDigest: digest([]byte("exact Code operation input"))}
+	for name, mutate := range map[string]func(*GenerationCheckpoint){
+		"missing Plan checkpoint": func(c *GenerationCheckpoint) { c.PlanCheckpointID = "" },
+		"wrong Plan checkpoint":   func(c *GenerationCheckpoint) { c.PlanCheckpointID = "other-plan" },
+		"wrong Plan revision":     func(c *GenerationCheckpoint) { c.PlanRevision++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := checkpoint
+			mutate(&c)
+			assertGenerationEventRejected(t, unknown, Event{Type: EventGenerationRecovered, Checkpoint: &c, Recovery: &recovery})
+		})
+	}
+	updated := apply(t, unknown, Event{Type: EventGenerationRecovered, Checkpoint: &checkpoint, Recovery: &recovery}, unknown.UpdatedAt.Add(time.Second))
+	if updated.Status != StatusWaitingReview || updated.Checkpoint == nil || *updated.Checkpoint != checkpoint || updated.LastError != "" {
+		t.Fatalf("recovery did not reopen the exact Code checkpoint: %#v", updated)
+	}
 }
 
 func TestGenerationReviewRequiresAttributionAndExactUnexpiredScope(t *testing.T) {

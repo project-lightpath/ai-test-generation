@@ -245,7 +245,18 @@ func TestApprovedPlanFeedbackSupersedesPlanAndRequiresFreshReview(t *testing.T) 
 		t.Fatalf("Plan operation did not receive identity-bound feedback: %#v", feedbackPlanCall)
 	}
 	approvedSuccessor := h.review(t, successor, "approve", nil)
-	code := h.checkpoint(t, "code")
+	h.model.unknownAfterComplete = "code"
+	h.drive(t)
+	unknown = h.run(t)
+	codeKey := testgenflow.GenerationCodeOperationKey(unknown.RunID, 1, successor.Checkpoint.ID, true)
+	if unknown.Status != testgenflow.StatusOutcomeUnknown || h.operation(t, codeKey).State != "unknown" {
+		t.Fatalf("Code operation was not left unknown under the successor Plan: %#v", unknown)
+	}
+	recovery = h.request(http.MethodPost, "/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision})
+	if recovery.Code != http.StatusAccepted {
+		t.Fatalf("recover Code after Plan feedback: %d %s", recovery.Code, recovery.Body.String())
+	}
+	code := h.run(t)
 	if code.Checkpoint.PlanCheckpointID != successor.Checkpoint.ID || code.Checkpoint.PlanRevision != successor.Checkpoint.PlanRevision || approvedSuccessor.Reviews[len(approvedSuccessor.Reviews)-1].PlanRevision != 2 || approvedSuccessor.Checkpoint != nil || len(h.worker.executions) != 1 {
 		t.Fatalf("Code checkpoint did not require the successor Plan approval: code=%#v approved=%#v executions=%v", code.Checkpoint, approvedSuccessor, h.worker.phases())
 	}
@@ -702,6 +713,94 @@ func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission
 	approved := h.review(t, checkpoint, "approve", nil)
 	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 2 {
 		t.Fatalf("recovered Plan did not enter normal human review flow: %#v", approved)
+	}
+}
+
+func TestGenerationServiceReconcilesUnknownAnalyzeAndCodeWithoutModelResubmission(t *testing.T) {
+	for _, tt := range []struct {
+		name, phase, stage string
+		retry, repair      bool
+	}{
+		{name: "Analyze", phase: "analyze", stage: "analysis"},
+		{name: "Code", phase: "code", stage: "code"},
+		{name: "Code protocol retry", phase: "code", stage: "code", retry: true},
+		{name: "Code on repair attempt", phase: "code", stage: "code", repair: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newGenerationServiceFixture(t, true)
+			h.create(t)
+			if tt.repair {
+				h.worker.focusedFailures = 1
+				h.review(t, h.checkpoint(t, "plan"), "approve", nil)
+				h.review(t, h.checkpoint(t, "code"), "approve", []string{"test:generated/human-selected"})
+			}
+			if tt.retry {
+				h.model.retryableOnce = map[string]bool{tt.phase: true}
+			}
+			h.model.unknownAfterComplete = tt.phase
+			var plan *testgenflow.GenerationCheckpoint
+			if tt.phase == "code" {
+				waiting := h.checkpoint(t, "plan")
+				plan = waiting.Checkpoint
+				h.review(t, waiting, "approve", nil)
+				h.drive(t)
+			} else {
+				for range 5 {
+					if h.run(t).Status == testgenflow.StatusOutcomeUnknown {
+						break
+					}
+					h.drive(t)
+				}
+			}
+			unknown := h.run(t)
+			if unknown.Status != testgenflow.StatusOutcomeUnknown {
+				t.Fatalf("did not reach unknown %s: %#v", tt.phase, unknown)
+			}
+			key := testgenflow.WorkKey(unknown.RunID, "generate", unknown.AttemptCount()) + ":" + tt.phase
+			if tt.retry {
+				key = testgenflow.GenerationProtocolRetryKey(key, 1)
+			}
+			op := h.operation(t, key)
+			if op.State != "unknown" {
+				t.Fatalf("operation was not left unknown: %#v", op)
+			}
+			calls := len(h.model.calls)
+			executions := h.worker.phases()
+			path := "/test-generation-runs/" + unknown.RunID + "/reconcile"
+			body := map[string]any{"expected_revision": unknown.Revision}
+			h.service = h.restart(t)
+			if tt.name == "Code" {
+				altered := op
+				altered.InputDigest = artifact.Digest([]byte("not the approved Code input"))
+				h.repository.operations[unknown.RunID][key] = altered
+				conflict := h.request(http.MethodPost, path, body)
+				if conflict.Code != http.StatusConflict || !strings.Contains(conflict.Body.String(), "generation_reconciliation_operation_conflict") || len(h.model.calls) != calls || !reflect.DeepEqual(h.run(t), unknown) {
+					t.Fatalf("mismatched input reached the worker or changed the run: %d %s", conflict.Code, conflict.Body.String())
+				}
+				h.repository.operations[unknown.RunID][key] = op
+			}
+			response := h.request(http.MethodPost, path, body)
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("reconcile: %d %s", response.Code, response.Body.String())
+			}
+			got := h.run(t)
+			checkpoint := got.Checkpoint
+			if got.Status != testgenflow.StatusWaitingReview || got.Revision != unknown.Revision+1 || got.LastError != "" || !reflect.DeepEqual(got.Reviews, unknown.Reviews) || !reflect.DeepEqual(got.Attempts, unknown.Attempts) || checkpoint == nil || checkpoint.Stage != tt.stage || checkpoint.ArtifactRef != h.model.jobs[key].ArtifactRef || checkpoint.IssuedRevision != got.Revision {
+				t.Fatalf("reconciliation changed prior state or did not bind the exact review: %#v", got)
+			}
+			if plan != nil && (checkpoint.PlanCheckpointID != plan.ID || checkpoint.PlanRevision != plan.PlanRevision) {
+				t.Fatalf("recovered Code was not bound to the approved Plan: %#v", checkpoint)
+			}
+			if len(h.model.calls) != calls+1 {
+				t.Fatalf("expected only one recovery observation, got %#v", h.model.calls)
+			}
+			if call := h.model.calls[calls]; !call.RecoveryOnly || !call.Work.ReconcileOnly || call.Work.IdempotencyKey != key || call.Phase != tt.phase || h.operation(t, key).State != "completed" || !slices.Equal(h.worker.phases(), executions) {
+				t.Fatalf("recovery redispatched generation, did not finish the operation, or bypassed review: %#v", call)
+			}
+			if replay := h.request(http.MethodPost, path, body); replay.Code != http.StatusConflict || len(h.model.calls) != calls+1 || h.run(t).Revision != got.Revision {
+				t.Fatalf("reused recovery revision changed state: %d %s", replay.Code, replay.Body.String())
+			}
+		})
 	}
 }
 
@@ -1361,8 +1460,16 @@ func (r *generationMemoryRepository) BeginTestGenerationOperation(_ context.Cont
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
 		}
 		plan := run.CurrentPlanApproval(len(run.Attempts))
-		if plan == nil || key != testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0) {
+		if plan == nil {
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		base := testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0)
+		if key != base {
+			prior := r.operations[claim.RunID][base]
+			var result agentworker.StageResult
+			if key != testgenflow.GenerationProtocolRetryKey(base, 1) || prior.Kind != kind || prior.State != "completed" || json.Unmarshal(prior.Result, &result) != nil || result.Status != "inconclusive" || !result.Retryable {
+				return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+			}
 		}
 	}
 	if op, exists := r.operations[claim.RunID][key]; exists {

@@ -2,6 +2,7 @@
 """Build, deploy, and verify the standalone ATG demo on loopback Podman."""
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import getpass
@@ -30,6 +31,16 @@ ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "deploy/development-harness"
 JAVA = ROOT / "workers/java17-maven"
 RUN_ID = re.compile(r"testgen-run-[a-f0-9]{32}")
+CREDENTIAL_FILES = ("model-key", "control-token")
+EVIDENCE_SCAN_BYTES = 1024 * 1024 * 1024
+EVIDENCE_SCAN_ENTRIES = 10000
+EVIDENCE_SCAN_CHUNK = 256 * 1024
+RUN_STATUSES = ("queued", "running", "cancel_requested", "completed", "failed", "cancelled",
+                "outcome_unknown", "waiting_review", "rejected", "blocked")
+RUN_STAGES = ("source", "verify_commit", "baseline_package", "generate_tests", "artifact_input", "focused_test",
+              "final_verify", "open_pr", "publish_patch", "done")
+OPERATION_KINDS = ("source", "artifact_input", "generation:analyze", "generation:plan", "generation:code",
+                   "generation:materialize", "execution:package", "execution:focused_tests", "execution:verify", "cancel")
 
 
 @dataclass(frozen=True)
@@ -100,14 +111,52 @@ def stop(process):
             process.wait()
 
 
+def remove_credentials(work):
+    error = None
+    for filename in CREDENTIAL_FILES:
+        try:
+            (work / filename).unlink(missing_ok=True)
+        except OSError as exc:
+            error = exc
+    if error is not None:
+        raise error
+
+
+def check_evidence(work, credentials):
+    needles = {form.encode() for value in credentials if value for form in (value, json.dumps(value)[1:-1])}
+    overlap = max(map(len, needles), default=1) - 1
+    pending = [work]
+    remaining_bytes, remaining_entries = EVIDENCE_SCAN_BYTES, EVIDENCE_SCAN_ENTRIES
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                remaining_entries -= 1
+                if remaining_entries < 0 or any(needle in os.fsencode(entry.name) for needle in needles):
+                    raise ValueError("unverified evidence")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    raise ValueError("unverified evidence")
+                if entry.stat(follow_symlinks=False).st_size > remaining_bytes:
+                    raise ValueError("unverified evidence")
+                with open(entry.path, "rb") as evidence:
+                    previous = b""
+                    while chunk := evidence.read(min(EVIDENCE_SCAN_CHUNK, remaining_bytes + 1)):
+                        remaining_bytes -= len(chunk)
+                        data = previous + chunk
+                        if remaining_bytes < 0 or any(needle in data for needle in needles):
+                            raise ValueError("unverified evidence")
+                        previous = data[-overlap:] if overlap else b""
+
+
 def save_results(work, scenario, started_ms):
-    for filename in ("model-key", "control-token"):
-        (work / filename).unlink(missing_ok=True)
     parent = ROOT / "results" / scenario
     suffix = 0
     while True:
         target = parent / (str(started_ms) if not suffix else f"{started_ms}-{suffix}")
-        subprocess.run(["git", "check-ignore", "-q", "--", str(target)], cwd=ROOT, check=True)
+        subprocess.run(["git", "check-ignore", "-q", "--", str(target)], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         parent.mkdir(parents=True, exist_ok=True)
         try:
             target.mkdir()  # Reserve the path without overwriting another run.
@@ -120,7 +169,7 @@ def save_results(work, scenario, started_ms):
     return target
 
 
-def verify_run(a, work, profile, objective, context, env, client, state):
+def verify_run(a, work, profile, objective, context, env, client, state, credentials=()):
     command = [sys.executable, "-u", str(ROOT / "scripts/validate_local_execution.py"), "--live-model", "--url", client.url,
                "--profile", str(work / profile), "--canonical-objective", str(work / objective),
                "--output", str(work / "summary.json"), "--timeout-seconds", str(a.timeout_seconds)]
@@ -138,24 +187,28 @@ def verify_run(a, work, profile, objective, context, env, client, state):
                 log.flush()
                 try:
                     event = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     if line.startswith("local execution validation failed:"):
-                        print(line, end="", file=sys.stderr, flush=True)
+                        print("Local execution validation failed; see verifier.log in retained evidence.",
+                              file=sys.stderr, flush=True)
                     continue
                 if not isinstance(event, dict):
                     continue
                 candidate = event.get("run_id")
                 if isinstance(candidate, str) and RUN_ID.fullmatch(candidate) and state.get("run_id") != candidate:
                     state["run_id"] = candidate
-                    print(f"Run: {candidate}", flush=True)
-                if isinstance(event.get("revision"), int):
-                    state.update(status=event["status"], stage=event["stage"], revision=event["revision"])
-                    stage = event.get("review_stage") or {
+                    if not any(value and value in candidate for value in credentials):
+                        print(f"Run: {candidate}", flush=True)
+                status, stage, revision = event.get("status"), event.get("stage"), event.get("revision")
+                if type(revision) is int and status in RUN_STATUSES and stage in RUN_STAGES:
+                    state.update(status=status, stage=stage, revision=revision)
+                    review_stage = event.get("review_stage")
+                    label = review_stage if review_stage in ("analysis", "plan", "code") else {
                         "final_verify": "rerun baseline and accepted tests",
                         "publish_patch": "finalize local patch and evidence",
-                    }.get(event["stage"], event["stage"])
-                    print(f"  {event['status']} | {stage} | run revision {event['revision']}", flush=True)
-                    if event["status"] == "waiting_review" and (a.test_only or a.review == "manual"):
+                    }.get(stage, stage)
+                    print(f"  {status} | {label} | run revision {revision}", flush=True)
+                    if status == "waiting_review" and (a.test_only or a.review == "manual"):
                         print("  Inspect the checkpoint artifact and submit a review from another terminal.", flush=True)
         return verifier.wait()
     finally:
@@ -211,6 +264,31 @@ def explain_operation_failure(kind, state, diagnostic, retryable):
     return None
 
 
+def operation_failures(data):
+    document = json.loads(data)
+    operations = document.get("operations", []) if isinstance(document, dict) else None
+    if not isinstance(operations, list):
+        raise ValueError("invalid operations response")
+    failures = deque(maxlen=8)
+    for op in operations:
+        if not isinstance(op, dict):
+            continue
+        kind, state = op.get("kind"), op.get("state")
+        if kind not in OPERATION_KINDS or state not in ("prepared", "dispatched", "completed", "failed", "unknown"):
+            continue
+        result = op.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        outcome = result.get("status")
+        if outcome not in ("failed", "blocked", "inconclusive"):
+            outcome = None
+        if state != "completed" or outcome or result.get("Succeeded") is False:
+            diagnostic = next((value for value in (op.get("diagnostic"), result.get("diagnostic"), result.get("Diagnostic"))
+                               if isinstance(value, str) and value), "")
+            failures.append((kind, state, outcome, diagnostic, result.get("retryable")))
+    return failures
+
+
 def retain_worker_diagnostics(podman, work, workers):
     # Do not archive full inspect output, container logs, or /work contents.
     snapshot = []
@@ -260,14 +338,57 @@ def retain_postgres_startup_log(podman, work, container):
 def main(argv=None):
     a = options(argv)
     scenario = SCENARIOS[a.scenario]
-    profile, objective, context = scenario.profile, scenario.objective, scenario.context
     review = "configured on existing service" if a.test_only else a.review
-    print(f"Scenario: {a.scenario}; review: {review}; profile: {profile}; controller: 127.0.0.1:{a.port}", flush=True)
+    print(f"Scenario: {a.scenario}; review: {review}; profile: {scenario.profile}; controller: 127.0.0.1:{a.port}", flush=True)
     if not a.test_only:
         print(f"Model: {a.model_id} at {a.model_endpoint}; {'reuse' if a.skip_build else 'build'} local images", flush=True)
     if a.dry_run:
         return 0
 
+    work = None
+    cleaning = interrupted = False
+    handlers = {}
+
+    def handle_interrupt(signum, frame):
+        nonlocal interrupted
+        # Interrupt foreground work once; later signals must not interrupt cleanup.
+        first = not interrupted
+        interrupted = True
+        if first and not cleaning:
+            raise KeyboardInterrupt
+
+    def begin_cleanup():
+        nonlocal cleaning
+        cleaning = True
+        return interrupted
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, handle_interrupt)
+        status = 1
+        work = Path(tempfile.mkdtemp(prefix="atg-deploy-test-", dir="/tmp"))
+        status = run_demo(a, work, begin_cleanup)
+    except KeyboardInterrupt:
+        status = 130
+    finally:
+        begin_cleanup()
+        try:
+            if work is not None:
+                remove_credentials(work)
+        except OSError:
+            print("Could not remove temporary credential files; restrict access to the private work directory.",
+                  file=sys.stderr)
+            status = 1
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    return 130 if interrupted else status
+
+
+def run_demo(a, work, begin_cleanup):
+    scenario = SCENARIOS[a.scenario]
+    profile, objective, context = scenario.profile, scenario.objective, scenario.context
+    review = "configured on existing service" if a.test_only else a.review
     started_ms = time.time_ns() // 1_000_000
     started_monotonic_ns = time.monotonic_ns()
     started_utc = datetime.fromtimestamp(started_ms / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -275,22 +396,16 @@ def main(argv=None):
     os.environ["no_proxy"] = ",".join(filter(None, (os.getenv("no_proxy", os.getenv("NO_PROXY", "")), "127.0.0.1")))
     base = f"http://127.0.0.1:{a.port}"
     client = None
-    if a.test_only:
-        try:
-            client = Client(base, os.getenv("ATG_DEVELOPMENT_BEARER_TOKEN", ""))
-        except ValueError as exc:
-            print(f"Demo failed: {exc}", file=sys.stderr)
-            return 1
-    else:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", a.port))
-    work = Path(tempfile.mkdtemp(prefix="atg-deploy-test-", dir="/tmp"))
+    credentials = set()
     db = "atg-demo-" + secrets.token_hex(6)
     env = os.environ.copy()
     env = {key: value for key, value in env.items() if not key.startswith("ATG_")
            and key not in {"ENMAAS_API_KEY", "OPENAI_API_KEY", "RHAI_API_KEY"}}
 
     def podman(*args, **kwargs):
+        if not kwargs.get("capture_output"):
+            kwargs.setdefault("stdout", subprocess.DEVNULL)
+            kwargs.setdefault("stderr", subprocess.DEVNULL)
         return subprocess.run(["podman", *args], cwd=ROOT, env=env, check=True, timeout=kwargs.pop("timeout", 60), **kwargs)
 
     controller = container = None
@@ -313,9 +428,10 @@ def main(argv=None):
             model_key = os.environ.get("ENMAAS_API_KEY") or getpass.getpass("Approved model API key: ")
         if not model_key or any(c.isspace() for c in model_key):
             raise ValueError("provider key must be nonempty and contain no whitespace")
+        credentials.add(model_key)
         (work / "model-key").write_text(model_key)
-        del model_key
         token = secrets.token_hex(24)
+        credentials.add(token)
         (work / "control-token").write_text(token + "\n")
         policy = json.loads((ROOT / "workers/generation/policy-pydantic.example.json").read_text())
         policy["model"].update(endpoint=a.model_endpoint, name=a.model_id)
@@ -324,14 +440,17 @@ def main(argv=None):
         for filename, args in (("atg-revision.txt", ["git", "rev-parse", "HEAD"]),
                                ("atg-worktree.diff", ["git", "diff", "--binary", "HEAD"])):
             with (work / filename).open("wb") as output:
-                subprocess.run(args, cwd=ROOT, env=env, stdout=output, check=True)
+                subprocess.run(args, cwd=ROOT, env=env, stdout=output, stderr=subprocess.DEVNULL, check=True)
         if not a.skip_build:
-            subprocess.run(["make", "-C", "services/control", "build"], cwd=ROOT, env=env, check=True, timeout=600)
-            podman("build", "--pull=missing", "-t", a.maven_image, "-f", str(JAVA / "Containerfile"), str(JAVA), timeout=900)
-            podman("build", "--pull=missing", "--build-arg",
-                   "PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df",
-                   "--build-arg", "HARNESS=pydantic_ai", "-t", a.generation_image,
-                   "-f", "workers/generation/Containerfile", ".", timeout=900)
+            with (work / "build.log").open("wb") as output:
+                subprocess.run(["make", "-C", "services/control", "build"], cwd=ROOT, env=env,
+                               stdout=output, stderr=subprocess.STDOUT, check=True, timeout=600)
+                podman("build", "--pull=missing", "-t", a.maven_image, "-f", str(JAVA / "Containerfile"), str(JAVA),
+                       stdout=output, stderr=subprocess.STDOUT, timeout=900)
+                podman("build", "--pull=missing", "--build-arg",
+                       "PYTHON_BASE=docker.io/library/python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df",
+                       "--build-arg", "HARNESS=pydantic_ai", "-t", a.generation_image,
+                       "-f", "workers/generation/Containerfile", ".", stdout=output, stderr=subprocess.STDOUT, timeout=900)
         with (work / "images.txt").open("w") as output:
             podman("image", "inspect", "--format", "{{.Id}}", a.maven_image, a.generation_image, stdout=output)
         binary = ROOT / "services/control/bin/atg-control"
@@ -384,23 +503,46 @@ def main(argv=None):
             print(f"Use the manual review API at {base}; token file: {work / 'control-token'}", flush=True)
 
     try:
+        if a.test_only:
+            token = os.getenv("ATG_DEVELOPMENT_BEARER_TOKEN", "")
+            credentials.add(token)
+            client = Client(base, token)
+        else:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", a.port))
         for path in [JAVA / profile, HARNESS / objective] + ([HARNESS / context] if context else []):
             shutil.copyfile(path, work / path.name)
         if not a.test_only:
             start_owned_stack()
-        status = verify_run(a, work, profile, objective, context, env, client, state)
+        status = verify_run(a, work, profile, objective, context, env, client, state, credentials)
         if status == 0:
             result_rows = verified_result(work, state.get("run_id"))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         status = status or 1
-        print(f"Demo failed: {exc}", file=sys.stderr)
+        print(f"Demo failed ({type(exc).__name__}); see retained logs if available.", file=sys.stderr)
     except KeyboardInterrupt:
         status = 130
     finally:
-        if container is None and cidfile.is_file():
-            candidate = cidfile.read_text().strip()
-            if re.fullmatch(r"[0-9a-f]{64}", candidate):
-                container = candidate
+        begin_cleanup()
+        # Unlink before fallible evidence capture and resource teardown. The main
+        # finalizer also attempts this if cleanup itself is not reached.
+        scrubbed = False
+        try:
+            remove_credentials(work)
+            scrubbed = True
+        except OSError:
+            status = status or 1
+        if container is None:
+            try:
+                with cidfile.open() as stream:
+                    candidate = stream.read(66).strip()
+                if re.fullmatch(r"[0-9a-f]{64}", candidate):
+                    container = candidate
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                print("Could not read the disposable PostgreSQL container ID.", file=sys.stderr)
+                status = status or 1
         run_id = state.get("run_id")
         if run_id and client:
             for suffix, filename in (("", "run.json"), ("/operations", "operations.json")):
@@ -408,19 +550,17 @@ def main(argv=None):
                     data = client.call(f"/test-generation-runs/{run_id}{suffix}")
                     (work / filename).write_bytes(data)
                     if suffix and result_rows is None:
-                        for op in json.loads(data).get("operations", []):
-                            result = op.get("result")
-                            if not isinstance(result, dict):
-                                result = {}
-                            outcome = result.get("status")
-                            if op.get("state") != "completed" or outcome in ("failed", "blocked", "inconclusive") or result.get("Succeeded") is False:
-                                failed_operations.append((op["kind"], op["state"], outcome,
-                                                          op.get("diagnostic") or result.get("diagnostic") or result.get("Diagnostic"),
-                                                          result.get("retryable")))
-                except (OSError, ValueError) as exc:
-                    print(f"Could not retain {filename}: {exc}", file=sys.stderr)
+                        failed_operations = operation_failures(data)
+                except (OSError, ValueError, TypeError, RecursionError):
+                    print(f"Could not collect or interpret {filename}.", file=sys.stderr)
                     status = status or 1
-        stop(controller)
+        controller_stopped = False
+        try:
+            stop(controller)
+            controller_stopped = True
+        except (OSError, subprocess.SubprocessError):
+            print("Controller cleanup failed.", file=sys.stderr)
+            status = status or 1
         if run_id and not a.test_only:
             try:
                 label = hashlib.sha256(run_id.encode()).hexdigest()
@@ -433,8 +573,8 @@ def main(argv=None):
                         except OSError:
                             print("Could not save worker diagnostics", file=sys.stderr)
                     podman("rm", "-f", *workers, stdout=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(f"Run worker cleanup failed: {exc}", file=sys.stderr)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print("Run worker cleanup failed.", file=sys.stderr)
                 status = status or 1
         if container and not database_ready:
             try:
@@ -444,52 +584,68 @@ def main(argv=None):
                 print("Could not retain disposable PostgreSQL startup logs.", file=sys.stderr)
             try:
                 podman("rm", "-f", container, stdout=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(f"Database cleanup failed for {db}: {exc}", file=sys.stderr)
+            except (OSError, subprocess.SubprocessError):
+                print(f"Database cleanup failed for {db}.", file=sys.stderr)
+                status = status or 1
         elif container:
             try:
                 with (work / "database.sql").open("wb") as output:
                     podman("exec", container, "pg_dump", "-U", "atg", "-d", "atg", stdout=output)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(f"Database export failed: {exc}; left {db} running for recovery", file=sys.stderr)
+            except (OSError, subprocess.SubprocessError):
+                print(f"Database export failed; left {db} running for recovery.", file=sys.stderr)
                 status = status or 1
             else:
                 try:
                     podman("stop", container, stdout=subprocess.DEVNULL)
                     podman("rm", container, stdout=subprocess.DEVNULL)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    print(f"Database cleanup failed: {exc}", file=sys.stderr)
+                except (OSError, subprocess.SubprocessError):
+                    print(f"Database cleanup failed for {db}.", file=sys.stderr)
                     status = status or 1
-        result_dir = work
+        result_dir = None
         try:
-            result_dir = save_results(work, a.scenario, started_ms)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"Evidence move failed: {exc}; inspect {work}", file=sys.stderr)
+            if not scrubbed or not controller_stopped:
+                raise ValueError("evidence cannot be scanned safely")
+            check_evidence(work, credentials)
+        except (OSError, ValueError):
+            print("Evidence withheld: credential removal, controller shutdown, or evidence scan did not pass.", file=sys.stderr)
+            print(f"Unverified evidence remains private at {work}; do not share it without inspection.", file=sys.stderr)
             status = status or 1
+        else:
+            try:
+                result_dir = save_results(work, a.scenario, started_ms)
+            except (OSError, subprocess.SubprocessError):
+                print(f"Evidence move failed; inspect {work}.", file=sys.stderr)
+                status = status or 1
+        if begin_cleanup():
+            status = 130
+            result_rows = None
         if result_rows is not None:
             print("PASS: demo verification succeeded" + ("; retention or cleanup failed" if status else ""))
         else:
             print("FAIL: demo verification interrupted" if status == 130 else "FAIL: demo verification did not pass")
             if "revision" in state:
                 print(f"Last observed state: {state['status']} / {state['stage']} at run revision {state['revision']}")
-            for kind, operation_state, outcome, diagnostic, retryable in failed_operations[-8:]:
-                diagnostic = diagnostic or "no diagnostic recorded"
+            for kind, operation_state, outcome, diagnostic, retryable in failed_operations:
                 explanation = explain_operation_failure(kind, operation_state, diagnostic, retryable)
                 if explanation:
                     print(explanation)
-                printable = "".join(c if c.isprintable() else " " for c in diagnostic[:240])
                 detail = f" (reported {outcome or 'failed'})" if operation_state == "completed" else ""
-                print(f"Operation: {kind} / {operation_state}{detail}: {printable}")
-        print(f"Scenario: {a.scenario}; run: {run_id or 'not obtained'}; review: {review}")
+                print(f"Operation: {kind} / {operation_state}{detail}")
+            if failed_operations and result_dir is not None:
+                print("Recorded diagnostics: operations.json in the results directory.")
+        display_run_id = run_id or "not obtained"
+        if run_id and any(value and value in run_id for value in credentials):
+            display_run_id = "withheld"
+        print(f"Scenario: {a.scenario}; run: {display_run_id}; review: {review}")
         print(f"Started: {started_utc}")
-        if result_rows is not None:
+        if result_rows is not None and result_dir is not None and not any(
+                value and value in row for value in credentials for row in result_rows):
             print("\n".join(result_rows))
-        print(f"Results: {result_dir}")
+        print(f"Results: {result_dir or 'not published'}")
         elapsed_seconds = (time.monotonic_ns() - started_monotonic_ns) / 1_000_000_000
         print(f"Total elapsed: {elapsed_seconds:.1f} s")
     return status
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     sys.exit(main())

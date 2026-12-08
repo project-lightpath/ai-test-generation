@@ -4,11 +4,14 @@ on:
   pull_request:
     paths:
       - ".dockerignore"
+      - ".gitignore"
       - ".github/workflows/atg-control.yml"
       - "contracts/**"
       - "deploy/**"
       - "scripts/validate_local_execution.py"
       - "scripts/deploy_test_atg.py"
+      - "scripts/__init__.py"
+      - "tests/__init__.py"
       - "tests/component/**"
       - "services/control/**"
       - "services/generation-worker/**"
@@ -18,11 +21,14 @@ on:
     branches: [main]
     paths:
       - ".dockerignore"
+      - ".gitignore"
       - ".github/workflows/atg-control.yml"
       - "contracts/**"
       - "deploy/**"
       - "scripts/validate_local_execution.py"
       - "scripts/deploy_test_atg.py"
+      - "scripts/__init__.py"
+      - "tests/__init__.py"
       - "tests/component/**"
       - "services/control/**"
       - "services/generation-worker/**"
