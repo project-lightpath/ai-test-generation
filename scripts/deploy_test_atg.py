@@ -49,10 +49,13 @@ class Scenario:
     objective: str
     context: str | None = None
     required_review_mode: str | None = None
+    differential_test_limit: int | None = None
 
 
 SCENARIOS = {
     "creditcheck": Scenario("profile-quality-credit-check-online.json", "creditcheck-objective.json"),
+    "creditcheck-bounded": Scenario("profile-quality-credit-check-online.json", "creditcheck-bounded-objective.json",
+                                    differential_test_limit=3),
     "woodstox-inventory": Scenario("profile-unit-online.json", "woodstox-inventory-objective.json",
                                   "woodstox-inventory-context.json", required_review_mode="manual"),
 }
@@ -68,26 +71,50 @@ def options(argv=None):
     p.add_argument("--test-only", action="store_true", help="submit the selected scenario to an existing configured loopback service")
     p.add_argument("--port", type=int, default=18081, help="local controller port; PostgreSQL uses an allocated port")
     p.add_argument("--timeout-seconds", type=int, default=1800, help="verifier timeout, including time spent in manual review")
+    p.add_argument("--retry-gateway-errors", action="store_true", help="allow one extra model request per phase on HTTP 502 or 504")
     p.add_argument("--model-endpoint")
     p.add_argument("--model-id")
+    p.add_argument("--model-config", type=Path, help="nonsecret JSON model settings (default: .atg-model.local.json if present)")
     p.add_argument("--maven-image")
     p.add_argument("--generation-image")
     p.add_argument("--credential-file", type=Path, help="existing private provider key file outside this checkout")
     a = p.parse_args(argv)
+    a.max_attempts = os.getenv("ATG_GENERATION_MAX_ATTEMPTS", "1")
+    if not a.test_only and a.max_attempts not in {"1", "2", "3", "4", "5", "6"}:
+        p.error("ATG_GENERATION_MAX_ATTEMPTS must be between 1 and 6")
     required_review_mode = SCENARIOS[a.scenario].required_review_mode
     a.review = os.getenv("ATG_GENERATION_REVIEW_GATE_MODE", required_review_mode or "automatic")
-    if a.test_only and (a.skip_build or any(value is not None for value in (
-            a.credential_file, a.model_endpoint, a.model_id, a.maven_image, a.generation_image))):
+    if a.test_only and (a.skip_build or a.retry_gateway_errors or any(value is not None for value in (
+            a.credential_file, a.model_config, a.model_endpoint, a.model_id, a.maven_image, a.generation_image))):
         p.error("--test-only does not take build, image, model, or provider credential options")
     if not a.test_only:
-        a.model_endpoint = a.model_endpoint if a.model_endpoint is not None else os.getenv("ATG_MODEL_ENDPOINT", "https://api.enmaas.devshift.net/v1")
-        a.model_id = a.model_id if a.model_id is not None else os.getenv("ATG_MODEL_ID", "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4")
+        config_path = a.model_config or ROOT / ".atg-model.local.json"
+        model = {}
+        if a.model_config or config_path.is_file():
+            try:
+                model = json.loads(config_path.read_text())
+            except (OSError, ValueError):
+                p.error("could not read model config JSON")
+            if (not isinstance(model, dict) or not {"endpoint", "name"} <= model.keys()
+                    or model.keys() - {"endpoint", "name", "service_tier", "reasoning_effort"}
+                    or any(not isinstance(value, str) or not value for value in model.values())):
+                p.error("model config requires endpoint and name, with optional service_tier and reasoning_effort; no credentials")
+            if model.get("service_tier", "flex") != "flex" or model.get("reasoning_effort", "none") != "none":
+                p.error("supported explicit model settings are service_tier=flex and reasoning_effort=none")
+        a.model_endpoint = a.model_endpoint if a.model_endpoint is not None else os.getenv("ATG_MODEL_ENDPOINT", model.get("endpoint"))
+        a.model_id = a.model_id if a.model_id is not None else os.getenv("ATG_MODEL_ID", model.get("name"))
         a.maven_image = a.maven_image if a.maven_image is not None else "localhost/atg-java17-maven-v3:local"
         a.generation_image = a.generation_image if a.generation_image is not None else "localhost/atg-generation-pydantic-v8:local"
-        endpoint = urlsplit(a.model_endpoint)
-        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+        endpoint = urlsplit(a.model_endpoint or "")
+        if a.model_endpoint and (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
                 or endpoint.query or endpoint.fragment):
             p.error("model endpoint must be HTTPS without credentials, a query, or a fragment")
+        origin = endpoint.netloc.lower()
+        a.credential_env = {"api.openai.com": "OPENAI_API_KEY", "api.enmaas.devshift.net": "ENMAAS_API_KEY"}.get(origin)
+        a.model_settings = {key: model[key] for key in ("service_tier", "reasoning_effort") if key in model} if (
+            a.model_endpoint, a.model_id) == (model.get("endpoint"), model.get("name")) else {}
+        if not a.dry_run and a.allow_model_calls and not (a.model_endpoint and a.model_id):
+            p.error("configure a model endpoint and ID before starting a fresh stack")
         if a.review not in {"automatic", "manual"}:
             p.error("ATG_GENERATION_REVIEW_GATE_MODE must be automatic or manual")
         if required_review_mode and a.review != required_review_mode:
@@ -273,13 +300,28 @@ def verify_run(a, work, profile, objective, context, env, client, state, credent
         stop(verifier)
 
 
-def verified_result(work, run_id, verbose=False):
+def verify_differential_inventory(summary, limit):
+    ids = summary["accepted_test_ids"]
+    oracle = summary["approved_pair_expectations"]
+    if not 1 <= len(ids) <= limit or set(ids) != oracle.keys():
+        raise ValueError(f"scenario requires 1 to {limit} accepted tests with verified pair outcomes")
+    if not any(outcome == {"base": "fail", "candidate": "pass"} for outcome in oracle.values()):
+        raise ValueError("scenario requires at least one verified base assertion failure with a candidate pass")
+    if any(outcome.get("candidate") != "pass" for outcome in oracle.values()):
+        raise ValueError("all accepted tests must pass on the candidate")
+
+
+def verified_result(work, run_id, verbose=False, differential_test_limit=None):
     summary = json.loads((work / "summary.json").read_text())
+    if differential_test_limit is not None:
+        verify_differential_inventory(summary, differential_test_limit)
     if summary["status"] != "completed" or not run_id or summary["run_id"] != run_id:
         raise ValueError("verifier summary does not identify the completed run")
     admission = summary["admission"]
     readiness = admission.get("readiness", {}).get("status", "not recorded")
     rows = [f"Admission: {admission['result']['status']}; platform readiness: {readiness}"]
+    if summary.get("accepted_attempt"):
+        rows.append(f"Accepted generation attempt: {summary['accepted_attempt']}")
     approvals = ", ".join(f"{review['stage'].capitalize()} ({review['decision_mode']}, {review['reviewer_id']})"
                           for review in summary["approvals"])
     retries = ", ".join(phase.capitalize() for phase in summary["recovered_protocol_retries"])
@@ -319,8 +361,8 @@ def explain_operation_failure(kind, state, diagnostic, retryable):
         phase = kind.split(":", 1)[1].capitalize()
         if code == "harness_failed:schema_validation":
             return f"{phase} failed: the generation harness rejected structured output that did not match the expected schema."
-        if code == "harness_failed:ModelServerError:http_502":
-            return f"{phase} failed: the model endpoint returned HTTP 502. This does not establish that a new run will succeed."
+        if code in ("harness_failed:ModelServerError:http_502", "harness_failed:ModelServerError:http_504"):
+            return f"{phase} failed: the model endpoint returned HTTP {code[-3:]}. This does not establish that a new run will succeed."
         if code == "invalid_test_path":
             message = f"{phase}: the generated test path did not pass validation."
             if retryable is True:
@@ -330,6 +372,41 @@ def explain_operation_failure(kind, state, diagnostic, retryable):
             r"invalid (?:generation wrapper|worker protocol) status(?: after re-observation \((?:empty|unrecognized) response\))?", code):
         return "The controller could not determine the worker outcome from the status reply. This is not a known failure or authorization to redispatch."
     return None
+
+
+def retain_outcome_summary(work, verified):
+    def read_artifact(ref):
+        if not isinstance(ref, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", ref):
+            raise ValueError("invalid evidence reference")
+        digest = ref[7:]
+        with (work / "artifacts/sha256" / digest[:2] / digest[2:]).open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024 or hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("unverified generation evidence")
+        return json.loads(raw)
+
+    operations = json.loads((work / "operations.json").read_bytes())["operations"]
+    generation, execution = [], []
+    for op in operations:
+        kind = op["kind"]
+        result = op.get("result")
+        result = result if isinstance(result, dict) else {}
+        if kind in ("generation:analyze", "generation:plan", "generation:code"):
+            entry = {"phase": kind.split(":")[1], "operation_state": op["state"],
+                     "generation_status": result.get("status"), "provider_requests": None}
+            try:
+                stage = read_artifact(result.get("artifact_ref"))
+                entry["provider_requests"] = read_artifact(stage.get("result_ref")).get("provider_requests")
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                pass  # Missing or unusable evidence is not a provider verdict.
+            generation.append(entry)
+        elif kind in ("execution:package", "execution:focused_tests", "execution:verify"):
+            execution.append({"phase": kind.split(":")[1], "operation_state": op["state"],
+                              "reported_succeeded": result.get("Succeeded"), "evidence_ref": result.get("EvidenceRef")})
+    summary = {"run_id": json.loads((work / "run.json").read_bytes())["run"]["run_id"],
+               "generation": generation, "execution": execution,
+               "demo_evidence_verified": verified}
+    (work / "outcomes.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 def operation_failures(data):
@@ -409,7 +486,9 @@ def main(argv=None):
     review = "configured on existing service" if a.test_only else a.review
     print(f"Scenario: {a.scenario}; review: {review}; profile: {scenario.profile}; controller: 127.0.0.1:{a.port}", flush=True)
     if not a.test_only:
-        print(f"Model: {a.model_id} at {a.model_endpoint}; {'reuse' if a.skip_build else 'build'} local images", flush=True)
+        model = f"{a.model_id} at {a.model_endpoint}" if a.model_endpoint and a.model_id else "not configured"
+        settings = ", ".join(f"{key}={value}" for key, value in a.model_settings.items())
+        print(f"Model: {model}{f' ({settings})' if settings else ''}; {'reuse' if a.skip_build else 'build'} local images", flush=True)
     if a.dry_run:
         return 0
 
@@ -494,7 +573,7 @@ def run_demo(a, work, begin_cleanup):
                 raise ValueError("provider key must be a bounded private regular file outside the checkout")
             model_key = keyfile.read_text().strip()
         else:
-            model_key = os.environ.get("ENMAAS_API_KEY") or getpass.getpass("Approved model API key: ")
+            model_key = (os.environ.get(a.credential_env) if a.credential_env else None) or getpass.getpass("Approved model API key: ")
         if not model_key or any(c.isspace() for c in model_key):
             raise ValueError("provider key must be nonempty and contain no whitespace")
         credentials.add(model_key)
@@ -503,8 +582,8 @@ def run_demo(a, work, begin_cleanup):
         credentials.add(token)
         (work / "control-token").write_text(token + "\n")
         policy = json.loads((ROOT / "workers/generation/policy-pydantic.example.json").read_text())
-        policy["model"].update(endpoint=a.model_endpoint, name=a.model_id)
-        policy["limits"].update(timeout_seconds=600, max_requests=1, max_output_tokens=32768)
+        policy["model"].update(endpoint=a.model_endpoint, name=a.model_id, **a.model_settings)
+        policy["limits"].update(timeout_seconds=600, max_requests=2 if a.retry_gateway_errors else 1, max_output_tokens=32768)
         (work / "policy.json").write_text(json.dumps(policy, indent=2) + "\n")
         for filename, args in (("atg-revision.txt", ["git", "rev-parse", "HEAD"]),
                                ("atg-worktree.diff", ["git", "diff", "--binary", "HEAD"])):
@@ -552,7 +631,7 @@ def run_demo(a, work, begin_cleanup):
                            ATG_LOCAL_ENGINE="podman", ATG_LOCAL_IMAGE=a.maven_image, ATG_DEVELOPMENT_BEARER_TOKEN=token,
                            ATG_LOCAL_INPUT_MODE="model_generation", ATG_ALLOW_MODEL_CALLS="true",
                            ATG_GENERATION_POLICY=str(work / "policy.json"), ATG_GENERATION_IMAGE=a.generation_image,
-                           ATG_GENERATION_CREDENTIAL_FILE=str(work / "model-key"), ATG_GENERATION_MAX_ATTEMPTS="1",
+                           ATG_GENERATION_CREDENTIAL_FILE=str(work / "model-key"), ATG_GENERATION_MAX_ATTEMPTS=a.max_attempts,
                            ATG_GENERATION_REVIEW_GATE_MODE=a.review, ATG_DEVELOPMENT_REVIEWER_ID=os.getenv(
                                "ATG_DEVELOPMENT_REVIEWER_ID", "local-validation-service"),
                            ATG_DEVELOPMENT_REVIEWER_ROLE=os.getenv("ATG_DEVELOPMENT_REVIEWER_ROLE", "reviewer"),
@@ -607,7 +686,7 @@ def run_demo(a, work, begin_cleanup):
             print(f"Setup elapsed: {elapsed:.1f} s; submitting the reviewed objective.", flush=True)
         status = verify_run(a, work, profile, objective, context, env, client, state, credentials)
         if status == 0:
-            result_rows = verified_result(work, state.get("run_id"), a.verbose)
+            result_rows = verified_result(work, state.get("run_id"), a.verbose, scenario.differential_test_limit)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         status = status or 1
         print(f"Demo failed ({type(exc).__name__}); see retained logs if available.", file=sys.stderr)
@@ -646,6 +725,11 @@ def run_demo(a, work, begin_cleanup):
                     print(f"Could not collect or interpret {filename}.", file=sys.stderr)
                     status = status or 1
         controller_stopped = False
+        if not a.test_only and run_id and (work / "operations.json").is_file() and (work / "run.json").is_file():
+            try:
+                retain_outcome_summary(work, result_rows is not None)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                print("Could not summarize provider and execution outcomes; see retained operation records.", file=sys.stderr)
         try:
             stop(controller)
             controller_stopped = True

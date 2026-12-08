@@ -2,7 +2,7 @@
   "contract": "atg.objective",
   "version": "1.0",
   "objective_id": "demo-credit-check-query-encoding",
-  "statement": "Add exactly one new standalone JUnit 5 test class named CreditCheckQueryEncodingDemoTest in the service test package, with only one test method named encodesCustomerQueryBeforeCallingBureau for CreditCheckService#performCreditCheck. The new file must not match any existing path. Do not edit or replace an existing file. Use customer Grace Hopper and grace@example.com; assert both values are URL encoded in the bureau query. Use existing tests as the style guide. Do not change production code, dependencies, or any other test. The Plan must explicitly predict this test fails on the pinned base and passes on the pinned candidate, and name the exact new test class and method.",
+  "statement": "Add exactly one new standalone JUnit 5 test class named CreditCheckQueryEncodingDemoTest in the service test package, with only one test method named encodesCustomerQueryBeforeCallingBureau for CreditCheckService#performCreditCheck. Use a loopback HTTP stub on an ephemeral port to observe the bureau request. Neither pinned revision supports Mockito static mocks: do not use mockStatic or change the mock maker. Use customer Grace Hopper and grace@example.com; assert both values are URL encoded in the bureau query. Do not replace an existing file or change production code, dependencies, or any other test. The Plan must name the exact new test class and method and predict an assertion failure on base and a pass on candidate.",
   "kind": "regression",
   "priority": "medium",
   "acceptance": ["The same accepted test fails by assertion on the pinned base and passes on the pinned candidate."],

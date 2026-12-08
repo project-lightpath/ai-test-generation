@@ -122,6 +122,15 @@ USER 65532:65532
                     or run["reviews"][-1]["expected_test_ids"] != [TEST_ID]
                     or summary["test_outcomes"]["focused_tests"] != {"target": {"passed": 1, "assertion_failures": 0}}):
                 raise RuntimeError("missing verified readiness, automatic reviews, or focused execution")
+            def retained(ref):
+                digest = ref.removeprefix("sha256:")
+                return json.loads((reports[0] / "artifacts/sha256" / digest[:2] / digest[2:]).read_bytes())
+
+            for review in run["reviews"]:
+                evidence = retained(review["artifact_ref"])
+                requests = retained(evidence["result_ref"])["provider_requests"]
+                if len(requests) != 1 or requests[0].get("http_status") != 200 or requests[0]["request_bytes"] <= 0:
+                    raise RuntimeError(f"missing HTTP observation for {review['stage']}")
             return 0
         finally:
             try:

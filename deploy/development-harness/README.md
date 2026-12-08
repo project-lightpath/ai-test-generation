@@ -361,29 +361,29 @@ export ATG_LIVE_DIR="$(mktemp -d /tmp/atg-live.XXXXXXXX)"
 export ATG_LIVE_DB="atg-live-postgres-$(openssl rand -hex 6)"
 printf 'Run directory: %s\nDatabase container: %s\n' "$ATG_LIVE_DIR" "$ATG_LIVE_DB"
 cp workers/generation/policy-pydantic.example.json "$ATG_LIVE_DIR/policy.json"
-export ATG_MODEL_ENDPOINT=https://api.enmaas.devshift.net/v1
-export ATG_MODEL_ID=rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4
-python3 - "$ATG_LIVE_DIR/policy.json" <<'PY'
+python3 - "$ATG_LIVE_DIR/policy.json" "${ATG_LOCAL_MODEL_CONFIG:-.atg-model.local.json}" <<'PY'
 import json
-import os
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
 policy = json.loads(path.read_text())
-policy["model"].update(endpoint=os.environ["ATG_MODEL_ENDPOINT"], name=os.environ["ATG_MODEL_ID"])
+model = json.loads(Path(sys.argv[2]).read_text())
+if not isinstance(model, dict) or not {"endpoint", "name"} <= model.keys() or model.keys() - {
+    "endpoint", "name", "service_tier", "reasoning_effort"
+}:
+    raise SystemExit("Expected a nonsecret local model config; see scripts/README.md")
+policy["model"].update(model)
 policy["limits"].update(timeout_seconds=600, max_requests=1, max_output_tokens=32768)
 path.write_text(json.dumps(policy, indent=2) + "\n")
 PY
 
-# Use a key supplied by your approved secret store or read it without echo.
-if [[ -z ${ENMAAS_API_KEY:-} ]]; then
-  IFS= read -r -s -p 'Approved EnMaaS API key: ' ENMAAS_API_KEY
-  printf '\n' >&2
-fi
-: "${ENMAAS_API_KEY:?A provider key is required}"
-printf '%s' "$ENMAAS_API_KEY" > "$ATG_LIVE_DIR/model-key"
-unset ENMAAS_API_KEY
+# Use the key for the endpoint selected in the local config.
+IFS= read -r -s -p 'Approved API key for the configured model endpoint: ' model_key
+printf '\n' >&2
+: "${model_key:?A provider key is required}"
+printf '%s' "$model_key" > "$ATG_LIVE_DIR/model-key"
+unset model_key
 openssl rand -hex 24 > "$ATG_LIVE_DIR/control-token"
 openssl rand -hex 24 > "$ATG_LIVE_DIR/database-password"
 
@@ -406,17 +406,18 @@ it is not the model key or the disposable database password. Never put keys
 or tokens in command arguments, shell history, policy JSON, screenshots,
 logs, or tracked files. Only pass the control token to the client.
 
-The temporary policy above selects Muse Spark on EnMaaS with `pydantic_ai`,
-an `openai_compatible` provider, one request per phase, 32,768 maximum output
-tokens, and a 600-second phase timeout.
+The temporary policy uses the endpoint and model from your
+[local model config](../../scripts/README.md#local-model-config), with
+`pydantic_ai`, one request per phase, 32,768 maximum output tokens, and a
+600-second phase timeout. The config must not contain credentials.
 The template's 262,144-byte context/output limits remain unchanged. The worker
 currently permits at most 32,768 output tokens. Do not silently change budgets,
 enable additional requests, or assume another endpoint has the same usage terms.
 Neither the repository template nor an ignored local policy is changed by this
 example. Model access/availability must be reconfirmed for each environment.
 
-`rits/zai-org/glm-5-3` was also catalog-visible and answered short requests, but
-full Analyze requests returned upstream HTTP 504 during the same investigation.
+In an earlier investigation, GLM 5.3 answered short requests, but full Analyze
+requests returned upstream HTTP 504.
 Catalog visibility is not proof that a long request will finish. If an authorized
 fallback is needed, first retain the failed run; stop the control process, select
 the new exact model ID in the temporary policy, and restart. Submit a **new run**
@@ -511,8 +512,9 @@ ATG_GENERATION_REVIEW_GATE_MODE=automatic \
 The wrapper builds the controller and images, probes the generation worker,
 starts disposable PostgreSQL and the loopback controller, and runs the same
 verifier as the step-by-step instructions below. It accepts a private
-`--credential-file` outside the checkout, uses `ENMAAS_API_KEY` if already
-loaded from a secret store, or prompts without echo. It never needs a key for
+`--credential-file` outside the checkout, uses `OPENAI_API_KEY` for direct
+OpenAI or `ENMAAS_API_KEY` for EnMaaS if already loaded from a secret store,
+or prompts without echo. It never needs a key for
 `--dry-run`. Use `--help` for the model, image, port, and timeout options. Use
 `--skip-build` only with a binary and images built from the intended revision;
 it still configures and deploys a fresh stack.
@@ -573,6 +575,31 @@ For the original status observation, check `controller.log`: the controller
 records the response class, captured stdout byte count, and exec exit status,
 without recording the response text. These warnings can appear even if a
 subsequent observation of the same worker succeeds.
+For execution evidence retention failures, `controller.log` identifies the
+phase, subject, and failing step (collect command, archive or exit-record
+validation, artifact write, or read-back). The collect command's exit status
+and captured stdout byte count are separate from the test exit code. Raw
+archive data and command stderr are not printed in this warning. A retention
+failure still leaves the execution outcome unknown; it does not rerun tests.
+
+For model-route comparisons, follow `generation:analyze`, `generation:plan`,
+or `generation:code` in `operations.json` to `result.artifact_ref`, then
+follow that evidence document's `result_ref`. The generation result contains
+the configured model, endpoint, and tier, plus an optional `provider_requests`
+array in request order. Each entry records the UTC start, HTTP-client elapsed
+milliseconds, request-body byte count, HTTP status or transport outcome, and
+one bounded provider correlation ID and its header name if supplied. A
+recognized provider error code, numeric `Retry-After` in seconds, and
+returned processing tier are recorded when available. `outcomes.json` in
+owned-stack results separates these HTTP observations, generation phase
+status, reported execution outcomes, and whether demo verification passed.
+Two entries show that a
+second request was attempted, even if neither returned usable output. The
+stage diagnostic and usage counters are separate; missing usage is unknown.
+No prompt, response body, authorization header, or reasoning text is recorded
+in this telemetry. Client elapsed time does not separate provider queueing
+from inference. Share only the necessary correlation ID, time, route, and
+status with the provider; do not share an unreviewed evidence bundle.
 If the wrapper's disposable PostgreSQL container fails to become ready, the
 wrapper saves up to 40 log lines (at most 16 KiB) in `postgres-startup.log`
 before removing it. Look under the reported results path. Logs

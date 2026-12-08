@@ -4,6 +4,7 @@ __pycache__/
 *.sqlite3
 PR-SUMMARY-*.md
 .kilo/**
+/.atg-model.local.json
 /results/
 /services/control/bin/
 /services/control/dist/

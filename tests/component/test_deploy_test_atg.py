@@ -13,6 +13,61 @@ from scripts import deploy_test_atg as demo
 
 
 class DeployTestATGTests(unittest.TestCase):
+    def test_outcome_summary_distinguishes_provider_failure_from_unreached_execution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+
+            def retain(document):
+                raw = json.dumps(document).encode()
+                digest = demo.hashlib.sha256(raw).hexdigest()
+                path = work / "artifacts/sha256" / digest[:2] / digest[2:]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                return "sha256:" + digest
+
+            request = {"http_status": 429, "provider_error_code": "flex_unavailable"}
+            ref = retain({"result_ref": retain({"provider_requests": [request]})})
+            (work / "run.json").write_text(json.dumps({"run": {"run_id": "fixture"}}))
+            (work / "operations.json").write_text(json.dumps({"operations": [
+                {"kind": "execution:package", "state": "completed", "result": {"Succeeded": True}},
+                {"kind": "generation:plan", "state": "completed", "result": {"status": "failed", "artifact_ref": ref}},
+            ]}))
+            demo.retain_outcome_summary(work, verified=False)
+            outcome = json.loads((work / "outcomes.json").read_text())
+        self.assertEqual(outcome["generation"], [{"phase": "plan", "operation_state": "completed",
+                                                  "generation_status": "failed", "provider_requests": [request]}])
+        self.assertEqual([phase["phase"] for phase in outcome["execution"]], ["package"])
+        self.assertIs(outcome["demo_evidence_verified"], False)
+
+    def test_bounded_scenario_requires_a_real_differential_within_its_inventory_limit(self):
+        limit = demo.SCENARIOS["creditcheck-bounded"].differential_test_limit
+        passing = {"base": "pass", "candidate": "pass"}
+        differential = {"base": "fail", "candidate": "pass"}
+        for outcomes, error in (([differential, passing], None),
+                                ([passing, passing], "at least one"),
+                                ([differential, passing, passing, passing], "1 to 3")):
+            with self.subTest(outcomes=outcomes):
+                oracle = {f"Test#check{index}": outcome for index, outcome in enumerate(outcomes)}
+                summary = {"accepted_test_ids": list(oracle), "approved_pair_expectations": oracle}
+                if error is None:
+                    demo.verify_differential_inventory(summary, limit)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        demo.verify_differential_inventory(summary, limit)
+
+    def test_local_model_settings_are_explicit_and_bound_to_model(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(demo, "ROOT", Path(tmp)), patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(demo.options(["--dry-run"]).model_id)
+            (Path(tmp) / ".atg-model.local.json").write_text(json.dumps({
+                "endpoint": "https://api.openai.com/v1", "name": "fixture",
+                "service_tier": "flex", "reasoning_effort": "none",
+            }))
+            local = demo.options(["--dry-run"])
+            override = demo.options(["--dry-run", "--model-id", "alternate"])
+        self.assertEqual((local.model_id, local.credential_env), ("fixture", "OPENAI_API_KEY"))
+        self.assertEqual(local.model_settings, {"service_tier": "flex", "reasoning_effort": "none"})
+        self.assertEqual(override.model_settings, {})
+
     def test_walkthrough_shows_retained_approvals_and_plan_once(self):
         event = {"admission_status": "admitted", "readiness_status": "ready", "approvals": [
             {"stage": "analysis", "decision_mode": "automatic", "run_revision": 6},
@@ -184,7 +239,7 @@ class DeployTestATGTests(unittest.TestCase):
 
             original_handlers = [signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
             with patch.multiple(demo, ROOT=root, JAVA=root / "workers/java17-maven", HARNESS=root / "deploy/development-harness"), \
-                    patch.dict(os.environ, {"ENMAAS_API_KEY": "fake-key", "ATG_LOCAL_QUALITY_PROFILE_APPROVAL": "not-for-demo"}, clear=True), \
+                    patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key", "ATG_LOCAL_QUALITY_PROFILE_APPROVAL": "not-for-demo"}, clear=True), \
                     patch.object(demo.os, "umask"), patch.object(demo.socket, "socket"), \
                     patch.object(demo.time, "time_ns", return_value=1764547200123 * 1_000_000), \
                     patch.object(demo.time, "monotonic_ns", side_effect=[1_000_000_000, 43_500_000_000]), \
@@ -193,7 +248,8 @@ class DeployTestATGTests(unittest.TestCase):
                     patch.object(demo.subprocess, "Popen", side_effect=[controller, verifier]) as spawn, \
                     patch.object(demo.subprocess, "run", side_effect=command) as commands, \
                     contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls"]), 130 if interrupted else 7)
+                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls", "--model-endpoint",
+                                            "https://api.openai.com/v1", "--model-id", "fixture"]), 130 if interrupted else 7)
             self.assertEqual([signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], original_handlers)
             verdict = "demo verification interrupted" if interrupted else "demo verification did not pass"
             self.assertIn(f"FAIL: {verdict}", output.getvalue())
@@ -212,7 +268,7 @@ class DeployTestATGTests(unittest.TestCase):
             self.assertIn("verification failed", (saved / "verifier.log").read_text())
             self.assertFalse((saved / "model-key").exists())
             self.assertFalse((saved / "control-token").exists())
-            self.assertNotIn("ENMAAS_API_KEY", spawn.call_args_list[0].kwargs["env"])
+            self.assertNotIn("OPENAI_API_KEY", spawn.call_args_list[0].kwargs["env"])
             self.assertNotIn("ATG_LOCAL_QUALITY_PROFILE_APPROVAL", spawn.call_args_list[0].kwargs["env"])
             self.assertEqual(spawn.call_args_list[0].kwargs["env"]["ATG_GENERATION_REVIEW_GATE_MODE"], "automatic")
             snapshot = json.loads((saved / "worker-diagnostics.json").read_text())
@@ -245,13 +301,14 @@ class DeployTestATGTests(unittest.TestCase):
                 (work / "postgres.cid").write_bytes(b"\xff")
                 raise OSError(key)
 
-            with patch.dict(os.environ, {"ENMAAS_API_KEY": key}, clear=True), \
+            with patch.dict(os.environ, {"OPENAI_API_KEY": key}, clear=True), \
                     patch.object(demo.os, "umask"), patch.object(demo.socket, "socket"), \
                     patch.object(demo.tempfile, "mkdtemp", return_value=str(work)), \
                     patch.object(demo.subprocess, "run", side_effect=fail_after_credentials), \
                     patch.object(demo, "save_results", return_value="retained") as save, \
                     contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls"]), 1)
+                self.assertEqual(demo.main(["--skip-build", "--allow-model-calls", "--model-endpoint",
+                                            "https://api.openai.com/v1", "--model-id", "fixture"]), 1)
             save.assert_called_once()
             self.assertFalse((work / "model-key").exists())
             self.assertFalse((work / "control-token").exists())
