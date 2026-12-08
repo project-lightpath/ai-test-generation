@@ -820,6 +820,8 @@ func TestGenerationServiceReconcilesUnknownAnalyzeAndCodeWithoutModelResubmissio
 func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
 	h.worker.focusedFailures = 1
+	const compilerDiagnostic = "[ERROR] GeneratedTest.java:[14,9] cannot find symbol: class InetSocketAddress"
+	h.worker.focusedFailureLog = compilerDiagnostic
 	h.create(t)
 	firstPlan := h.checkpoint(t, "plan")
 	h.review(t, firstPlan, "approve", nil)
@@ -828,11 +830,6 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	secondPlan := h.checkpoint(t, "plan")
 	if secondPlan.Checkpoint.Attempt != 2 || secondPlan.Checkpoint.ID == firstPlan.Checkpoint.ID || secondPlan.Attempts[0].Status != testgenflow.AttemptFailed || len(h.worker.executions) != 2 || !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code", "analyze", "plan"}) {
 		t.Fatalf("repair bypassed fresh plan review or reran baseline: %#v phases=%v execution=%v", secondPlan, h.model.phases(), h.worker.phases())
-	}
-	for _, call := range h.model.calls {
-		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, "synthetic execution diagnostic") || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
-			t.Fatalf("repair lost prior candidate or retained failure feedback: %#v", call)
-		}
 	}
 	h.review(t, secondPlan, "approve", nil)
 	secondCode := h.checkpoint(t, "code")
@@ -846,6 +843,9 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	}
 	keys := map[string]bool{}
 	for _, call := range h.model.calls {
+		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, completed.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, completed.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, compilerDiagnostic) || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
+			t.Fatalf("repair lost prior candidate or retained compiler feedback: %#v", call)
+		}
 		if keys[call.Work.IdempotencyKey] {
 			t.Fatalf("phase identity reused: %s", call.Work.IdempotencyKey)
 		}
@@ -1560,6 +1560,7 @@ func generationPut(ctx context.Context, store artifact.Store, value any) (string
 type generationFakeExecution struct {
 	files                                    artifact.Store
 	readyCalls, sourceCalls, focusedFailures int
+	focusedFailureLog                        string
 	sourceRunIDs                             []string
 	sourceEvidence                           string
 	executions                               []testgenflow.ExecutionRequest
@@ -1607,7 +1608,11 @@ func (w *generationFakeExecution) RunExecution(ctx context.Context, work testgen
 		succeeded = false
 		w.focusedFailures--
 	}
-	log, err := w.files.Put(ctx, []byte("synthetic execution diagnostic for an explicit in-memory fixture\n"))
+	logText := "synthetic execution diagnostic for an explicit in-memory fixture\n"
+	if !succeeded && w.focusedFailureLog != "" {
+		logText = w.focusedFailureLog
+	}
+	log, err := w.files.Put(ctx, []byte(logText))
 	if err != nil {
 		return testgenflow.ExecutionResult{}, err
 	}
@@ -1747,12 +1752,26 @@ func (w *generationFakeModel) ReadPhaseOutput(context.Context, string) (agentwor
 func (w *generationFakeModel) SuggestedTestIDs(context.Context, agentworker.PhaseOutputReader, string) ([]string, error) {
 	return []string{"test:generated/model-suggested"}, nil
 }
-func (w *generationFakeModel) BuildRepairFeedback(_ context.Context, run testgenflow.Run, work testgenflow.WorkRequest, _ artifact.Store, _ int64) (string, error) {
+func (w *generationFakeModel) BuildRepairFeedback(ctx context.Context, run testgenflow.Run, work testgenflow.WorkRequest, store artifact.Store, _ int64) (string, error) {
 	if work.Attempt <= 1 || work.Attempt-2 >= len(run.Attempts) {
 		return "", errors.New("missing synthetic repair attempt")
 	}
 	previous := run.Attempts[work.Attempt-2]
-	return fmt.Sprintf("focused evidence %s candidate %s path %s synthetic execution diagnostic", previous.FocusedTestEvidenceRef, previous.TestArtifactDigest, generationFixturePath), nil
+	raw, err := store.Get(ctx, previous.FocusedTestEvidenceRef, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	var evidence struct {
+		Artifacts map[string]string `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &evidence); err != nil {
+		return "", err
+	}
+	log, err := store.Get(ctx, evidence.Artifacts["command.log"], 4096)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("focused evidence %s candidate %s path %s: %s", previous.FocusedTestEvidenceRef, previous.TestArtifactDigest, generationFixturePath, log), nil
 }
 func (w *generationFakeModel) ReadCodeArtifact(ctx context.Context, _ agentworker.PhaseOutputReader, ref string, ids []string) ([]byte, error) {
 	if _, err := w.files.Get(ctx, ref, 32<<20); err != nil {
