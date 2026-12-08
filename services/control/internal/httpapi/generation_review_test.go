@@ -186,6 +186,27 @@ func TestCanonicalAdmissionRetainsReadinessDecisionAcrossReplay(t *testing.T) {
 	}
 }
 
+func TestCanonicalAdmissionRejectsMalformedObjectiveBeforeAdmission(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "operator", TenantID: "local", AuthorizationRef: "local-auth"}
+	const valid = `{"contract":"atg.objective","version":"1.0","objective_id":"test-objective","statement":"Verify routine behavior","kind":"behavior","priority":"medium","acceptance":["The expected result is returned"],"evidence_refs":[]}`
+	for name, objective := range map[string]string{
+		"wrong type":       `[]`,
+		"unknown field":    strings.TrimSuffix(valid, "}") + `,"surprise":true}`,
+		"wrong version":    strings.Replace(valid, `"1.0"`, `"2.0"`, 1),
+		"blank criterion":  strings.Replace(valid, `"The expected result is returned"`, `" "`, 1),
+		"missing evidence": strings.Replace(valid, `,"evidence_refs":[]`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"canonical_objective":` + objective + `,"requested_capabilities":["local-test-generation"]}`
+			response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "reject-objective", f.api.Config.BearerToken)
+			if response.Code != http.StatusBadRequest || len(f.repository.runs) != 0 {
+				t.Fatalf("malformed objective reached admission: %d %s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
 func TestCanonicalAdmissionUsesAuthenticatedPrincipalAndPinnedSource(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}

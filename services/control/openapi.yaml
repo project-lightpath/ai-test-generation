@@ -139,6 +139,118 @@ paths:
           $ref: "#/components/responses/TooLarge"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /test-generation-runs:
+    post:
+      operationId: startTestGenerationRun
+      description: Request body limit is 80 KiB. The service configuration selects the input mode, pinned source, and review mode.
+      x-authentication-required: true
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              dependentRequired:
+                canonical_objective: [requested_capabilities]
+                requested_capabilities: [canonical_objective]
+              properties:
+                base_branch: {type: string}
+                issue_iid: {type: string}
+                subdirectory: {type: string}
+                verify_commit: {type: boolean}
+                input_artifact_digest:
+                  type: string
+                  pattern: '^sha256:[0-9a-f]{64}$'
+                objective:
+                  type: string
+                  description: Plain objective for model generation without canonical admission. Maximum 8192 bytes.
+                context_input:
+                  description: Optional untrusted JSON for model generation. Maximum 64 KiB.
+                canonical_objective:
+                  description: Required instead of objective in canonical admission mode. This local adapter accepts a subset of atg.objective.
+                  type: object
+                  additionalProperties: false
+                  required: [contract, version, objective_id, statement, kind, priority, acceptance, evidence_refs]
+                  properties:
+                    contract: {const: atg.objective}
+                    version: {const: "1.0"}
+                    objective_id: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$'}
+                    statement: {type: string, minLength: 1, description: Maximum 8192 bytes.}
+                    kind: {enum: [regression, behavior, security, compatibility, coverage]}
+                    priority: {enum: [low, medium, high, critical]}
+                    acceptance:
+                      type: array
+                      minItems: 1
+                      maxItems: 16
+                      items: {type: string, minLength: 1, description: Maximum 1024 bytes.}
+                    evidence_refs: {type: array, maxItems: 0}
+                requested_capabilities:
+                  type: array
+                  description: Canonical admission checks requested capabilities before dispatch.
+                  minItems: 1
+                  maxItems: 16
+                  uniqueItems: true
+                  items: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$'}
+                required_review_mode:
+                  description: Optional model generation precondition. Does not change the configured review mode.
+                  enum: [manual, automatic]
+      responses:
+        "200":
+          description: Idempotent replay of the existing run
+        "201":
+          description: Run durably recorded, including a blocked admission if required checks fail
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+  /test-generation-runs/{runID}/reconcile:
+    post:
+      operationId: reconcileTestGenerationStage
+      description: Recover a retained generation result into its matching review checkpoint without redispatch. Request body limit is 1 KiB.
+      x-authentication-required: true
+      parameters:
+        - in: path
+          name: runID
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision]
+              properties:
+                expected_revision: {type: integer, format: int64, minimum: 1}
+      responses:
+        "202":
+          description: Retained result recovered and review checkpoint recorded
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
   /test-generation-runs/{runID}/reviews:
     post:
       operationId: reviewTestGenerationStage
