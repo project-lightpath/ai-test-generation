@@ -91,6 +91,20 @@ class Client:
         return self.cache[digest]
 
 
+def parse_report_cases(data: bytes):
+    require(len(data) <= 10_000_000 and b"<!DOCTYPE" not in data.upper()
+            and b"<!ENTITY" not in data.upper(), "unsafe or oversized XML")
+    try:
+        report = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError("malformed JUnit XML") from exc
+    require(report.tag in ("testsuite", "testsuites"), "unexpected JUnit root element")
+    for case in report.iter("testcase"):
+        classname, name = case.get("classname"), case.get("name")
+        require(classname and name, "missing XML test identity")
+        yield classname + "#" + name, case
+
+
 def verify_reports(client: Client, evidence: dict, expected: set[str], expected_failures: set[str] | None = None) -> None:
     require(bool(expected), "expected inventory must not be empty")
     expected_failures = expected_failures or set()
@@ -119,10 +133,7 @@ def verify_reports(client: Client, evidence: dict, expected: set[str], expected_
         if not (name.startswith("reports/TEST-") and name.endswith(".xml")):
             continue
         reports += 1
-        require(len(data) <= 10_000_000 and b"<!DOCTYPE" not in data.upper()
-                and b"<!ENTITY" not in data.upper(), "unsafe or oversized XML")
-        for case in ET.fromstring(data).iter("testcase"):
-            identity = case.attrib["classname"] + "#" + case.attrib["name"]
+        for identity, case in parse_report_cases(data):
             require(identity not in observed, "duplicate XML test identity")
             failures = sum(c.tag == "failure" for c in case)
             require(not any(c.tag in ("error", "skipped", "rerunFailure", "rerunError", "flakyFailure", "flakyError") for c in case)
@@ -295,13 +306,22 @@ def verify_historical_receipt(client: Client, receipt: dict, pins: dict, succeed
     summary = receipt["summary"]
     require(exit_code != 0 or summary.get("evidence_complete") is False
             or summary.get("failed_test_ids") or summary.get("skipped_test_ids"), "historical focused worker has no failed outcome")
-    if not any(name.startswith("reports/TEST-") and name.endswith(".xml") for name in artifacts):
+    reports = [raw for name, raw in artifacts.items() if name.startswith("reports/TEST-") and name.endswith(".xml")]
+    if not reports:
         # A compile failure has an exit record but no executed tests or JUnit reports.
         require(exit_code != 0 and summary.get("evidence_complete") is False
                 and summary.get("missing_test_ids") == sorted(ids)
                 and all(field in summary and summary[field] in (None, []) for field in
                         ("reported_test_ids", "executed_test_ids", "failed_test_ids", "skipped_test_ids", "unexpected_test_ids")),
-                "historical focused failure without XML lacks evidence of a failed command before tests ran")
+                 "historical focused failure without XML lacks evidence of a failed command before tests ran")
+        return
+    expected, observed = set(ids), set()
+    for raw in reports:
+        for identity, _ in parse_report_cases(raw):
+            require(identity not in observed, "duplicate XML test identity in historical receipt")
+            require(identity in expected, "unexpected XML test identity in historical receipt")
+            observed.add(identity)
+    require(bool(observed), "historical JUnit reports contain no test cases")
 
 
 def verify_result(client: Client, run: dict, supplied: dict | None, profile: dict) -> dict:

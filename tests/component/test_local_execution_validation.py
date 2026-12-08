@@ -432,6 +432,31 @@ class LocalExecutionValidationTests(unittest.TestCase):
                          {"objective": "Verify ordinary account display formatting.", "required_review_mode": "manual"})
         self.assertIsNone(verify.call_args.args[2])
 
+    def test_failed_historical_receipt_validates_report_inventory(self):
+        commit = "a" * 40
+        pins = {"source_commit": commit, "phase": "focused_tests"}
+        receipt = {**pins, "succeeded": False, "partial": False, "expected_test_ids": ["DemoTest#check"],
+                   "worker_id": "worker", "image_id": "image", "exit_code": 1, "summary": {},
+                   "artifacts": {"exit": "exit", "source-identity": "source", "command.log": "log",
+                                 "reports/TEST-DemoTest.xml": "report"}}
+        artifacts = {"exit": b"1\n", "source": (commit + "\n").encode(), "log": b"test failure"}
+        client = Mock(artifact=artifacts.__getitem__)
+        case = b'<testcase classname="DemoTest" name="check"><error/></testcase>'
+        for report, error in (
+            (b"<testsuite>" + case + b"</testsuite>", None),
+            (b"<testsuite>", "malformed JUnit XML"),
+            (b"<testsuite/>", "no test cases"),
+            (b"<testsuite>" + case * 2 + b"</testsuite>", "duplicate XML test identity"),
+            (b"<testsuite>" + case.replace(b'"check"', b'"wrong"') + b"</testsuite>", "unexpected XML test identity"),
+        ):
+            with self.subTest(report=report):
+                artifacts["report"] = report
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        MODULE.verify_historical_receipt(client, receipt, pins, False, receipt["expected_test_ids"])
+                else:
+                    MODULE.verify_historical_receipt(client, receipt, pins, False, receipt["expected_test_ids"])
+
     def test_verification_deadline_rejects_work_after_poll_budget_is_used(self):
         with patch.object(MODULE.time, "monotonic", return_value=10), self.assertRaisesRegex(
                 ValueError, "final evidence verification"):
