@@ -279,6 +279,21 @@ class LocalExecutionValidationTests(unittest.TestCase):
                          {"objective": "Verify ordinary account display formatting.", "required_review_mode": "manual"})
         self.assertIsNone(verify.call_args.args[2])
 
+    def test_verification_deadline_rejects_work_after_poll_budget_is_used(self):
+        with patch.object(MODULE.time, "monotonic", return_value=10), self.assertRaisesRegex(
+                ValueError, "final evidence verification"):
+            with MODULE.verification_deadline(10):
+                self.fail("verification started without time remaining")
+
+    def test_verification_deadline_interrupts_evidence_work_and_restores_handler(self):
+        sig = MODULE.signal.SIGALRM
+        previous = MODULE.signal.getsignal(sig)
+        with self.assertRaisesRegex(ValueError, "final evidence verification"):
+            with MODULE.verification_deadline(MODULE.time.monotonic() + 5):
+                MODULE.signal.raise_signal(sig)
+        self.assertEqual(MODULE.signal.getsignal(sig), previous)
+        self.assertEqual(MODULE.signal.getitimer(MODULE.signal.ITIMER_REAL), (0, 0))
+
     def test_terminal_failure_reports_run_state_and_controller_reason(self):
         client = Mock()
         client.json.return_value = {"run": {"status": "failed", "stage": "generate_tests", "revision": 5,

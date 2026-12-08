@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 from urllib import error, parse, request
@@ -28,6 +30,25 @@ REVIEW_PHASES = {"analysis": "analyze", "plan": "plan", "code": "code"}
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+@contextmanager
+def verification_deadline(deadline):
+    message = "validation deadline reached during final evidence verification; run remains inspectable"
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, message)
+
+    def expired(_signal, _frame):
+        raise ValueError(message)
+
+    # The standalone verifier runs on the main thread on the local POSIX host.
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class Client:
@@ -471,14 +492,15 @@ def main() -> int:
                 cancel_sent = True
         expected_terminal = "cancelled" if args.cancel_after_baseline_start else "completed"
         if run["status"] == expected_terminal:
-            if canonical is not None:
-                admission = verify_admission(run, profile, canonical)
-                require(initial_admission is None or admission == initial_admission,
-                        "retained admission changed between submission and completion")
-            summary = (verify_cancellation(client, run, profile) if args.cancel_after_baseline_start
-                       else verify_result(client, run, supplied, profile))
-            if canonical is not None:
-                summary["admission"] = admission
+            with verification_deadline(deadline):
+                if canonical is not None:
+                    admission = verify_admission(run, profile, canonical)
+                    require(initial_admission is None or admission == initial_admission,
+                            "retained admission changed between submission and completion")
+                summary = (verify_cancellation(client, run, profile) if args.cancel_after_baseline_start
+                           else verify_result(client, run, supplied, profile))
+                if canonical is not None:
+                    summary["admission"] = admission
             if args.output:
                 with args.output.open("x", encoding="utf-8") as output:
                     json.dump(summary, output, indent=2)

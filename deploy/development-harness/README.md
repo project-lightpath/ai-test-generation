@@ -524,7 +524,8 @@ sign-off. `--scenario woodstox-inventory` requires `manual` review. For either
 scenario in manual mode, set `ATG_DEVELOPMENT_REVIEWER_ID`,
 `ATG_DEVELOPMENT_REVIEWER_ROLE`, and `ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF`.
 The wrapper prints the local URL and temporary token file for your review
-terminal. The verifier timeout includes time spent waiting for reviews.
+terminal. The verifier timeout includes time spent waiting for reviews and
+checking the final evidence. It does not cancel the run.
 
 The terminal shows the run ID, current state, and the checkpoint awaiting
 review. The final `PASS` means the verifier checked the evidence, not just
