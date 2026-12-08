@@ -157,8 +157,8 @@ for f in /work/repo/target/surefire-reports/TEST-*.xml; do
   cp "$f" /work/out/reports/
 done
 # Status polls must see either no exit marker or the complete exit code.
-printf '%s\n' "$code" > /work/out/exit.pending
-mv /work/out/exit.pending /work/out/exit
+printf '%s\n' "$code" > /work/exit.pending
+mv /work/exit.pending /work/out/exit
 IFS= read -r _ < /work/collect
 printf 'ATG_RECEIPT='
 cat /work/receipt

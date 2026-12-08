@@ -653,6 +653,19 @@ func TestGenerationServiceLostPhaseFinishAcknowledgementReplaysWithoutNewModelJo
 	}
 }
 
+func TestOversizedProtocolValidationDetailsRemainValidJSON(t *testing.T) {
+	result := agentworker.StageResult{DiagnosticDetails: agentworker.DiagnosticDetails{
+		AvailableSourcePaths: []string{strings.Repeat("\u754c", 5000)},
+	}}
+	feedback := formatProtocolValidationFeedback("plan", result)
+	_, details, found := strings.Cut(feedback, "Diagnostic details: ")
+	details, _, _ = strings.Cut(details, ". Retained evidence:")
+	var value map[string]string
+	if !found || json.Unmarshal([]byte(details), &value) != nil || value["omitted"] == "" {
+		t.Fatal("oversized diagnostic details must be replaced with a valid omission record")
+	}
+}
+
 func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
 	h.model.unknownAfterComplete = "plan"

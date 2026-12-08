@@ -438,7 +438,7 @@ func formatProtocolValidationFeedback(phase string, result agentworker.StageResu
 		details = []byte(`{}`)
 	}
 	if len(details) > 12*1024 {
-		details = details[:12*1024]
+		details = []byte(`{"omitted":"diagnostic details exceed the feedback limit; see retained evidence"}`)
 	}
 	return fmt.Sprintf("Previous %s output failed independent protocol validation (%s). Retry the phase once, correcting only the invalid output fields. For invalid citations, use exact paths and line ranges from available_source_paths and do not invent repository paths. Diagnostic details: %s. Retained evidence: %s", phase, result.Diagnostic, details, result.ArtifactRef)
 }

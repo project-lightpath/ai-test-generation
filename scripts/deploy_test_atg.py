@@ -460,7 +460,8 @@ def run_demo(a, work, begin_cleanup):
         container = podman("run", "--detach", "--cidfile", str(cidfile), "--name", db,
                            "-p", "127.0.0.1::5432", "-e", "POSTGRES_USER=atg",
                            "-e", "POSTGRES_DB=atg", "-e", "POSTGRES_PASSWORD=atg-disposable-only",
-                           "docker.io/library/postgres:17.6", capture_output=True, text=True).stdout.strip()
+                           "docker.io/library/postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929",
+                           capture_output=True, text=True).stdout.strip()
         db_port = int(podman("port", container, "5432/tcp", capture_output=True, text=True).stdout.strip().rsplit(":", 1)[1])
         for _ in range(30):
             try:
