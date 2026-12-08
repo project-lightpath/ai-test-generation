@@ -394,11 +394,10 @@ def retain_outcome_summary(work, verified):
         if kind in ("generation:analyze", "generation:plan", "generation:code"):
             entry = {"phase": kind.split(":")[1], "operation_state": op["state"],
                      "generation_status": result.get("status"), "provider_requests": None}
-            try:
-                stage = read_artifact(result.get("artifact_ref"))
-                entry["provider_requests"] = read_artifact(stage.get("result_ref")).get("provider_requests")
-            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-                pass  # Missing or unusable evidence is not a provider verdict.
+            if result.get("artifact_ref"):
+                stage = read_artifact(result["artifact_ref"])
+                if stage.get("result_ref"):
+                    entry["provider_requests"] = read_artifact(stage["result_ref"]).get("provider_requests")
             generation.append(entry)
         elif kind in ("execution:package", "execution:focused_tests", "execution:verify"):
             execution.append({"phase": kind.split(":")[1], "operation_state": op["state"],
@@ -730,6 +729,7 @@ def run_demo(a, work, begin_cleanup):
                 retain_outcome_summary(work, result_rows is not None)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 print("Could not summarize provider and execution outcomes; see retained operation records.", file=sys.stderr)
+                status = status or 1
         try:
             stop(controller)
             controller_stopped = True

@@ -183,7 +183,10 @@ class DeployTestATGTests(unittest.TestCase):
     def test_repeated_signals_do_not_interrupt_cleanup(self):
         self.check_failed_run_cleanup(interrupted=True)
 
-    def check_failed_run_cleanup(self, interrupted=False):
+    def test_outcome_summary_failure_changes_successful_verifier_exit_status(self):
+        self.check_failed_run_cleanup(summary_failure=True)
+
+    def check_failed_run_cleanup(self, interrupted=False, summary_failure=False):
         run_id = "testgen-run-" + "a" * 32
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -202,7 +205,7 @@ class DeployTestATGTests(unittest.TestCase):
             controller.poll.return_value = None
             verifier = Mock()
             verifier.stdout = io.StringIO(json.dumps({"run_id": run_id}) + "\nverification failed\n")
-            verifier.wait.return_value = 7
+            verifier.wait.return_value = 0 if summary_failure else 7
             if interrupted:
                 verifier.wait.side_effect = lambda: signal.raise_signal(signal.SIGHUP)
                 controller.wait.side_effect = lambda **kwargs: signal.raise_signal(signal.SIGTERM)
@@ -245,11 +248,19 @@ class DeployTestATGTests(unittest.TestCase):
                     patch.object(demo.time, "monotonic_ns", side_effect=[1_000_000_000, 43_500_000_000]), \
                     patch.object(demo.tempfile, "mkdtemp", return_value=str(work)), \
                     patch.object(demo, "Client", return_value=client), \
+                    patch.object(demo, "verified_result", return_value=["Verified fixture"]), \
                     patch.object(demo.subprocess, "Popen", side_effect=[controller, verifier]) as spawn, \
                     patch.object(demo.subprocess, "run", side_effect=command) as commands, \
                     contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(demo.main(["--skip-build", "--allow-model-calls", "--model-endpoint",
-                                            "https://api.openai.com/v1", "--model-id", "fixture"]), 130 if interrupted else 7)
+                                             "https://api.openai.com/v1", "--model-id", "fixture"]),
+                                 1 if summary_failure else 130 if interrupted else 7)
+            if summary_failure:
+                self.assertIn("Could not summarize provider and execution outcomes", errors.getvalue())
+                self.assertIn("PASS: demo verification succeeded; retention or cleanup failed", output.getvalue())
+                self.assertFalse((root / "results/creditcheck/1764547200123/outcomes.json").exists())
+                controller.terminate.assert_called_once()
+                return
             self.assertEqual([signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)], original_handlers)
             verdict = "demo verification interrupted" if interrupted else "demo verification did not pass"
             self.assertIn(f"FAIL: {verdict}", output.getvalue())
