@@ -75,10 +75,11 @@ profile/asset-backed checks as CI, and removes only its own container:
   set -euo pipefail
   unset ATG_TEST_LOCALWORKER_OCI
   ATG_TEST_DB="atg-integration-$(openssl rand -hex 6)"
-  podman run --detach --rm --name "$ATG_TEST_DB" \
+  db_password="$(openssl rand -hex 24)"
+  POSTGRES_PASSWORD="$db_password" podman run --detach --rm --name "$ATG_TEST_DB" \
     --publish 127.0.0.1::5432 \
     --env POSTGRES_USER=atg --env POSTGRES_DB=atg \
-    --env POSTGRES_PASSWORD=atg-test-password docker.io/library/postgres:17.6-alpine
+    --env POSTGRES_PASSWORD docker.io/library/postgres:17.6-alpine
   trap 'podman stop "$ATG_TEST_DB" >/dev/null' EXIT
   for attempt in {1..30}; do
     if podman exec "$ATG_TEST_DB" pg_isready -h 127.0.0.1 -U atg -d atg; then break; fi
@@ -86,14 +87,15 @@ profile/asset-backed checks as CI, and removes only its own container:
   done
   podman exec "$ATG_TEST_DB" pg_isready -h 127.0.0.1 -U atg -d atg
   mapping="$(podman port "$ATG_TEST_DB" 5432/tcp)"
-  export ATG_TEST_DATABASE_URL="postgres://atg:atg-test-password@127.0.0.1:${mapping##*:}/atg?sslmode=disable"
+  export ATG_TEST_DATABASE_URL="postgres://atg:${db_password}@127.0.0.1:${mapping##*:}/atg?sslmode=disable"
+  unset db_password
   export ATG_TEST_LOCALWORKER_PROFILE="$PWD/workers/java17-maven/profile.json"
   export ATG_TEST_REPOSITORY_ASSETS="$PWD"
   make -C services/control fmt test-integration vet
 )
 ```
 
-The password is a disposable local test value, not a model credential. These
+The password is generated for this disposable database, not a model credential. These
 tests use isolated schemas and test-only adapters; they do not call a model or
 establish that generated tests execute against the target application. No
 persistent service volumes are needed for this lane.
@@ -373,10 +375,12 @@ fi
 printf '%s' "$ENMAAS_API_KEY" > "$ATG_LIVE_DIR/model-key"
 unset ENMAAS_API_KEY
 openssl rand -hex 24 > "$ATG_LIVE_DIR/control-token"
+openssl rand -hex 24 > "$ATG_LIVE_DIR/database-password"
 
-podman run --detach --rm --name "$ATG_LIVE_DB" \
+POSTGRES_PASSWORD="$(<"$ATG_LIVE_DIR/database-password")" \
+  podman run --detach --rm --name "$ATG_LIVE_DB" \
   -p 127.0.0.1:55434:5432 -e POSTGRES_USER=atg -e POSTGRES_DB=atg \
-  -e POSTGRES_PASSWORD=atg-disposable-only docker.io/library/postgres:17.6
+  -e POSTGRES_PASSWORD docker.io/library/postgres:17.6
 for attempt in {1..30}; do
   if podman exec "$ATG_LIVE_DB" pg_isready -h 127.0.0.1 -U atg -d atg; then break; fi
   sleep 1
@@ -417,7 +421,7 @@ the mode `manual` for a human-reviewed run, and use the review API below.
 
 ```bash
 export ATG_MODE=local-development ATG_LISTEN_ADDR=127.0.0.1:18081
-export ATG_DATABASE_URL='postgresql://atg:atg-disposable-only@127.0.0.1:55434/atg?sslmode=disable'
+export ATG_DATABASE_URL="postgresql://atg:$(<"$ATG_LIVE_DIR/database-password")@127.0.0.1:55434/atg?sslmode=disable"
 export ATG_ARTIFACT_ROOT="$ATG_LIVE_DIR/artifacts"
 export ATG_LOCAL_PROFILE="$PWD/${ATG_SMOKE_PROFILE:-workers/java17-maven/profile-unit-online.json}"
 export ATG_LOCAL_ENGINE=podman ATG_LOCAL_IMAGE=localhost/atg-java17-maven-v3:local
@@ -844,14 +848,15 @@ podman exec "$ATG_LIVE_DB" pg_dump -U atg -d atg --file /tmp/atg-run-state.sql
 podman cp "$ATG_LIVE_DB:/tmp/atg-run-state.sql" "$ATG_LIVE_DIR/database.sql"
 # Stop here and fix retention if any command above fails.
 podman stop "$ATG_LIVE_DB"
-rm -f "$ATG_LIVE_DIR/model-key" "$ATG_LIVE_DIR/control-token"
-unset ATG_DEVELOPMENT_BEARER_TOKEN ATG_GENERATION_CREDENTIAL_FILE
+rm -f "$ATG_LIVE_DIR/model-key" "$ATG_LIVE_DIR/control-token" "$ATG_LIVE_DIR/database-password"
+unset ATG_DEVELOPMENT_BEARER_TOKEN ATG_GENERATION_CREDENTIAL_FILE ATG_DATABASE_URL
 ```
 
 Review the remaining files for credentials before moving them. If setup stopped
 before a run ID was issued, skip this retention sequence: stop any database
-container you started, remove the `model-key` and `control-token` files from
-the temporary run directory, and clear any exported bearer token.
+container you started, remove the `model-key`, `control-token`, and
+`database-password` files from the temporary run directory, and unset any
+exported bearer token and database URL.
 
 ```bash
 mkdir -p "results/$ATG_SCENARIO"

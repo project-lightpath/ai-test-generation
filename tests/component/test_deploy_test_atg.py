@@ -219,6 +219,14 @@ class DeployTestATGTests(unittest.TestCase):
             self.assertEqual(snapshot, [{"container_id": worker_id, "status": "running", "exit_code": 0,
                                         "oom_killed": False, "phase": "plan", "wrapper_status": "unrecognized"}])
             calls = [call.args[0] for call in commands.call_args_list]
+            database = next(call for call in commands.call_args_list
+                            if call.args[0][:2] == ["podman", "run"] and "--detach" in call.args[0])
+            db_password = database.kwargs["env"]["POSTGRES_PASSWORD"]
+            self.assertRegex(db_password, r"^[0-9a-f]{48}$")
+            self.assertNotIn(db_password, " ".join(database.args[0]))
+            self.assertIn(f"atg:{db_password}@127.0.0.1:49152", spawn.call_args_list[0].kwargs["env"]["ATG_DATABASE_URL"])
+            self.assertNotIn("POSTGRES_PASSWORD", spawn.call_args_list[0].kwargs["env"])
+            self.assertNotIn(db_password, output.getvalue() + errors.getvalue())
             inspect = next(i for i, args in enumerate(calls) if args[:3] == ["podman", "container", "inspect"])
             self.assertLess(inspect, calls.index(["podman", "rm", "-f", worker_id]))
             self.assertIn(["podman", "stop", "db-id"], [call.args[0] for call in commands.call_args_list])

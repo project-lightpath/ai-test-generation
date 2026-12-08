@@ -468,13 +468,14 @@ def run_demo(a, work, begin_cleanup):
     db = "atg-demo-" + secrets.token_hex(6)
     env = os.environ.copy()
     env = {key: value for key, value in env.items() if not key.startswith("ATG_")
-           and key not in {"ENMAAS_API_KEY", "OPENAI_API_KEY", "RHAI_API_KEY"}}
+           and key not in {"ENMAAS_API_KEY", "OPENAI_API_KEY", "RHAI_API_KEY", "POSTGRES_PASSWORD"}}
 
     def podman(*args, **kwargs):
         if not kwargs.get("capture_output"):
             kwargs.setdefault("stdout", subprocess.DEVNULL)
             kwargs.setdefault("stderr", subprocess.DEVNULL)
-        return subprocess.run(["podman", *args], cwd=ROOT, env=env, check=True, timeout=kwargs.pop("timeout", 60), **kwargs)
+        return subprocess.run(["podman", *args], cwd=ROOT, env=kwargs.pop("env", env), check=True,
+                              timeout=kwargs.pop("timeout", 60), **kwargs)
 
     controller = container = None
     database_ready = False
@@ -525,11 +526,13 @@ def run_demo(a, work, begin_cleanup):
         (work / "controller.sha256").write_text(hashlib.sha256(binary.read_bytes()).hexdigest() + "\n")
         podman("run", "--rm", "--network", "none", "--env", "ATG_GENERATION_ADAPTER=java-junit-v1",
                "--entrypoint", "python", a.generation_image, "-m", "atg_generation_worker", "probe")
+        db_password = secrets.token_hex(24)
+        credentials.add(db_password)
         container = podman("run", "--detach", "--cidfile", str(cidfile), "--name", db,
                            "-p", "127.0.0.1::5432", "-e", "POSTGRES_USER=atg",
-                           "-e", "POSTGRES_DB=atg", "-e", "POSTGRES_PASSWORD=atg-disposable-only",
+                           "-e", "POSTGRES_DB=atg", "-e", "POSTGRES_PASSWORD",
                            "docker.io/library/postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929",
-                           capture_output=True, text=True).stdout.strip()
+                           capture_output=True, text=True, env=dict(env, POSTGRES_PASSWORD=db_password)).stdout.strip()
         db_port = int(podman("port", container, "5432/tcp", capture_output=True, text=True).stdout.strip().rsplit(":", 1)[1])
         for _ in range(30):
             try:
@@ -544,7 +547,7 @@ def run_demo(a, work, begin_cleanup):
             print("Setup: disposable PostgreSQL is ready.", flush=True)
         client = Client(base, token)
         control_env = dict(env, ATG_MODE="local-development", ATG_LISTEN_ADDR=f"127.0.0.1:{a.port}",
-                           ATG_DATABASE_URL=f"postgresql://atg:atg-disposable-only@127.0.0.1:{db_port}/atg?sslmode=disable",
+                           ATG_DATABASE_URL=f"postgresql://atg:{db_password}@127.0.0.1:{db_port}/atg?sslmode=disable",
                            ATG_ARTIFACT_ROOT=str(work / "artifacts"), ATG_LOCAL_PROFILE=str(work / profile),
                            ATG_LOCAL_ENGINE="podman", ATG_LOCAL_IMAGE=a.maven_image, ATG_DEVELOPMENT_BEARER_TOKEN=token,
                            ATG_LOCAL_INPUT_MODE="model_generation", ATG_ALLOW_MODEL_CALLS="true",

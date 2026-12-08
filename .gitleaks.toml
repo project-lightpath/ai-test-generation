@@ -1,0 +1,14 @@
+[allowlist]
+description = "Verified historical disposable database and test fixture false positives"
+regexes = [
+  # f46f0e3 and 3595f73: fixed passwords for disposable loopback instances.
+  '''^[ \t]*ATG_DATABASE_URL=f"postgresql://atg:atg-disposable-only@127\.0\.0\.1:\{db_port\}/atg\?sslmode=disable",[ \t]*$''',
+  '''^[ \t]*export ATG_DATABASE_URL='postgresql://atg:atg-disposable-only@127\.0\.0\.1:55434/atg\?sslmode=disable'[ \t]*$''',
+
+  # afab71d: synthetic identity reference, not an Authorization header.
+  '''^[ \t]*identities := admission\.Identities\{Tenant: &admission\.Identity\{Kind: "tenant", ID: "tenant-1"\}, Authorization: &admission\.Identity\{Kind: "authorization", ID: "auth-1"\}\}[ \t]*$''',
+
+  # 4886000: attempt identity fixtures, not Tekton authentication.
+  '''^[ \t]*request\.SubmissionToken = "submission-attempt-2"[ \t]*$''',
+  '''^[ \t]*SubmissionToken: "submission-attempt-1", TaskID: "task-1", AttemptID: "attempt-1",[ \t]*$''',
+]

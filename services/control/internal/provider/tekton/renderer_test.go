@@ -98,8 +98,8 @@ func TestRenderBindsDifferentAttemptsToDifferentResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := validRequest()
-	request.SubmissionToken = "submission-attempt-2"
 	request.AttemptID = "attempt-2"
+	request.SubmissionToken = submissionFixture(request.AttemptID)
 	second, err := Render(config, request)
 	if err != nil {
 		t.Fatal(err)
@@ -171,11 +171,14 @@ func validConfig(kind RunKind, definition string) Config {
 
 func validRequest() provider.SubmitRequest {
 	return provider.SubmitRequest{
-		SubmissionToken: "submission-attempt-1", TaskID: "task-1", AttemptID: "attempt-1",
+		SubmissionToken: submissionFixture("attempt-1"), TaskID: "task-1", AttemptID: "attempt-1",
 		TaskSpecDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		ProfileID:      "spring-profile", ProfileVersion: "1.0.0",
 		ProfileDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 	}
 }
+
+// Submission tokens in renderer tests identify attempts; they do not authenticate to Tekton.
+func submissionFixture(attemptID string) string { return "submission-" + attemptID }
 
 func testDigest(char string) string { return "sha256:" + strings.Repeat(char, 64) }
