@@ -277,6 +277,8 @@ def verify_result(client: Client, run: dict, supplied: dict | None, profile: dic
              "source_commits": ({role: pair[role + "_commit"] for role in ("base", "candidate")}
                                 if pair else {"target": run["resolved_commit"]}),
              "patch_digest": manifest["patch_digest"],
+             "accepted_test_paths": paths, "accepted_test_ids": supplied["expected_test_ids"],
+             "approved_pair_expectations": oracle,
              "approvals": [{"stage": REVIEW_PHASES[review["stage"]],
                             "decision_mode": review.get("decision_mode") or "not recorded",
                             "reviewer_id": review["reviewer_id"]} for review in reviews] if live else [],
@@ -397,6 +399,7 @@ def main() -> int:
     parser.add_argument("--context-input", type=Path, help="optional JSON context file for a new live-model run")
     parser.add_argument("--require-review-mode", choices=("manual", "automatic"),
                         help="refuse a new live submission unless the service uses this review mode")
+    parser.add_argument("--walkthrough-events", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("--output", type=Path, help="write verified summary to a new file")
     parser.add_argument("--cancel-after-baseline-start", action="store_true",
@@ -480,6 +483,14 @@ def main() -> int:
             checkpoint = run.get("checkpoint")
             if state[0] == "waiting_review" and checkpoint and checkpoint.get("stage") in REVIEW_PHASES:
                 event["review_stage"] = checkpoint["stage"]
+            if args.walkthrough_events and args.live_model:
+                admission = run.get("admission") or {}
+                event["admission_status"] = (admission.get("result") or {}).get("status")
+                event["readiness_status"] = (admission.get("readiness") or {}).get("status")
+                event["approvals"] = [
+                    {key: review.get(key) for key in ("stage", "decision_mode", "artifact_ref", "run_revision")}
+                    for review in run.get("reviews", []) if review.get("action") == "approve"
+                ]
             print(json.dumps(event), flush=True)
             previous = state
         if args.cancel_after_baseline_start and not cancel_sent and state[:2] == ("running", "baseline_package"):

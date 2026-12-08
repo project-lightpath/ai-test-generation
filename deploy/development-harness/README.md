@@ -539,6 +539,14 @@ pinned commits, and patch digest. These are provenance references, not a
 signed attestation. Final verification reruns the baseline and accepted tests;
 local patch finalization retains the patch and evidence without pushing a
 branch or opening a merge request.
+
+Add `--verbose` for a terminal walkthrough: setup timing, the reviewed
+objective and configured source pins, recorded approvals, and the approved
+Plan's base/candidate expectations when available. The final verdict pairs
+those expectations with verified execution and lists the accepted test paths
+and IDs. Progress is polled, so approval observations may arrive together or
+after execution has started. This mode does not stream raw worker logs or
+provider responses.
 On failure, the wrapper explains recognized diagnostics, including structured
 output rejection, provider HTTP 502, and ambiguous worker status. It retains
 the original diagnostic and does not infer a cause for unrecognized failures.

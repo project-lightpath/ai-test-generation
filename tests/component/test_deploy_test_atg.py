@@ -13,6 +13,42 @@ from scripts import deploy_test_atg as demo
 
 
 class DeployTestATGTests(unittest.TestCase):
+    def test_walkthrough_shows_retained_approvals_and_plan_once(self):
+        event = {"admission_status": "admitted", "readiness_status": "ready", "approvals": [
+            {"stage": "analysis", "decision_mode": "automatic", "run_revision": 6},
+            {"stage": "plan", "decision_mode": "automatic", "run_revision": 8, "artifact_ref": "plan-ref"},
+        ]}
+        client = Mock()
+        client.artifact.side_effect = [b'{"phase":"plan","status":"completed","result_ref":"plan-output"}',
+                                       b'{"output":{"scenarios":[{"expected_outcomes":{"base":"fail","candidate":"pass"},"note":"do not print this"}]}}']
+        seen = set()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            demo.walkthrough_progress(event, client, seen, ())
+            demo.walkthrough_progress(event, client, seen, ())
+        text = output.getvalue()
+        self.assertIn("Admission: admitted; platform readiness: ready", text)
+        self.assertIn("Analyze approved (automatic) at run revision 6", text)
+        self.assertEqual(text.count("Plan approved (automatic) at run revision 8"), 1)
+        self.assertIn("Approved Plan expects: base fail, candidate pass", text)
+        self.assertNotIn("do not print this", text)
+        self.assertEqual(client.artifact.call_count, 2)
+
+    def test_final_walkthrough_details_are_opt_in(self):
+        test_id = "example.DemoTest#checksValue"
+        summary = {"run_id": "run", "status": "completed", "admission": {"result": {"status": "admitted"}},
+                   "approvals": [], "recovered_protocol_retries": [], "verified_artifacts": 1,
+                   "test_outcomes": {phase: {} for phase in ("package", "focused_tests", "verify")},
+                   "source_commits": {}, "patch_digest": "patch", "result_artifact_ref": "manifest",
+                   "accepted_test_paths": ["src/test/java/example/DemoTest.java"], "accepted_test_ids": [test_id],
+                   "approved_pair_expectations": {test_id: {"base": "fail", "candidate": "pass"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "summary.json").write_text(json.dumps(summary))
+            self.assertNotIn(test_id, "\n".join(demo.verified_result(work, "run")))
+            verbose = demo.verified_result(work, "run", verbose=True)
+        self.assertIn("Accepted test paths: src/test/java/example/DemoTest.java", verbose)
+        self.assertIn(f"Accepted test: {test_id} (verified Plan match: base fail, candidate pass)", verbose)
+
     def test_failure_explanations_are_limited_to_recorded_signals(self):
         cases = (
             ("generation:plan", "completed", "harness_failed:schema_validation; live_integration_not_verified",
@@ -332,7 +368,7 @@ class DeployTestATGTests(unittest.TestCase):
         verifier.wait.return_value = verifier.poll.return_value = 0
         with tempfile.TemporaryDirectory() as temp:
             with patch.object(demo.subprocess, "Popen", return_value=verifier), contextlib.redirect_stdout(io.StringIO()) as out:
-                demo.verify_run(Mock(test_only=False, review="manual", scenario="creditcheck"), Path(temp), "profile", "objective", None,
+                demo.verify_run(Mock(test_only=False, review="manual", scenario="creditcheck", verbose=False), Path(temp), "profile", "objective", None,
                                 {}, Mock(url="http://127.0.0.1:18081", token="test-token"), {})
             self.assertEqual((Path(temp) / "verifier.log").read_text(), transcript)
         self.assertIn("waiting_review | plan | run revision 7", out.getvalue())

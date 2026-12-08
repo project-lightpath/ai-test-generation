@@ -62,6 +62,7 @@ def options(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--scenario", choices=SCENARIOS, default="creditcheck")
     p.add_argument("--dry-run", action="store_true", help="print configuration without credentials, builds, or deployment")
+    p.add_argument("--verbose", action="store_true", help="explain setup, recorded approvals, and verified execution")
     p.add_argument("--allow-model-calls", action="store_true", help="authorize sending the pinned public app context to the selected model")
     p.add_argument("--skip-build", action="store_true", help="reuse existing binary and local images")
     p.add_argument("--test-only", action="store_true", help="submit the selected scenario to an existing configured loopback service")
@@ -169,17 +170,62 @@ def save_results(work, scenario, started_ms):
     return target
 
 
+def walkthrough_progress(event, client, seen, credentials):
+    def show(message):
+        if not any(value and value in message for value in credentials):
+            print("  " + message, flush=True)
+
+    admission, readiness = event.get("admission_status"), event.get("readiness_status")
+    if admission in ("admitted", "blocked") and "admission" not in seen:
+        seen.add("admission")
+        platform = readiness if readiness in ("ready", "degraded", "blocked") else "not recorded"
+        show(f"Admission: {admission}; platform readiness: {platform}")
+    approvals = event.get("approvals")
+    if not isinstance(approvals, list):
+        return
+    labels = {"analysis": "Analyze", "plan": "Plan", "code": "Code"}
+    for review in approvals:
+        if not isinstance(review, dict) or type(review.get("run_revision")) is not int:
+            continue
+        stage = review.get("stage")
+        if stage not in ("analysis", "plan", "code") or review["run_revision"] in seen:
+            continue
+        seen.add(review["run_revision"])
+        mode = review.get("decision_mode")
+        if mode not in ("manual", "automatic"):
+            mode = "mode not recorded"
+        show(f"{labels[stage]} approved ({mode}) at run revision {review['run_revision']}")
+        if stage == "plan":
+            try:
+                evidence = json.loads(client.artifact(review["artifact_ref"]))
+                if evidence.get("phase") != "plan" or evidence.get("status") != "completed":
+                    continue
+                plan = json.loads(client.artifact(evidence["result_ref"]))
+                pairs = set()
+                for scenario in plan["output"]["scenarios"]:
+                    expected = scenario.get("expected_outcomes", {})
+                    if set(expected) == {"base", "candidate"} and all(value in ("pass", "fail") for value in expected.values()):
+                        pairs.add((expected["base"], expected["candidate"]))
+                if pairs:
+                    show("Approved Plan expects: " + "; ".join(f"base {base}, candidate {candidate}" for base, candidate in sorted(pairs)))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                show("Plan preview unavailable; final verification still checks the retained evidence.")
+
+
 def verify_run(a, work, profile, objective, context, env, client, state, credentials=()):
     command = [sys.executable, "-u", str(ROOT / "scripts/validate_local_execution.py"), "--live-model", "--url", client.url,
                "--profile", str(work / profile), "--canonical-objective", str(work / objective),
                "--output", str(work / "summary.json"), "--timeout-seconds", str(a.timeout_seconds)]
     if context:
         command.extend(("--context-input", str(work / context)))
+    if a.verbose:
+        command.append("--walkthrough-events")
     required_review_mode = SCENARIOS[a.scenario].required_review_mode
     if required_review_mode:
         command.extend(("--require-review-mode", required_review_mode))
     verifier = subprocess.Popen(command, cwd=ROOT, env=dict(env, ATG_DEVELOPMENT_BEARER_TOKEN=client.token),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    seen = set()
     try:
         with verifier.stdout as lines, (work / "verifier.log").open("w") as log:
             for line in lines:
@@ -201,6 +247,18 @@ def verify_run(a, work, profile, objective, context, env, client, state, credent
                         print(f"Run: {candidate}", flush=True)
                 status, stage, revision = event.get("status"), event.get("stage"), event.get("revision")
                 if type(revision) is int and status in RUN_STATUSES and stage in RUN_STAGES:
+                    if a.verbose:
+                        walkthrough_progress(event, client, seen, credentials)
+                        if stage not in seen:
+                            seen.add(stage)
+                            explanation = {
+                                "baseline_package": "Baseline: check the existing suite before adding generated tests.",
+                                "focused_test": "Focused execution: run only the accepted generated tests.",
+                                "final_verify": "Final verification: run the accepted tests alongside the existing suite.",
+                                "publish_patch": "Patch-only finalization: retain the patch and evidence locally, without an MR.",
+                            }.get(stage)
+                            if explanation:
+                                print("  " + explanation, flush=True)
                     state.update(status=status, stage=stage, revision=revision)
                     review_stage = event.get("review_stage")
                     label = review_stage if review_stage in ("analysis", "plan", "code") else {
@@ -215,7 +273,7 @@ def verify_run(a, work, profile, objective, context, env, client, state, credent
         stop(verifier)
 
 
-def verified_result(work, run_id):
+def verified_result(work, run_id, verbose=False):
     summary = json.loads((work / "summary.json").read_text())
     if summary["status"] != "completed" or not run_id or summary["run_id"] != run_id:
         raise ValueError("verifier summary does not identify the completed run")
@@ -242,6 +300,16 @@ def verified_result(work, run_id):
     commits = "; ".join(f"{role}: {commit}" for role, commit in summary["source_commits"].items())
     rows.append(f"Pinned commits: {commits}")
     rows.append(f"Patch: {summary['patch_digest']}; signed attestation: not produced")
+    if verbose:
+        rows.append("Accepted test paths: " + ", ".join(summary["accepted_test_paths"]))
+        oracle = summary["approved_pair_expectations"]
+        for test_id in summary["accepted_test_ids"]:
+            expected = oracle.get(test_id)
+            comparison = (f" (verified Plan match: base {expected['base']}, candidate {expected['candidate']})"
+                          if expected else "")
+            rows.append(f"Accepted test: {test_id}{comparison}")
+        rows.append("Evidence: follow the patch digest for source and execution EvidenceRef values in operations.json for reports.")
+        rows = ["".join(c if c.isprintable() else " " for c in row)[:500] for row in rows]
     return rows
 
 
@@ -472,6 +540,8 @@ def run_demo(a, work, begin_cleanup):
         else:
             raise RuntimeError("disposable PostgreSQL did not become ready")
         database_ready = True
+        if a.verbose:
+            print("Setup: disposable PostgreSQL is ready.", flush=True)
         client = Client(base, token)
         control_env = dict(env, ATG_MODE="local-development", ATG_LISTEN_ADDR=f"127.0.0.1:{a.port}",
                            ATG_DATABASE_URL=f"postgresql://atg:atg-disposable-only@127.0.0.1:{db_port}/atg?sslmode=disable",
@@ -502,6 +572,8 @@ def run_demo(a, work, begin_cleanup):
             raise RuntimeError("controller did not become ready; see controller.log")
         if a.review == "manual":
             print(f"Use the manual review API at {base}; token file: {work / 'control-token'}", flush=True)
+        if a.verbose:
+            print(f"Setup: controller is ready; images: {a.maven_image}, {a.generation_image}.", flush=True)
 
     try:
         if a.test_only:
@@ -515,9 +587,24 @@ def run_demo(a, work, begin_cleanup):
             shutil.copyfile(path, work / path.name)
         if not a.test_only:
             start_owned_stack()
+        if a.verbose:
+            statement = json.loads((work / objective).read_text())["statement"]
+            statement = " ".join(statement.split())
+            if not any(value and value in statement for value in credentials):
+                print(f"Objective: {statement[:500]}{'...' if len(statement) > 500 else ''}", flush=True)
+            configured = json.loads((work / profile).read_text())
+            pair = configured.get("execution_pair") or {}
+            pins = "; ".join(f"{role}: {commit}" for role, commit in (
+                ("base", pair.get("base_commit")), ("candidate", pair.get("candidate_commit")),
+                ("target", configured.get("commit") if not pair else None),
+            ) if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) and not any(value and value in commit for value in credentials))
+            if pins:
+                print(f"Configured source: {pins}", flush=True)
+            elapsed = (time.monotonic_ns() - started_monotonic_ns) / 1_000_000_000
+            print(f"Setup elapsed: {elapsed:.1f} s; submitting the reviewed objective.", flush=True)
         status = verify_run(a, work, profile, objective, context, env, client, state, credentials)
         if status == 0:
-            result_rows = verified_result(work, state.get("run_id"))
+            result_rows = verified_result(work, state.get("run_id"), a.verbose)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
         status = status or 1
         print(f"Demo failed ({type(exc).__name__}); see retained logs if available.", file=sys.stderr)
