@@ -269,6 +269,14 @@ func (Adapter) ReadApprovedPlan(ctx context.Context, worker agentworker.PhaseOut
 	if err := agentworker.DecodeStrictJSON(retained.Result.Output, &plan); err != nil {
 		return plan, err
 	}
+	// This reader serves differential quality. Only the materialized paths can
+	// be required to make concrete claims; the generic Plan codec runs before selection.
+	for _, scenario := range plan.Scenarios {
+		if len(scenario.TestIDs) != 0 && slices.Contains(work.ChangedTestPaths, scenario.TestPath) &&
+			(scenario.ExpectedOutcomes["base"] == "any" || scenario.ExpectedOutcomes["candidate"] == "any") {
+			return Plan{}, fmt.Errorf("approved Plan requires concrete pass or fail outcomes for selected differential test mappings")
+		}
+	}
 	return plan, nil
 }
 

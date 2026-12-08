@@ -12,12 +12,13 @@ func TestParseJUnitReportPreservesTestIdentityAndOutcomes(t *testing.T) {
 <testsuites><testsuite name="unit">
   <testcase classname="pkg.PassingTest" name="passes"/>
   <testcase classname="pkg.FailingTest" name="fails"><failure message="assertion failed">details</failure></testcase>
+  <testcase classname="pkg.ErrorTest" name="errors"><error>runtime problem</error></testcase>
   <testcase classname="pkg.SkippedTest" name="skips"><skipped/></testcase>
   <testcase classname="pkg.OtherTest" name="unexpected"/>
 </testsuite></testsuites>`)
 
 	summary, err := Parse(JUnitMediaType, data, []string{
-		"pkg.PassingTest#passes", "pkg.FailingTest#fails", "pkg.SkippedTest#skips", "pkg.MissingTest#missing",
+		"pkg.PassingTest#passes", "pkg.FailingTest#fails", "pkg.ErrorTest#errors", "pkg.SkippedTest#skips", "pkg.MissingTest#missing",
 	}, 4096)
 	if err != nil {
 		t.Fatalf("parse report: %v", err)
@@ -25,10 +26,11 @@ func TestParseJUnitReportPreservesTestIdentityAndOutcomes(t *testing.T) {
 	if summary.MediaType != JUnitMediaType || summary.EvidenceComplete {
 		t.Fatalf("media type or completeness = %#v", summary)
 	}
-	assertIDs(t, summary.ReportedTestIDs, "pkg.FailingTest#fails", "pkg.OtherTest#unexpected", "pkg.PassingTest#passes", "pkg.SkippedTest#skips")
-	assertIDs(t, summary.ExecutedTestIDs, "pkg.FailingTest#fails", "pkg.OtherTest#unexpected", "pkg.PassingTest#passes")
+	assertIDs(t, summary.ReportedTestIDs, "pkg.ErrorTest#errors", "pkg.FailingTest#fails", "pkg.OtherTest#unexpected", "pkg.PassingTest#passes", "pkg.SkippedTest#skips")
+	assertIDs(t, summary.ExecutedTestIDs, "pkg.ErrorTest#errors", "pkg.FailingTest#fails", "pkg.OtherTest#unexpected", "pkg.PassingTest#passes")
 	assertIDs(t, summary.SkippedTestIDs, "pkg.SkippedTest#skips")
-	assertIDs(t, summary.FailedTestIDs, "pkg.FailingTest#fails")
+	assertIDs(t, summary.FailedTestIDs, "pkg.ErrorTest#errors", "pkg.FailingTest#fails")
+	assertIDs(t, summary.AssertionFailedTestIDs, "pkg.FailingTest#fails")
 	assertIDs(t, summary.MissingTestIDs, "pkg.MissingTest#missing")
 	assertIDs(t, summary.UnexpectedTestIDs, "pkg.OtherTest#unexpected")
 }

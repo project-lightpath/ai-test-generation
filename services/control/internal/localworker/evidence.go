@@ -163,13 +163,14 @@ func summarize(files map[string][]byte, expected []string) (report.Summary, erro
 		combined.ExecutedTestIDs = append(combined.ExecutedTestIDs, s.ExecutedTestIDs...)
 		combined.SkippedTestIDs = append(combined.SkippedTestIDs, s.SkippedTestIDs...)
 		combined.FailedTestIDs = append(combined.FailedTestIDs, s.FailedTestIDs...)
+		combined.AssertionFailedTestIDs = append(combined.AssertionFailedTestIDs, s.AssertionFailedTestIDs...)
 	}
 	for _, id := range expected {
 		if !seen[id] {
 			combined.MissingTestIDs = append(combined.MissingTestIDs, id)
 		}
 	}
-	for _, ids := range [][]string{combined.ReportedTestIDs, combined.ExecutedTestIDs, combined.SkippedTestIDs, combined.FailedTestIDs, combined.MissingTestIDs, combined.UnexpectedTestIDs} {
+	for _, ids := range [][]string{combined.ReportedTestIDs, combined.ExecutedTestIDs, combined.SkippedTestIDs, combined.FailedTestIDs, combined.AssertionFailedTestIDs, combined.MissingTestIDs, combined.UnexpectedTestIDs} {
 		sort.Strings(ids)
 	}
 	combined.EvidenceComplete = count > 0 && len(expected) > 0 && len(combined.MissingTestIDs) == 0 && len(combined.UnexpectedTestIDs) == 0
@@ -198,19 +199,19 @@ func (w *Worker) collect(ctx context.Context, state containerState, runID, input
 		args = append(args, "partial")
 	}
 	raw, err := w.exec(ctx, nil, MaxEvidenceBytes, args...)
-	if err != nil {
 	stdoutBytes = len(raw)
-		return testgenflow.ExecutionResult{}, err
+	if err != nil {
 		var execErr *engineError
 		if errors.As(err, &execErr) {
 			exitCode, stdoutBytes = execErr.code, execErr.stdoutBytes
 		}
+		return testgenflow.ExecutionResult{}, err
 	}
-	files, err := decodeCollection(raw)
 	exitCode, step = 0, "archive_validation"
 	if len(raw) == 0 {
 		return testgenflow.ExecutionResult{}, fmt.Errorf("worker collection returned no archive")
 	}
+	files, err := decodeCollection(raw)
 	if err != nil {
 		return testgenflow.ExecutionResult{}, err
 	}
@@ -234,8 +235,8 @@ func (w *Worker) collect(ctx context.Context, state containerState, runID, input
 	validSource := strings.HasPrefix(string(files["source-identity"]), subject.commit+"\n") && len(files["source.tar.gz"]) > 0 && len(files["toolchain"]) > 0
 	actualCode, codeErr := strconv.Atoi(strings.TrimSpace(string(files["exit"])))
 	if !partial && (codeErr != nil || actualCode != code) {
-		return testgenflow.ExecutionResult{}, fmt.Errorf("worker exit record missing or inconsistent")
 		step = "exit_record_validation"
+		return testgenflow.ExecutionResult{}, fmt.Errorf("worker exit record missing or inconsistent")
 	}
 	e.Succeeded = !partial && code == 0 && validSource
 	if phase != "source" {
@@ -263,8 +264,8 @@ func (w *Worker) collect(ctx context.Context, state containerState, runID, input
 	}
 	content, marshalErr := json.Marshal(e)
 	if marshalErr != nil {
-		return testgenflow.ExecutionResult{}, marshalErr
 		step = "evidence_encoding"
+		return testgenflow.ExecutionResult{}, marshalErr
 	}
 	ref, err := w.put(ctx, content)
 	if err != nil {

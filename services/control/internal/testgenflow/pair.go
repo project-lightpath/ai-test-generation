@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -102,12 +103,15 @@ func DifferentialOracleMismatch(ctx context.Context, artifacts ArtifactReader, r
 	if conflict != "" {
 		return conflict, true, nil
 	}
-	if len(declared) == 0 {
+	if declared == nil {
 		return "", false, nil
+	}
+	if len(declared.tests) > 0 {
+		return checkFocusedTestOutcomes(ctx, artifacts, run, work.Attempt, pair, declared.tests)
 	}
 	var mismatches []string
 	for _, subject := range pair.Subjects {
-		if declared[subject.Subject] == "fail" && subject.Succeeded {
+		if declared.subjects[subject.Subject] == "fail" && subject.Succeeded {
 			mismatches = append(mismatches, fmt.Sprintf("subject %s was declared to fail but passed", subject.Subject))
 		}
 	}
@@ -115,6 +119,64 @@ func DifferentialOracleMismatch(ctx context.Context, artifacts ArtifactReader, r
 		return "", false, nil
 	}
 	return "differential did not match the approved plan oracle: " + strings.Join(mismatches, "; ") + ". The test input does not discriminate between the pinned subjects; revise the input mechanism until the declared base/candidate outcomes are observed", true, nil
+}
+
+func checkFocusedTestOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, attempt int, pair PairEvidence, tests map[string]map[string]string) (string, bool, error) {
+	var approved []string
+	for i := len(run.Reviews) - 1; i >= 0; i-- {
+		review := run.Reviews[i]
+		if review.Attempt == attempt && review.Stage == "code" && review.Action == "approve" {
+			approved = review.ExpectedTestIDs
+			break
+		}
+	}
+	if !slices.Equal(slices.Sorted(slices.Values(approved)), slices.Sorted(maps.Keys(tests))) {
+		return "approved Plan oracle does not cover the exact Code-approved test inventory", true, nil
+	}
+	sameIDs := func(a, b []string) bool {
+		return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+	}
+	for _, subject := range pair.Subjects {
+		var failures []string
+		for _, id := range approved {
+			if tests[id][subject.Subject] == "fail" {
+				failures = append(failures, id)
+			}
+		}
+		var receipt struct {
+			Subject, Phase string
+			Commit         string `json:"source_commit"`
+			ProfileDigest  string `json:"profile_digest"`
+			TestDigest     string `json:"test_artifact_digest"`
+			ExitCode       *int   `json:"exit_code"`
+			Succeeded      bool   `json:"succeeded"`
+			Partial        bool   `json:"partial"`
+			Summary        struct {
+				Complete   bool     `json:"evidence_complete"`
+				Executed   []string `json:"executed_test_ids"`
+				Failed     []string `json:"failed_test_ids"`
+				Assertions []string `json:"assertion_failed_test_ids"`
+				Skipped    []string `json:"skipped_test_ids"`
+			} `json:"summary"`
+		}
+		raw, err := artifacts.Get(ctx, subject.EvidenceRef, maxOracleArtifactBytes)
+		if err != nil {
+			return "", false, &WorkerFailure{Diagnostic: "focused subject evidence unavailable for oracle evaluation", Cause: fmt.Errorf("%w: %w", ErrWorkPending, err)}
+		}
+		if json.Unmarshal(raw, &receipt) != nil || receipt.Subject != subject.Subject || receipt.Commit != subject.Commit ||
+			receipt.Phase != pair.Phase || receipt.ProfileDigest != pair.ProfileDigest || receipt.TestDigest != pair.TestArtifactDigest ||
+			receipt.Partial || !receipt.Summary.Complete || len(receipt.Summary.Skipped) != 0 || !sameIDs(receipt.Summary.Executed, approved) {
+			return "focused " + subject.Subject + " evidence does not bind the exact Code-approved test inventory", true, nil
+		}
+		if receipt.Succeeded != subject.Succeeded || subject.Succeeded != (len(failures) == 0) ||
+			!sameIDs(receipt.Summary.Failed, failures) || !sameIDs(receipt.Summary.Assertions, failures) {
+			return "focused " + subject.Subject + " did not match the approved Plan's per-test assertion outcomes", true, nil
+		}
+		if receipt.ExitCode == nil || (*receipt.ExitCode == 0) != (len(receipt.Summary.Failed) == 0) {
+			return "focused " + subject.Subject + " worker exit does not match retained JUnit outcomes", true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // isPairDocument distinguishes differential pair evidence from single-subject
@@ -131,7 +193,12 @@ func isPairDocument(raw []byte) bool {
 // fail. An approved plan whose retained evidence is malformed or declares
 // unsupported expectation values is conflicting evidence and fails the
 // observation rather than disabling the check.
-func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, attempt int, paths []string) (map[string]string, string, error) {
+type pairOracle struct {
+	subjects map[string]string
+	tests    map[string]map[string]string
+}
+
+func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, attempt int, paths []string) (*pairOracle, string, error) {
 	planRef := ""
 	for i := len(run.Reviews) - 1; i >= 0; i-- {
 		review := run.Reviews[i]
@@ -164,6 +231,7 @@ func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, at
 		Output struct {
 			Scenarios []struct {
 				TestPath         string            `json:"test_path"`
+				TestIDs          []string          `json:"test_ids"`
 				ExpectedOutcomes map[string]string `json:"expected_outcomes"`
 			} `json:"scenarios"`
 		} `json:"output"`
@@ -171,7 +239,7 @@ func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, at
 	if json.Unmarshal(planRaw, &plan) != nil {
 		return nil, "retained approved-plan result is malformed and cannot supply the declared oracle", nil
 	}
-	declared := map[string]string{}
+	declared := &pairOracle{subjects: map[string]string{}, tests: map[string]map[string]string{}}
 	for _, scenario := range plan.Output.Scenarios {
 		if !slices.Contains(paths, scenario.TestPath) {
 			continue
@@ -179,11 +247,22 @@ func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, at
 		for subject, expectation := range scenario.ExpectedOutcomes {
 			switch expectation {
 			case "fail":
-				declared[subject] = "fail"
+				declared.subjects[subject] = "fail"
 			case "pass", "any":
 			default:
 				return nil, fmt.Sprintf("approved plan declares an unsupported expected outcome %q for subject %s", expectation, subject), nil
 			}
+		}
+		for _, id := range scenario.TestIDs {
+			base, candidate := scenario.ExpectedOutcomes["base"], scenario.ExpectedOutcomes["candidate"]
+			if base == "any" || candidate == "any" {
+				return nil, "approved Plan requires concrete pass or fail outcomes for selected differential test mappings", nil
+			}
+			if id == "" || declared.tests[id] != nil || len(scenario.ExpectedOutcomes) != 2 ||
+				(base != "pass" && base != "fail") || (candidate != "pass" && candidate != "fail") {
+				return nil, "approved Plan has ambiguous per-test outcomes", nil
+			}
+			declared.tests[id] = scenario.ExpectedOutcomes
 		}
 	}
 	return declared, "", nil

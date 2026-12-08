@@ -27,20 +27,23 @@ var (
 // Summary records identities and report observations only. It never translates
 // a zero exit or an empty failure list into a test-pass verdict.
 type Summary struct {
-	MediaType         string   `json:"media_type"`
-	ReportedTestIDs   []string `json:"reported_test_ids"`
-	ExecutedTestIDs   []string `json:"executed_test_ids"`
-	SkippedTestIDs    []string `json:"skipped_test_ids"`
-	FailedTestIDs     []string `json:"failed_test_ids"`
-	MissingTestIDs    []string `json:"missing_test_ids"`
-	UnexpectedTestIDs []string `json:"unexpected_test_ids"`
-	EvidenceComplete  bool     `json:"evidence_complete"`
+	MediaType              string   `json:"media_type"`
+	ReportedTestIDs        []string `json:"reported_test_ids"`
+	ExecutedTestIDs        []string `json:"executed_test_ids"`
+	SkippedTestIDs         []string `json:"skipped_test_ids"`
+	FailedTestIDs          []string `json:"failed_test_ids"`
+	AssertionFailedTestIDs []string `json:"assertion_failed_test_ids,omitempty"`
+	MissingTestIDs         []string `json:"missing_test_ids"`
+	UnexpectedTestIDs      []string `json:"unexpected_test_ids"`
+	EvidenceComplete       bool     `json:"evidence_complete"`
 }
 
 type testCase struct {
-	id      string
-	skipped bool
-	failed  bool
+	id              string
+	skipped         bool
+	failed          bool
+	assertionFailed bool
+	runtimeError    bool
 }
 
 // Parse selects only a parser explicitly named by the approved profile's report
@@ -102,6 +105,9 @@ func Parse(mediaType string, data []byte, expectedTestIDs []string, maxBytes int
 			summary.ExecutedTestIDs = append(summary.ExecutedTestIDs, test.id)
 			if test.failed {
 				summary.FailedTestIDs = append(summary.FailedTestIDs, test.id)
+				if test.assertionFailed && !test.runtimeError {
+					summary.AssertionFailedTestIDs = append(summary.AssertionFailedTestIDs, test.id)
+				}
 			}
 		}
 	}
@@ -114,6 +120,7 @@ func Parse(mediaType string, data []byte, expectedTestIDs []string, maxBytes int
 	sort.Strings(summary.ExecutedTestIDs)
 	sort.Strings(summary.SkippedTestIDs)
 	sort.Strings(summary.FailedTestIDs)
+	sort.Strings(summary.AssertionFailedTestIDs)
 	sort.Strings(summary.MissingTestIDs)
 	sort.Strings(summary.UnexpectedTestIDs)
 	summary.EvidenceComplete = len(summary.MissingTestIDs) == 0 && len(summary.UnexpectedTestIDs) == 0
@@ -171,8 +178,12 @@ func parseJUnit(data []byte) ([]testCase, error) {
 					return nil, fmt.Errorf("%w: nested testcase report elements are invalid", ErrInvalidReport)
 				}
 				switch value.Name.Local {
-				case "failure", "error":
+				case "failure":
 					active.failed = true
+					active.assertionFailed = true
+				case "error":
+					active.failed = true
+					active.runtimeError = true
 				case "skipped":
 					active.skipped = true
 				case "system-out", "system-err":
