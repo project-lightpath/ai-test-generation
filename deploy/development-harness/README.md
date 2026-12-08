@@ -21,6 +21,12 @@ This is the canonical local runbook for users and AI agents. Run commands from
 the repository root unless explicitly stated otherwise. Do not substitute a
 simulator, fixture, or supplied test artifact for a requested live-model run.
 
+For the standalone demo, start with the [one-shot wrapper](#standalone-atg-demo-with-admission).
+Use the [step-by-step smoke test](#live-control-service-smoke-test) when you want
+to manage the stack yourself or resume observation of an existing run. The
+[script index](../../scripts/README.md) explains the tools and shows sanitized
+example output.
+
 | Lane | Entry Point | What It Establishes |
 | --- | --- | --- |
 | Shared contracts | [Contract checks](../../tests/README.md#local-contract-validation) | Versioned schemas and fixtures, not Go service integration |
@@ -28,7 +34,7 @@ simulator, fixture, or supplied test artifact for a requested live-model run.
 | PostgreSQL integration | [Disposable database recipe](#postgresql-integration-tests) | Persistence, claims, HTTP decisions, and replay with test adapters; no model calls |
 | Generation-worker SDK tests | [Image and SDK checks](#generation-verification-gates) | Pinned SDK/protocol behavior against mocks, not provider availability |
 | Artifact-input execution | [Standalone execution](#standalone-local-execution) | Supplied tests executed in real workers; no model generation |
-| Live differential execution | [Live smoke](#live-control-service-smoke-test) and [profile-driven differential workflow](#live-differential-execution) | Fresh Analyze/Plan/Code plus real pinned-source execution and verified reports |
+| Live differential execution | [One-shot CreditCheck demo](#standalone-atg-demo-with-admission) or [step-by-step differential workflow](#live-differential-execution) | Fresh Analyze/Plan/Code plus real pinned-source execution and verified reports |
 | Canonical quality decision | [Quality smoke](#benign-differential-quality-smoke) | Six quality checks, persisted decision, and replay over approved evidence |
 
 Requirements differ by lane. Go checks use the toolchain declared in
@@ -317,6 +323,10 @@ published evidence. The earlier cluster probe below remains separate evidence.
 
 ## Live Control-Service Smoke Test
 
+This is the step-by-step path for an operator-managed stack. For the same
+standalone scenario with automated deployment and cleanup, use the
+[one-shot wrapper](#standalone-atg-demo-with-admission).
+
 This opt-in smoke test sends the pinned public application context to the
 configured model and runs generated Java tests. It runs through the real
 control service and PostgreSQL, not the generation worker directly. It requires
@@ -532,7 +542,8 @@ terminal. The verifier timeout includes time spent waiting for reviews and
 checking the final evidence. It does not cancel the run.
 
 The terminal shows the run ID, current state, and the checkpoint awaiting
-review. The final `PASS` means the verifier checked the evidence, not just
+review. See the [sanitized example output](../../scripts/README.md#example-demo-output).
+The final `PASS` means the verifier checked the evidence, not just
 that the run reached `completed`. For CreditCheck, a base assertion failure
 is the expected outcome, not a demo failure. The terminal lists verified test
 outcomes by subject. The results directory contains `summary.json` and the

@@ -28,6 +28,7 @@ that archive.
 - `docs/contributor/parallel-paths.md` - where each parallel workstream places changes.
 - `contracts/README.md` - versioned contract and compatibility rules.
 - `tests/README.md` - local, component, replay, and integration validation.
+- [Script index and example output](scripts/README.md) - choose the one-shot demo, an existing-service verifier, or contract tooling.
 - `experiments/README.md` - temporary harness and provider experiments.
 - `deploy/README.md` - development-harness and final-demo composition boundaries.
 - [Local test runbook](deploy/development-harness/README.md#choose-a-test-lane) - choose model-free, PostgreSQL, OCI, live differential, or canonical quality validation; includes prerequisites, commands, and evidence cleanup.
