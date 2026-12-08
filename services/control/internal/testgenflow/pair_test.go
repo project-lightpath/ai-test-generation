@@ -78,7 +78,8 @@ func TestDifferentialOracleChecksExactAssertionFailures(t *testing.T) {
 	const plan = `{"output":{"scenarios":[
 		{"test_path":"regression.java","test_ids":["example.RegressionTest#checksValue"],"expected_outcomes":{"base":"fail","candidate":"pass"}},
 		{"test_path":"supporting.java","test_ids":["example.SupportingTest#checksFormat"],"expected_outcomes":{"base":"pass","candidate":"pass"}},
-		{"test_path":"unimplemented.java","test_ids":["example.OtherTest#checksInput"],"expected_outcomes":{"base":"any","candidate":"pass"}}
+		{"test_path":"unimplemented.java","test_ids":["example.OtherTest#checksInput"],"expected_outcomes":{"base":"any","candidate":"pass"}},
+		{"test_path":"unmapped.java","expected_outcomes":{"base":"fail","candidate":"pass"}}
 	]}}`
 	stageRef := putPairArtifact(t, store, mustPairJSON(t, map[string]string{"result_ref": putPairArtifact(t, store, []byte(plan))}))
 	ids := []string{regression, supporting}
@@ -131,6 +132,10 @@ func TestDifferentialOracleChecksExactAssertionFailures(t *testing.T) {
 		})
 	}
 	result := passingPairResult(t, store, run.RunID, profile, tests)
+	run.ChangedTestPaths = []string{"supporting.java", "unmapped.java"}
+	if diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, result); err != nil || !mismatch || !strings.Contains(diagnostic, "mixes subject-level and per-test") {
+		t.Fatalf("mixed selected Plan was not rejected: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
+	}
 	run.ChangedTestPaths = []string{"unimplemented.java"}
 	if diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, result); err != nil || !mismatch || !strings.Contains(diagnostic, "concrete pass or fail") {
 		t.Fatalf("selected mapped any did not fail differential Plan validation: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)

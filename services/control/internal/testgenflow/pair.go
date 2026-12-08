@@ -240,10 +240,12 @@ func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, at
 		return nil, "retained approved-plan result is malformed and cannot supply the declared oracle", nil
 	}
 	declared := &pairOracle{subjects: map[string]string{}, tests: map[string]map[string]string{}}
+	unmapped := false
 	for _, scenario := range plan.Output.Scenarios {
 		if !slices.Contains(paths, scenario.TestPath) {
 			continue
 		}
+		unmapped = unmapped || len(scenario.TestIDs) == 0
 		for subject, expectation := range scenario.ExpectedOutcomes {
 			switch expectation {
 			case "fail":
@@ -264,6 +266,9 @@ func declaredOutcomes(ctx context.Context, artifacts ArtifactReader, run Run, at
 			}
 			declared.tests[id] = scenario.ExpectedOutcomes
 		}
+	}
+	if unmapped && len(declared.tests) > 0 {
+		return nil, "approved Plan mixes subject-level and per-test outcomes for selected differential scenarios", nil
 	}
 	return declared, "", nil
 }
