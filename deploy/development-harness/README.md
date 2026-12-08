@@ -577,7 +577,8 @@ without recording the response text. These warnings can appear even if a
 subsequent observation of the same worker succeeds.
 For execution evidence retention failures, `controller.log` identifies the
 phase, subject, and failing step (collect command, archive or exit-record
-validation, artifact write, or read-back). The collect command's exit status
+validation, evidence encoding, artifact write, write receipt, or read-back).
+The collect command's exit status
 and captured stdout byte count are separate from the test exit code. Raw
 archive data and command stderr are not printed in this warning. A retention
 failure still leaves the execution outcome unknown; it does not rerun tests.

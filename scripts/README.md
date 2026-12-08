@@ -26,7 +26,7 @@ to the model; it does not authorize work or change the execution profile.
 | Scenario | Checked-in inputs | What it verifies |
 | --- | --- | --- |
 | `creditcheck` (default) | [Profile](../workers/java17-maven/profile-quality-credit-check-online.json), [objective](../deploy/development-harness/creditcheck-objective.json) | The same generated test should fail by assertion on the pinned base and pass on the candidate. Review defaults to automatic. |
-| `creditcheck-bounded` | [Same pinned pair](../workers/java17-maven/profile-quality-credit-check-online.json), [behavior objective](../deploy/development-harness/creditcheck-bounded-objective.json) | Asks for one to three tests without prescribing names or a mocking technique. At least one should distinguish the revisions; supporting checks may pass on both. This is a reviewed behavior objective, not an Analyze discovery evaluation. |
+| `creditcheck-bounded` | [Same pinned pair](../workers/java17-maven/profile-quality-credit-check-online.json), [regression objective](../deploy/development-harness/creditcheck-bounded-objective.json) | Asks for one to three tests without prescribing names or a mocking technique. At least one should distinguish the revisions; supporting checks may pass on both. This is a reviewed behavior objective, not an Analyze discovery evaluation. |
 | `woodstox-inventory` | [Profile](../workers/java17-maven/profile-unit-online.json), [objective](../deploy/development-harness/woodstox-inventory-objective.json), [context](../deploy/development-harness/woodstox-inventory-context.json) | Check dependency metadata on one pinned revision. The CVE reference is context only, not a request to reproduce the vulnerability. Manual review is required. |
 
 | Input | What it controls |
@@ -78,11 +78,13 @@ endpoint and ID overrides are ignored. Credentials come from the matching
 provider's environment variable or a hidden prompt.
 
 ```bash
+: "${APPROVED_MODEL_CONFIG:?Set the approved model config path}"
 # Check HTTPS, model routing, and the actual structured Analyze output contract.
 python3 scripts/probe_atg_generation.py --model-config "$APPROVED_MODEL_CONFIG" \
   --allow-model-calls --results "results/phase-probe/probe-$(date +%s)"
 
 # Replay the exact retained Analyze inputs with a different approved route.
+: "${ATG_RUN_BUNDLE:?Set the retained run directory}"
 python3 scripts/probe_atg_generation.py --model-config "$APPROVED_MODEL_CONFIG" \
   --allow-model-calls --bundle "$ATG_RUN_BUNDLE" --phase analyze \
   --results "results/phase-probe/analyze-$(date +%s)"
@@ -128,6 +130,7 @@ PASS: demo verification succeeded
 Scenario: creditcheck; run: <run-id>; review: automatic
 Started: <UTC-start-time>
 Admission: admitted; platform readiness: ready
+Accepted generation attempt: 1
 Approvals: Analyze (automatic, <reviewer>), Plan (automatic, <reviewer>), Code (automatic, <reviewer>); recovered protocol retries: none
 Baseline: base: 7 passed
 Focused tests: base: 0 passed, 1 failed by assertion as expected; candidate: 1 passed
@@ -139,8 +142,11 @@ Results: <checkout>/results/creditcheck/<start-epoch-ms>
 Total elapsed: <seconds> s
 ```
 
-The expected base assertion failure is part of the pass. Revisions identify
-stored run states; polling may skip numbers. Automatic approvals are not
+The expected base assertion failure is part of the pass. Each progress line
+shows the current stage, not the event that advanced the revision. For example,
+revision 11 records generation completion and moves the run to focused testing;
+revision 12 records focused completion and moves it to final verification.
+Polling may skip stored states. Automatic approvals are not
 human sign-off. Follow `Results:` for `summary.json`, the generated patch,
 and raw reports; see [evidence lookup](../AGENTS.md#investigating-local-runs)
 for digest resolution and failures. Use `--verbose` to add the objective,

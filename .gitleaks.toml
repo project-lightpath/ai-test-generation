@@ -1,3 +1,5 @@
+# Red Hat PwnedAlert/rh-pre-commit use the top-level allowlist with v7 line semantics.
+# These exact matches target historical false positives; this file is not a standalone ruleset.
 [allowlist]
 description = "Verified historical disposable database and test fixture false positives"
 regexes = [
