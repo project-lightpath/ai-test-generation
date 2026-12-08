@@ -62,9 +62,11 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
     result.update(request_digest=request_digest, source_commit=task["source"]["commit"], status="blocked", output={},
                   usage={"input_tokens": None, "output_tokens": None, "requests": None},
                   versions=versions(task["harness"]), diagnostic="model_calls_disabled",
-                  retryable=False, diagnostic_details={})
+                   retryable=False, diagnostic_details={})
+    provider_requests = []
     if allow_model_calls:
-        harness = harness or {"pydantic_ai": PydanticAIHarness, "aider": AiderHarness}[task["harness"]]()
+        harness = harness or (PydanticAIHarness(provider_requests=provider_requests)
+                              if task["harness"] == "pydantic_ai" else AiderHarness())
         try:
             if task["phase"] in ("plan", "code") and "analysis" not in task["prior"]:
                 raise HarnessBlocked("prior_analysis_required")
@@ -118,6 +120,8 @@ def run_task(raw: bytes, *, expected_digest: str | None = None, allow_model_call
             http_status = f":http_{status_code}" if type(status_code) is int and 400 <= status_code <= 599 else ""
             diagnostic = f"harness_failed:{type(error).__name__}{http_status}; live_integration_not_verified"
             result.update(status="failed", output={}, diagnostic=sanitize(diagnostic, (credential,)))
+    if provider_requests:
+        result["provider_requests"] = provider_requests
     # Known secrets must never appear in metadata, usage, diagnostics, or generated files.
     if credential and _contains_secret(result, credential):
         result.update(status="blocked", output={}, diagnostic="credential_present_in_result")

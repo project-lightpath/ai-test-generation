@@ -193,7 +193,26 @@
       "description": "Opaque untrusted supplemental context (for example, user-supplied references); bounded in size by the task codec, never interpreted as authority."
     }
   },
+  "allOf": [
+    {"$ref": "#/$defs/model_harness_binding"}
+  ],
   "$defs": {
+    "model_harness_binding": {
+      "if": {
+        "required": ["harness"],
+        "properties": {"harness": {"const": "aider"}}
+      },
+      "then": {
+        "properties": {
+          "model": {
+            "properties": {
+              "service_tier": false,
+              "reasoning_effort": false
+            }
+          }
+        }
+      }
+    },
     "commit": {
       "type": "string",
       "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$"
@@ -232,6 +251,12 @@
           "minLength": 1,
           "maxLength": 256,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+        },
+        "service_tier": {
+          "const": "flex"
+        },
+        "reasoning_effort": {
+          "const": "none"
         }
       }
     }

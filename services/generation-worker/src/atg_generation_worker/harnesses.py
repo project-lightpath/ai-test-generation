@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import importlib.metadata
 import platform
+import re
 import subprocess
+import time
 from typing import Callable, Literal
 
 from . import __version__
 from .output_adapter import OutputAdapter
-from .protocol import encode, prompt_bytes
+from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, encode, prompt_bytes
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
 PROMPT_VERSION = "generation-stage-v8"
@@ -118,8 +121,9 @@ def versions(harness: str) -> dict[str, str]:
 
 
 class PydanticAIHarness:
-    def __init__(self, transport: Callable[[dict, str], HarnessResponse] | None = None):
+    def __init__(self, transport: Callable[[dict, str], HarnessResponse] | None = None, *, provider_requests=None):
         self.transport = transport
+        self.provider_requests = provider_requests
 
     def run(self, task: dict, credential: str, *, adapter: OutputAdapter,
             allow_model_calls: bool = False) -> HarnessResponse:
@@ -134,11 +138,12 @@ class PydanticAIHarness:
             raise HarnessBlocked("harness_extras_must_be_isolated")
         if not credential:
             raise HarnessBlocked("credential_required")
-        return self._live(task, credential, adapter=adapter, allow_model_calls=allow_model_calls)
+        return self._live(task, credential, adapter=adapter, allow_model_calls=allow_model_calls,
+                          provider_requests=self.provider_requests)
 
     @staticmethod
     def _live(task: dict, credential: str, *, adapter: OutputAdapter,
-              allow_model_calls: bool = False) -> HarnessResponse:
+              allow_model_calls: bool = False, provider_requests=None) -> HarnessResponse:
         if not allow_model_calls:
             raise HarnessBlocked("model_calls_disabled")
         # This is the only SDK import boundary. Compatibility is not live-verified.
@@ -146,7 +151,7 @@ class PydanticAIHarness:
         from pydantic import ConfigDict, ValidationError, create_model
         from pydantic_ai import Agent
         from pydantic_ai.exceptions import (
-            ContentFilterError, IncompleteToolCall, OutputTokenLimitExceeded,
+            ContentFilterError, IncompleteToolCall, ModelHTTPError, OutputTokenLimitExceeded,
             ToolRetryError, UnexpectedModelBehavior,
         )
         from pydantic_ai.tool_manager import _UnknownTool
@@ -170,25 +175,94 @@ class PydanticAIHarness:
                                      output=(output_type | empty_output, ...), diagnostic=(str, ""))
         limits = task["limits"]
 
+        def instrumented_client():
+            from httpx2 import AsyncClient, ConnectError, TimeoutException
+
+            class ObservedClient(AsyncClient):
+                async def send(self, request, **kwargs):
+                    if len(provider_requests) >= limits["max_requests"]:
+                        raise HarnessFailure("unexpected_model_behavior")
+                    observation = {"started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                                   "request_bytes": len(request.content), "outcome": "no_response"}
+                    provider_requests.append(observation)
+                    start = time.monotonic()
+                    try:
+                        response = await super().send(request, **kwargs)
+                    except TimeoutException:
+                        observation["outcome"] = "transport_timeout"
+                        raise
+                    except ConnectError:
+                        observation["outcome"] = "connect_error"
+                        raise
+                    finally:
+                        observation["elapsed_ms"] = min(2**31 - 1, int((time.monotonic() - start) * 1000))
+                    observation.update(outcome="http_response", http_status=response.status_code)
+                    for header in PROVIDER_ID_HEADERS:
+                        value = response.headers.get(header, "")
+                        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value) and credential not in value:
+                            observation["request_id"] = value
+                            observation["request_id_header"] = header
+                            break
+                    retry_after = response.headers.get("retry-after", "")
+                    if re.fullmatch(r"[0-9]{1,5}", retry_after) and int(retry_after) <= 86400:
+                        observation["retry_after_seconds"] = int(retry_after)
+                    # Inspect only a bounded JSON envelope and keep only recognized scalar values.
+                    if len(response.content) <= 1024 * 1024:
+                        try:
+                            body = response.json()
+                        except (ValueError, RecursionError):
+                            body = None
+                        if isinstance(body, dict):
+                            tier, error = body.get("service_tier"), body.get("error")
+                            if isinstance(tier, str) and tier in PROVIDER_TIERS:
+                                observation["returned_service_tier"] = tier
+                            if response.status_code >= 400 and isinstance(error, dict):
+                                code = error.get("code")
+                                if isinstance(code, str) and code in PROVIDER_ERROR_CODES:
+                                    observation["provider_error_code"] = code
+                    return response
+
+            return ObservedClient()
+
         async def invoke() -> HarnessResponse:
+            client_options = {"http_client": instrumented_client()} if provider_requests is not None else {}
             async with AsyncOpenAI(api_key=credential, base_url=task["model"]["endpoint"], max_retries=0,
-                                   timeout=limits["timeout_seconds"]) as client:
+                                   timeout=limits["timeout_seconds"], **client_options) as client:
                 model = OpenAIChatModel(task["model"]["name"], provider=OpenAIProvider(openai_client=client))
                 instructions = INSTRUCTIONS
                 if task["phase"] in ("plan", "code"):
                     instructions += " " + adapter.instructions
                 agent = Agent(model, output_type=response_type, instructions=instructions, tools=(),
                               retries=0)
-                result = await asyncio.wait_for(agent.run(
-                    prompt_bytes(task).decode("utf-8"),
-                    model_settings={"max_tokens": limits["max_output_tokens"]},
-                    usage_limits=UsageLimits(request_limit=limits["max_requests"],
-                                             output_tokens_limit=limits["max_output_tokens"]),
-                ), timeout=limits["timeout_seconds"])
+                prompt = prompt_bytes(task).decode("utf-8")
+                settings = {"max_tokens": limits["max_output_tokens"]}
+                for option in ("service_tier", "reasoning_effort"):
+                    if option in task["model"]:
+                        settings["openai_" + option] = task["model"][option]
+                retried = 0
+                async with asyncio.timeout(limits["timeout_seconds"]):
+                    while True:
+                        try:
+                            result = await agent.run(
+                                prompt, model_settings=settings,
+                                usage_limits=UsageLimits(request_limit=1,
+                                                         output_tokens_limit=limits["max_output_tokens"]),
+                            )
+                            break
+                        except ModelHTTPError as exc:
+                            # Retry only an explicit gateway response, never ambiguous transport errors.
+                            if retried or limits["max_requests"] < 2 or exc.status_code not in (502, 504):
+                                raise
+                            retried = 1
+                            await asyncio.sleep(1)
                 usage = result.usage
+                diagnostic = result.output.diagnostic
+                if retried:
+                    diagnostic = "; ".join(filter(None, (diagnostic, "provider_gateway_retry_used")))
                 return HarnessResponse(output=encode(result.output.output.model_dump(mode="json", exclude_unset=True)),
-                                       status=result.output.status, diagnostic=result.output.diagnostic, usage={
-                    name: getattr(usage, name, None) for name in ("input_tokens", "output_tokens", "requests")
+                                       status=result.output.status, diagnostic=diagnostic, usage={
+                    "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
+                    "requests": usage.requests + retried,
                 })
 
         try:

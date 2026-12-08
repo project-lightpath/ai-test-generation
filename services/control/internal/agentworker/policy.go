@@ -31,9 +31,11 @@ var sourcePathPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)
 var modelNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`)
 
 type Model struct {
-	Provider string `json:"provider"`
-	Endpoint string `json:"endpoint"`
-	Name     string `json:"name"`
+	Provider        string `json:"provider"`
+	Endpoint        string `json:"endpoint"`
+	Name            string `json:"name"`
+	ServiceTier     string `json:"service_tier,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type Limits struct {
@@ -82,6 +84,11 @@ func DecodePolicy(raw []byte) (Policy, error) {
 	u, err := url.Parse(p.Model.Endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(p.Model.Endpoint, "\r\n\x00") || p.Model.Provider != "openai_compatible" || len(p.Model.Endpoint) > 2048 || !modelNamePattern.MatchString(p.Model.Name) || len(p.Model.Name) > 256 {
 		return p, fmt.Errorf("model requires a credential-free HTTPS endpoint and explicit name")
+	}
+	if (p.Model.ServiceTier != "" && p.Model.ServiceTier != "flex") ||
+		(p.Model.ReasoningEffort != "" && p.Model.ReasoningEffort != "none") ||
+		(p.Harness != "pydantic_ai" && (p.Model.ServiceTier != "" || p.Model.ReasoningEffort != "")) {
+		return p, fmt.Errorf("unsupported generation model settings")
 	}
 	l := p.Limits
 	if l.TimeoutSeconds < 1 || l.TimeoutSeconds > 600 || l.MaxOutputBytes < 4096 || l.MaxOutputBytes > 1048576 || l.MaxContextBytes < 1 || l.MaxContextBytes > 1048576 || l.MaxRequests < 1 || l.MaxRequests > 8 || l.MaxOutputTokens < 1 || l.MaxOutputTokens > 32768 {

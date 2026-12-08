@@ -318,7 +318,7 @@ class WorkerTests(unittest.TestCase):
             "pydantic_ai": SimpleNamespace(Agent=FakeAgent),
             "pydantic_ai.exceptions": SimpleNamespace(**{
                 name: type(name, (Exception,), {}) for name in (
-                    "ContentFilterError", "IncompleteToolCall", "OutputTokenLimitExceeded",
+                    "ContentFilterError", "IncompleteToolCall", "ModelHTTPError", "OutputTokenLimitExceeded",
                     "ToolRetryError", "UnexpectedModelBehavior",
                 )
             }),

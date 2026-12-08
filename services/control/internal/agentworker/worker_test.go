@@ -691,6 +691,39 @@ func TestResultIndependentValidationAndRedaction(t *testing.T) {
 	}
 }
 
+func TestResultValidatesProviderRequestObservations(t *testing.T) {
+	w, _, work, _ := fixture(t)
+	task, taskRaw, err := w.task(t.Context(), StageRequest{Work: work, Phase: "analyze"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := fixtureResult(task, taskRaw)
+	elapsed, size, status := int32(303000), int32(42000), 504
+	valid := ProviderRequest{StartedAt: time.Now().UTC(), ElapsedMS: &elapsed, RequestBytes: &size,
+		Outcome: "http_response", HTTPStatus: &status, RequestID: "req-fixture-1"}
+	result.ProviderRequests = []ProviderRequest{valid}
+	raw, _ := json.Marshal(result)
+	decoded, err := validateResult(raw, taskRaw, task, fixturePhaseCodec{})
+	if err != nil || len(decoded.ProviderRequests) != 1 || decoded.ProviderRequests[0].RequestID != valid.RequestID ||
+		*decoded.ProviderRequests[0].HTTPStatus != 504 {
+		t.Fatalf("valid provider observation lost: %+v %v", decoded.ProviderRequests, err)
+	}
+	for name, change := range map[string]func(*ProviderRequest){
+		"raw header text":  func(observation *ProviderRequest) { observation.RequestID = "not a correlation ID" },
+		"missing duration": func(observation *ProviderRequest) { observation.ElapsedMS = nil },
+		"transport status": func(observation *ProviderRequest) { observation.Outcome = "transport_timeout" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			result.ProviderRequests[0] = valid
+			change(&result.ProviderRequests[0])
+			raw, _ := json.Marshal(result)
+			if _, err := validateResult(raw, taskRaw, task, fixturePhaseCodec{}); err == nil {
+				t.Fatal("invalid provider observation accepted")
+			}
+		})
+	}
+}
+
 func TestResultRetainsRetryableCitationDiagnostics(t *testing.T) {
 	w, _, r, _ := fixture(t)
 	task, taskRaw, err := w.task(context.Background(), StageRequest{Work: r, Phase: "analyze"})

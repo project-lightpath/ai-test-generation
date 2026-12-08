@@ -94,9 +94,12 @@ class PydanticSDKTests(unittest.TestCase):
                         kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
                         super().__init__(*args, **kwargs)
 
+                task = task_for(phase)
+                if phase == "analyze":
+                    task["model"].update(service_tier="flex", reasoning_effort="none")
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
                     result = PydanticAIHarness().run(
-                        task_for(phase), "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True
+                        task, "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True
                     )
 
                 self.assertEqual(result.status, "completed")
@@ -107,8 +110,97 @@ class PydanticSDKTests(unittest.TestCase):
                 self.assertEqual(path, "/v1/chat/completions")
                 self.assertEqual(payload["model"], "fixture")
                 self.assertEqual(payload["max_completion_tokens"], 4096)
+                if phase == "analyze":
+                    self.assertEqual(payload["service_tier"], "flex")
+                    self.assertEqual(payload["reasoning_effort"], "none")
+                else:
+                    self.assertNotIn("service_tier", payload)
+                    self.assertNotIn("reasoning_effort", payload)
                 self.assertEqual(len(payload["tools"]), 1)
                 self.assertIn("Only the provided output-submission tool", json.dumps(payload["messages"]))
+
+    def test_gateway_retry_respects_request_budget_and_status(self):
+        import httpx2
+        import openai
+
+        real_client = openai.AsyncOpenAI
+        for gateway, budget, second, expected_calls in (
+            (502, 2, 200, 2), (504, 2, 200, 2), (504, 2, 504, 2),
+            (504, 1, 200, 1), (503, 2, 200, 1), (429, 2, 200, 1),
+        ):
+            with self.subTest(gateway=gateway, budget=budget, second=second):
+                seen = []
+
+                def respond(request):
+                    payload = json.loads(request.content)
+                    seen.append(payload)
+                    status = gateway if len(seen) == 1 else second
+                    if status != 200:
+                        return httpx2.Response(status, headers={"traceparent": f"trace-fixture-{len(seen)}", "Retry-After": "2"},
+                                               json={"error": {"message": "synthetic gateway error", "code": "flex_unavailable" if status == 429 else "private-error-code"}})
+                    answer = {"status": "completed", "output": output_for("analyze")}
+                    return httpx2.Response(200, json={
+                        "id": "fixture", "object": "chat.completion", "created": 1, "model": payload["model"], "service_tier": "flex",
+                        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                            "role": "assistant", "content": None, "tool_calls": [{"id": "call-fixture", "type": "function",
+                            "function": {"name": payload["tools"][0]["function"]["name"], "arguments": json.dumps(answer)}}],
+                        }}], "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
+                    })
+
+                def offline_client(*args, **kwargs):
+                    kwargs["http_client"]._transport_for_url = lambda _: httpx2.MockTransport(respond)
+                    return real_client(*args, **kwargs)
+
+                task = task_for()
+                task["limits"]["max_requests"] = budget
+
+                with patch("openai.AsyncOpenAI", offline_client):
+                    result = run_task(encode(task), allow_model_calls=True, credential="synthetic-only")
+                if second == 200 and expected_calls == 2:
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(result["usage"]["requests"], 2)
+                    self.assertEqual(seen[0], seen[1])
+                else:
+                    self.assertEqual(result["status"], "failed")
+                    self.assertIn(f":http_{gateway};", result["diagnostic"])
+                self.assertEqual(len(seen), expected_calls)
+                records = result["provider_requests"]
+                self.assertEqual([record["http_status"] for record in records], [gateway, second][:expected_calls])
+                self.assertEqual(records[0]["request_id"], "trace-fixture-1")
+                self.assertEqual(records[0]["request_id_header"], "traceparent")
+                self.assertEqual(records[0]["retry_after_seconds"], 2)
+                self.assertEqual(records[0].get("provider_error_code"), "flex_unavailable" if gateway == 429 else None)
+                if result["status"] == "completed":
+                    self.assertEqual(records[-1]["returned_service_tier"], "flex")
+                self.assertGreater(records[0]["request_bytes"], 0)
+                self.assertGreaterEqual(records[0]["elapsed_ms"], 0)
+                self.assertNotIn("synthetic gateway error", encode(result).decode())
+                self.assertNotIn("private-error-code", encode(result).decode())
+
+    def test_provider_observation_records_timeout_without_replaying_or_leaking(self):
+        import httpx2
+        import openai
+
+        real_client = openai.AsyncOpenAI
+        calls = []
+
+        def respond(request):
+            calls.append(request)
+            raise httpx2.ReadTimeout("synthetic-private-error", request=request)
+
+        def offline_client(*args, **kwargs):
+            kwargs["http_client"]._transport_for_url = lambda _: httpx2.MockTransport(respond)
+            return real_client(*args, **kwargs)
+
+        task = task_for()
+        task["limits"]["max_requests"] = 2
+        with patch("openai.AsyncOpenAI", offline_client):
+            result = run_task(encode(task), allow_model_calls=True, credential="synthetic-only")
+        self.assertEqual(len(calls), 1)
+        (observation,) = result["provider_requests"]
+        self.assertEqual(observation["outcome"], "transport_timeout")
+        self.assertNotIn("http_status", observation)
+        self.assertNotIn("synthetic-private-error", encode(result).decode())
 
     def test_code_failure_categories_through_one_mock_sdk_request_never_disclose_raw_data(self):
         import httpx2
@@ -144,7 +236,7 @@ class PydanticSDKTests(unittest.TestCase):
                         message["reasoning_content"] = thinking
                     print(sensitive)
                     logging.error("%s", sensitive)
-                    return httpx2.Response(200, json={
+                    return httpx2.Response(200, headers={"x-request-id": secret}, json={
                         "id": "offline", "object": "chat.completion", "created": 1, "model": "fixture",
                         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                         "usage": {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140},
@@ -152,7 +244,7 @@ class PydanticSDKTests(unittest.TestCase):
 
                 class OfflineOpenAI(real_client):
                     def __init__(self, *args, **kwargs):
-                        kwargs["http_client"] = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+                        kwargs["http_client"]._transport_for_url = lambda _: httpx2.MockTransport(respond)
                         super().__init__(*args, **kwargs)
 
                 stdout, stderr = io.StringIO(), io.StringIO()
@@ -162,6 +254,8 @@ class PydanticSDKTests(unittest.TestCase):
                                  ("failed", False, {}, {}))
                 self.assertEqual(result["diagnostic"], f"harness_failed:{category}; live_integration_not_verified")
                 self.assertEqual(len(requests), 1)
+                self.assertEqual(result["provider_requests"][0]["http_status"], 200)
+                self.assertNotIn("request_id", result["provider_requests"][0])
                 self.assertEqual(requests[0]["max_completion_tokens"], 4096)
                 self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
                 for forbidden in (secret, "raw-provider-text", "hidden-CoT", "input_value", "msg", "ctx", "loc"):

@@ -93,6 +93,69 @@ class ContractSchemaTests(unittest.TestCase):
             with self.subTest(limit=name), self.assertRaises(ValidationError):
                 validator.validate({**original, "limits": {**original["limits"], name: 0}})
 
+    def test_generation_stage_model_settings_are_optional_and_harness_bound(self):
+        for schema in sorted(STAGE_PROTOCOLS):
+            original = self._load("examples", f"{schema}.json")
+            validator = self._validator(schema)
+            validator.validate({**original, "harness": "aider"})
+            for settings in ({"service_tier": "flex"}, {"reasoning_effort": "none"},
+                             {"service_tier": "flex", "reasoning_effort": "none"}):
+                with self.subTest(schema=schema, settings=settings):
+                    document = {**original, "model": {**original["model"], **settings}}
+                    validator.validate(document)
+                    with self.assertRaises(ValidationError):
+                        validator.validate({**document, "harness": "aider"})
+            for field, value in (("service_tier", "default"), ("service_tier", None),
+                                 ("reasoning_effort", "low"), ("reasoning_effort", "")):
+                with self.subTest(schema=schema, field=field, value=value), self.assertRaises(ValidationError):
+                    validator.validate({**original, "model": {**original["model"], field: value}})
+
+    def test_generation_stage_result_validates_bounded_provider_requests(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        base = {"started_at": "2026-12-08T12:34:56.789+00:00", "elapsed_ms": 0, "request_bytes": 2147483647}
+        transport = [{**base, "outcome": outcome} for outcome in ("no_response", "transport_timeout", "connect_error")]
+        success = {**base, "outcome": "http_response", "http_status": 200, "returned_service_tier": "flex"}
+        throttled = {**base, "outcome": "http_response", "http_status": 429, "request_id": "req_fixture:1",
+                     "request_id_header": "x-request-id", "provider_error_code": "flex_unavailable",
+                     "retry_after_seconds": 86400}
+        for observations in ([], [success, throttled, *transport], [success] * 8):
+            with self.subTest(count=len(observations)):
+                validator.validate({**original, "provider_requests": observations})
+        validator.validate({**original, "status": "inconclusive", "output": {}, "provider_requests": [throttled]})
+        for observations in (None, success, [success] * 9):
+            with self.subTest(observations=observations), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": observations})
+
+    def test_generation_stage_result_rejects_invalid_provider_request_metadata(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        base = {"started_at": "2026-12-08T12:34:56.789+00:00", "elapsed_ms": 0, "request_bytes": 10}
+        http = {**base, "outcome": "http_response", "http_status": 429, "request_id": "req_fixture"}
+        transport = {**base, "outcome": "transport_timeout"}
+        for field, value in (
+            ("started_at", "2026-12-08T12:34:56.789+01:00"), ("started_at", base["started_at"] + "\n"),
+            ("elapsed_ms", -1), ("elapsed_ms", 2147483648), ("request_bytes", 2147483648),
+            ("outcome", "unknown"), ("http_status", 99), ("http_status", 600), ("request_id", "req_fixture\n"),
+            ("request_id", "x" * 129), ("request_id_header", "authorization"),
+            ("provider_error_code", "raw_provider_error"), ("retry_after_seconds", 86401),
+            ("returned_service_tier", "unknown"), ("response_body", "not retained"),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [{**http, field: value}]})
+        for missing in (*base, "outcome", "http_status"):
+            with self.subTest(missing=missing), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [{k: v for k, v in http.items() if k != missing}]})
+        for observation in (
+            {**base, "outcome": "http_response", "http_status": 429, "request_id_header": "x-request-id"},
+            {**http, "http_status": 200, "provider_error_code": "flex_unavailable"},
+            {**transport, "http_status": 429},
+            {**transport, "request_id": "req_fixture"},
+            {**transport, "retry_after_seconds": 0},
+        ):
+            with self.subTest(observation=observation), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [observation]})
+
     def test_generation_stage_result_schema_enforces_phase_shapes_and_nonpass_outcomes(self):
         original = self._load("examples", "generation-stage-result.json")
         validator = self._validator("generation-stage-result")
