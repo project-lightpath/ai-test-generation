@@ -192,6 +192,22 @@ that commit; this cutover does not publish it or require a remote archive fetch.
    is no supported control-service flow requiring the Python runtime, not an
    absence of Python from the repository.
 
+## Follow-Up Work
+
+The local flow now supports isolated generation probes, bounded repair feedback
+from both execution subjects, and verification of the retained failed and
+accepted attempts. That does not make a phase probe a full lifecycle or quality
+check, and repair still starts a fresh Analyze, Plan, and Code attempt.
+
+- [FLPATH-5183](https://redhat.atlassian.net/browse/FLPATH-5183): Evaluate the
+  local flow across reviewed scenarios, including discovery and handoff gaps.
+- [FLPATH-5191](https://redhat.atlassian.net/browse/FLPATH-5191): Build repeatable
+  model assessment tooling on top of the single-phase probe.
+- [FLPATH-5192](https://redhat.atlassian.net/browse/FLPATH-5192): Prevent
+  output-size budget violations from authorizing another model request.
+- [FLPATH-5193](https://redhat.atlassian.net/browse/FLPATH-5193): Carry structured
+  compiler and per-test evidence into the existing bounded repair loop.
+
 ## Verification
 
 Use the [local runbook](../../deploy/development-harness/README.md#choose-a-test-lane)

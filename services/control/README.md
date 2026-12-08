@@ -289,10 +289,17 @@ replayable; expired/stale/cross-policy/wrong-artifact decisions conflict.
 Expired checkpoints can be cancelled, not silently approved.
 
 Rejection and explicit model `blocked`/`inconclusive` outcomes stop later work.
-Repair attempts have fresh phase keys/reviews and bounded prior-candidate and
-verified failure-log context. Go alone authorizes retries. Cancellation and final
-cleanup reconcile both worker roles; a missing ambiguous job cannot trigger a
-replacement model call. Historical failed observations remain retained.
+When focused execution records a failure and the attempt budget allows it, Go
+can start a fresh Analyze, Plan, and Code attempt with new phase keys and reviews.
+Repair uses the retained prior candidate and bounded failure feedback, including
+command-log excerpts from both subjects in a differential run when available.
+Oversized optional logs are omitted. The original failure stays in the run
+history and the verifier checks it separately from the accepted attempt.
+
+This is distinct from a bounded retry within a generation phase. Go alone
+authorizes new generation attempts; `outcome_unknown` does not authorize repair.
+Cancellation and final cleanup reconcile both worker roles without starting
+replacement work based on a missing or ambiguous observation.
 
 Pydantic AI 2.68.0 is installed from the Python 3.12 hash lock in the local
 generation image. SDK imports, network-disabled mock requests, `pip check`, and
