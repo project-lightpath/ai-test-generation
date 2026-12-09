@@ -33,7 +33,8 @@ JAVA_JUNIT_INSTRUCTIONS = (
     "and target_symbols (package.TargetClass#methodName), without duplicates; ground "
     "target symbols in supplied source. Each list may contain up to 128 entries of "
     "up to 512 characters. A test ID may appear in only one scenario. Include both "
-    "base and candidate in expected_outcomes; expectations apply to listed test IDs "
+    "base and candidate in expected_outcomes for a differential profile, or only base for single_revision; "
+    "expectations apply to listed test IDs "
     "and no others. Use concrete pass or fail expectations for quality evidence; any "
     "makes no concrete claim. Omit both mapping lists rather than using null if the "
     "mapping cannot be specified, and preserve the gap. These are proposed mappings, "
@@ -124,6 +125,8 @@ class JavaJUnitV1Adapter:
 
             mapped = "test_ids" in scenario or "target_symbols" in scenario
             subjects = {"base", "candidate"}
+            if task["source"].get("comparison_mode") == "single_revision":
+                subjects = {"base"}
             if mapped or "expected_outcomes" in scenario:
                 outcomes = _object(scenario.get("expected_outcomes"), subjects if mapped else set(), subjects)
                 for expectation in outcomes.values():

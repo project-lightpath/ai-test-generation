@@ -60,6 +60,7 @@ type StageRequest struct {
 type StageResult struct {
 	ArtifactRef       string            `json:"artifact_ref"`
 	Status            string            `json:"status"`
+	AnalysisOutcome   string            `json:"analysis_outcome,omitempty"`
 	Diagnostic        string            `json:"diagnostic,omitempty"`
 	Retryable         bool              `json:"retryable,omitempty"`
 	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details,omitempty"`
@@ -147,10 +148,13 @@ func (w *Worker) task(ctx context.Context, r StageRequest) (Task, []byte, error)
 			continue
 		}
 		e, prior, output, err := w.loadEvidence(ctx, p.ref)
-		if err != nil || e.Partial || output.Status != "completed" || prior.RunID != t.RunID || prior.Phase != p.phase || prior.ProfileDigest != t.ProfileDigest || prior.PolicyDigest != t.PolicyDigest || prior.Source.Commit != t.Source.Commit || prior.Source.TreeID != t.Source.TreeID || prior.Source.ArtifactRef != t.Source.ArtifactRef || prior.Objective != t.Objective || !bytes.Equal(prior.ContextInput, t.ContextInput) || (p.phase != "code" && prior.Attempt != t.Attempt) || (p.phase == "code" && prior.Attempt >= t.Attempt) {
+		if err != nil || e.Partial || output.Status != "completed" || prior.RunID != t.RunID || prior.Phase != p.phase || prior.ProfileDigest != t.ProfileDigest || prior.PolicyDigest != t.PolicyDigest || prior.Source.Commit != t.Source.Commit || prior.Source.TreeID != t.Source.TreeID || prior.Source.ArtifactRef != t.Source.ArtifactRef || (p.phase != "code" && prior.Source.ComparisonMode != t.Source.ComparisonMode) || prior.Objective != t.Objective || !bytes.Equal(prior.ContextInput, t.ContextInput) || (p.phase != "code" && prior.Attempt != t.Attempt) || (p.phase == "code" && prior.Attempt >= t.Attempt) {
 			return Task{}, nil, fmt.Errorf("prior generation artifact identity mismatch")
 		}
 		if p.phase == "analyze" {
+			if output.analysisOutcome != "" && output.analysisOutcome != "actionable" {
+				return Task{}, nil, fmt.Errorf("generation requires actionable Analyze evidence")
+			}
 			t.Prior.AnalysisRef, t.Prior.Analysis = p.ref, output.Output
 		}
 		if p.phase == "plan" {

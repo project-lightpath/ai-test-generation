@@ -366,6 +366,10 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 			return testgenflow.GenerationResult{Checkpoint: s.generationCheckpoint(run, phase, result.ArtifactRef, work.Attempt, at)}, nil
 		}
 		if phase == "analyze" {
+			if result.AnalysisOutcome != "" && result.AnalysisOutcome != "actionable" {
+				return testgenflow.GenerationResult{Outcome: "inconclusive", EvidenceRef: result.ArtifactRef,
+					Diagnostic: "Analyze did not establish an actionable finding: " + result.AnalysisOutcome}, nil
+			}
 			analysisRef = result.ArtifactRef
 			continue
 		}

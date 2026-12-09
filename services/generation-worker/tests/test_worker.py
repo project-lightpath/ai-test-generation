@@ -73,6 +73,64 @@ def stub_for(phase="analyze", harness="pydantic_ai", response=None):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_scoped_analysis_renders_exact_line_anchors_without_changing_source(self):
+        task = task_for()
+        task["source"]["comparison_mode"] = "single_revision"
+        content = "first\r\n\nthird\u2028still third\n"
+        item = task["source"]["files"][0]
+        item.update(content=content, digest=digest(content.encode()))
+        empty = {"path": "empty.java", "digest": digest(b""), "content": ""}
+        task["source"]["files"].append(empty)
+        raw = encode(task)
+        rendered = json.loads(prompt_bytes(task))["source"]["files"]
+        self.assertEqual(rendered, [{**item, "file_id": "F1", "content": "1|first\r\n2|\n3|third\u2028still third"},
+                                   {**empty, "file_id": "F2"}])
+        self.assertEqual(encode(task), raw)
+        self.assertEqual(json.loads(prompt_bytes({**task, "phase": "plan"}))["source"], task["source"])
+        task["limits"]["max_context_bytes"] = len(prompt_bytes(task)) - 1
+        with self.assertRaisesRegex(ProtocolError, "context_budget_exceeded"):
+            validate_task(encode(task))
+
+    def test_scoped_analysis_requires_an_explicit_evidence_disposition(self):
+        task = task_for()
+        task["source"]["comparison_mode"] = "single_revision"
+        for outcome, facts, limitations, error in (
+            ("actionable", output_for()["facts"], [], None),
+            ("none_found", [], ["Only the supplied files were searched."], None),
+            ("incomplete", [], ["The unit-test inventory was unavailable."], None),
+            ("needs_evidence", output_for()["facts"], ["Expected behavior is undocumented."], None),
+            (None, output_for()["facts"], [], "invalid_analysis_outcome"),
+            ("missed", [], [], "invalid_analysis_outcome"),
+            ("actionable", [], [], "actionable_analysis_requires_facts"),
+            ("none_found", [], [], "nonactionable_analysis_requires_limitations"),
+        ):
+            with self.subTest(outcome=outcome, error=error):
+                output = dict(output_for(), facts=facts, limitations=limitations)
+                if outcome is not None:
+                    output["outcome"] = outcome
+                harness, _ = stub_for(response=HarnessResponse(encode(output)))
+                result = run_task(encode(task), allow_model_calls=True, harness=harness)
+                if error:
+                    self.assertEqual((result["status"], result["diagnostic"], result["output"]),
+                                     ("inconclusive", error, {}))
+                else:
+                    expected = dict(output, limitations=[*limitations, REVIEW_LIMITATION])
+                    self.assertEqual((result["status"], result["output"]), ("completed", expected))
+
+    def test_plan_subject_expectations_match_profile_mode(self):
+        for mode, outcomes, status in (
+            ("differential", {"base": "fail", "candidate": "pass"}, "completed"),
+            ("single_revision", {"base": "pass"}, "completed"),
+            ("single_revision", {"base": "fail", "candidate": "pass"}, "inconclusive"),
+        ):
+            with self.subTest(mode=mode, outcomes=outcomes):
+                task, output = task_for("plan"), output_for("plan")
+                task["source"]["comparison_mode"] = mode
+                output["scenarios"][0].update(test_ids=["example.AccountTest#zero"],
+                    target_symbols=["example.Account#balance"], expected_outcomes=outcomes)
+                harness, _ = stub_for("plan", response=HarnessResponse(encode(output)))
+                self.assertEqual(run_task(encode(task), allow_model_calls=True, harness=harness)["status"], status)
+
     def test_exact_serialization_digest_is_not_json_canonicalization(self):
         first = encode(task_for())
         second = json.dumps(task_for(), indent=2).encode() + b"\n"
@@ -241,16 +299,18 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual((code, stdout.buffer.getvalue(), stderr.getvalue().encode()), (2, b"", expected))
 
     def test_java_policy_is_adapter_owned_and_generic_prompt_is_language_neutral(self):
-        from atg_generation_worker.harnesses import INSTRUCTIONS
+        from atg_generation_worker.harnesses import ANALYZE_INSTRUCTIONS, GENERATION_INSTRUCTIONS
 
-        self.assertIn("adapter and execution profile policy determine", INSTRUCTIONS)
+        self.assertIn("adapter and execution profile policy determine", GENERATION_INSTRUCTIONS)
+        self.assertIn("without assuming a target", ANALYZE_INSTRUCTIONS)
+        self.assertNotIn("expected_outcomes", ANALYZE_INSTRUCTIONS)
         self.assertNotIn("src/test/java", INSTRUCTIONS)
         self.assertNotIn("package.TestClass", INSTRUCTIONS)
         self.assertNotIn("No tools are available", INSTRUCTIONS)
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v8")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v11")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 

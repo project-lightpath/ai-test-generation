@@ -25,11 +25,12 @@ type SourceFile struct {
 }
 
 type Source struct {
-	RepositoryURL string       `json:"repository_url"`
-	Commit        string       `json:"commit"`
-	TreeID        string       `json:"tree_id"`
-	ArtifactRef   string       `json:"artifact_ref"`
-	Files         []SourceFile `json:"files"`
+	ComparisonMode string       `json:"comparison_mode,omitempty"`
+	RepositoryURL  string       `json:"repository_url"`
+	Commit         string       `json:"commit"`
+	TreeID         string       `json:"tree_id"`
+	ArtifactRef    string       `json:"artifact_ref"`
+	Files          []SourceFile `json:"files"`
 }
 
 func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source, error) {
@@ -102,7 +103,14 @@ func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source,
 	if err != nil {
 		return Source{}, err
 	}
-	return Source{RepositoryURL: p.RepositoryURL, Commit: p.Commit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
+	return Source{ComparisonMode: profileComparisonMode(p), RepositoryURL: p.RepositoryURL, Commit: p.Commit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
+}
+
+func profileComparisonMode(p localworker.Profile) string {
+	if p.ExecutionPair != nil {
+		return "differential"
+	}
+	return "single_revision"
 }
 
 func (w *Worker) sourceProfile(ctx context.Context, ref string) (localworker.Profile, string, error) {

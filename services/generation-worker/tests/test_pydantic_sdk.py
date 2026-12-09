@@ -1,4 +1,5 @@
 import importlib.util
+from copy import deepcopy
 import importlib.metadata
 import io
 import json
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 from test_worker import output_for, run_task, task_for
 
-from atg_generation_worker.harnesses import PydanticAIHarness
+from atg_generation_worker.harnesses import HarnessFailure, PydanticAIHarness
 from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1
 from atg_generation_worker.protocol import encode
 
@@ -37,6 +38,7 @@ class PydanticSDKTests(unittest.TestCase):
         outputs = {
             "code": output_for("code"),
             "analyze": {
+                "outcome": "actionable",
                 "summary": "The supplied balance method returns zero.",
                 "limitations": [],
                 "facts": [{"claim": "balance returns zero", "citations": [{
@@ -69,12 +71,18 @@ class PydanticSDKTests(unittest.TestCase):
         for phase, output in outputs.items():
             with self.subTest(phase=phase):
                 requests = []
+                file_id = "F1"
 
                 def respond(request):
                     payload = json.loads(request.content)
                     requests.append((request.url.path, payload))
                     tool_name = payload["tools"][0]["function"]["name"]
-                    response_output = {"status": "completed", "output": output, "diagnostic": ""}
+                    model_output = deepcopy(output)
+                    if phase == "analyze":
+                        citation = model_output["facts"][0]["citations"][0]
+                        del citation["path"]
+                        citation["file_id"] = file_id
+                    response_output = {"status": "completed", "output": model_output, "diagnostic": ""}
                     return httpx2.Response(200, json={
                         "id": "chatcmpl-offline", "object": "chat.completion", "created": 1,
                         "model": payload["model"], "choices": [{
@@ -95,6 +103,7 @@ class PydanticSDKTests(unittest.TestCase):
                         super().__init__(*args, **kwargs)
 
                 task = task_for(phase)
+                task["source"]["comparison_mode"] = "differential"
                 if phase == "analyze":
                     task["model"].update(service_tier="flex", reasoning_effort="none")
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
@@ -113,11 +122,17 @@ class PydanticSDKTests(unittest.TestCase):
                 if phase == "analyze":
                     self.assertEqual(payload["service_tier"], "flex")
                     self.assertEqual(payload["reasoning_effort"], "none")
+                    self.assertIn("without assuming a target", json.dumps(payload["messages"]))
                 else:
                     self.assertNotIn("service_tier", payload)
                     self.assertNotIn("reasoning_effort", payload)
                 self.assertEqual(len(payload["tools"]), 1)
                 self.assertIn("Only the provided output-submission tool", json.dumps(payload["messages"]))
+                if phase == "analyze":
+                    file_id = "F999"
+                    with patch("openai.AsyncOpenAI", OfflineOpenAI), self.assertRaises(HarnessFailure):
+                        PydanticAIHarness().run(task, "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True)
+                    self.assertEqual(len(requests), 2)
 
     def test_gateway_retry_respects_request_budget_and_status(self):
         import httpx2

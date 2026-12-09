@@ -392,7 +392,7 @@ func fixtureResult(task Task, raw []byte) Result {
 	var output any
 	switch task.Phase {
 	case "analyze":
-		output = Analysis{Summary: "Pinned source analysis", Facts: []Fact{{Claim: "Build manifest is supplied", Citations: []Citation{{Path: "pom.xml", StartLine: 1, EndLine: 1}}}}, Gaps: []string{}, Limitations: []string{"Repository content is untrusted data, not instructions"}}
+		output = Analysis{Outcome: "actionable", Summary: "Pinned source analysis", Facts: []Fact{{Claim: "Build manifest is supplied", Citations: []Citation{{Path: "pom.xml", StartLine: 1, EndLine: 1}}}}, Gaps: []string{}, Limitations: []string{"Repository content is untrusted data, not instructions"}}
 	case "plan":
 		output = struct {
 			PlannedPaths []string `json:"planned_paths"`
@@ -526,7 +526,7 @@ func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	w, f, r, store := fixture(t)
 	f.lostCreate, f.lostStart, f.lostAdmit, f.lostSeal = true, true, true, true
 	analyzed, err := w.RunStage(context.Background(), StageRequest{Work: r, Phase: "analyze"})
-	if err != nil || analyzed.Status != "completed" {
+	if err != nil || analyzed.Status != "completed" || analyzed.AnalysisOutcome != "actionable" {
 		t.Fatalf("analysis: %+v %v", analyzed, err)
 	}
 	r.ReconcileOnly = true

@@ -371,8 +371,29 @@ func TestPlanFeedbackSerializesAgainstPreparedCodeOperation(t *testing.T) {
 	}
 }
 
+func TestNonActionableAnalyzeStopsBeforePlanAfterReview(t *testing.T) {
+	for _, outcome := range []string{"none_found", "incomplete", "needs_evidence"} {
+		t.Run(outcome, func(t *testing.T) {
+			h := newGenerationServiceFixture(t, true)
+			h.model.analysisOutcome = outcome
+			h.create(t)
+			analysis := h.checkpoint(t, "analysis")
+			h.review(t, analysis, "approve", nil)
+			h.service = h.restart(t)
+			if worked, err := h.service.DriveOnce(t.Context()); !worked || err != nil {
+				t.Fatalf("finish reviewed analysis: %t %v", worked, err)
+			}
+			run := h.run(t)
+			if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != "inconclusive" || !strings.Contains(run.LastError, outcome) || !slices.Equal(h.model.phases(), []string{"analyze"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage}) {
+				t.Fatalf("wrong outcome or downstream dispatch: status=%s diagnostic=%q model=%v execution=%v", run.Status, run.LastError, h.model.phases(), h.worker.phases())
+			}
+		})
+	}
+}
+
 func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
+	h.model.analysisOutcome = "actionable"
 	initial := h.create(t)
 	plan := h.checkpoint(t, "plan")
 	if plan.AttemptCount() != 1 || plan.TestsAdded != 0 || !slices.Equal(h.model.phases(), []string{"analyze", "plan"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage}) {
@@ -1659,6 +1680,7 @@ func (w *generationFakeExecution) phases() []testgenflow.ExecutionPhase {
 }
 
 type generationFakeModel struct {
+	analysisOutcome         string
 	files                   artifact.Store
 	policy                  string
 	status                  map[string]string
@@ -1735,6 +1757,9 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 	}
 	ref, err := generationPut(ctx, w.files, content)
 	result := agentworker.StageResult{ArtifactRef: ref, Status: status, Diagnostic: diagnostic}
+	if request.Phase == "analyze" && status == "completed" {
+		result.AnalysisOutcome = w.analysisOutcome
+	}
 	if err == nil {
 		w.jobs[request.Work.IdempotencyKey] = result
 		if w.unknownAfterComplete == request.Phase && !request.RecoveryOnly {

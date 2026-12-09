@@ -379,6 +379,9 @@
         "limitations"
       ],
       "properties": {
+        "outcome": {
+          "enum": ["actionable", "none_found", "incomplete", "needs_evidence"]
+        },
         "summary": {
           "$ref": "#/$defs/text"
         },
@@ -413,7 +416,17 @@
         "limitations": {
           "$ref": "#/$defs/strings"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"required": ["outcome"], "properties": {"outcome": {"const": "actionable"}}},
+          "then": {"properties": {"facts": {"minItems": 1}}}
+        },
+        {
+          "if": {"required": ["outcome"], "properties": {"outcome": {"enum": ["none_found", "incomplete", "needs_evidence"]}}},
+          "then": {"properties": {"limitations": {"minItems": 1}}}
+        }
+      ]
     },
     "plan": {
       "type": "object",
@@ -451,7 +464,7 @@
             "if": {"required": ["test_ids"]},
             "then": {
               "properties": {
-                "expected_outcomes": {"required": ["base", "candidate"]}
+                 "expected_outcomes": {"required": ["base"]}
               }
             },
             "properties": {

@@ -73,6 +73,9 @@
         "files"
       ],
       "properties": {
+        "comparison_mode": {
+          "enum": ["single_revision", "differential"]
+        },
         "repository_url": {
           "type": "string",
           "minLength": 1,

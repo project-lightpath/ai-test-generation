@@ -33,6 +33,18 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	const unconstrained = `,"expected_outcomes":{"base":"any","candidate":"pass"}`
 	mapped := scenario("zero balance", accountPath, ids+targets+outcomes)
 	codec := Adapter{}
+	task.Source.ComparisonMode = "differential"
+	if _, err := codec.ValidatePhaseOutput(task, plan(mapped)); err != nil {
+		t.Fatalf("paired regression mapping rejected: %v", err)
+	}
+	task.Source.ComparisonMode = "single_revision"
+	if _, err := codec.ValidatePhaseOutput(task, plan(mapped)); err == nil {
+		t.Fatal("single revision accepted a candidate outcome")
+	}
+	if _, err := codec.ValidatePhaseOutput(task, plan(scenario("single", accountPath, ids+targets+`,"expected_outcomes":{"base":"pass"}`))); err != nil {
+		t.Fatalf("single-revision mapping rejected: %v", err)
+	}
+	task.Source.ComparisonMode = ""
 	for _, raw := range [][]byte{
 		plan(scenario("legacy", accountPath, "")),
 		plan(scenario("legacy", accountPath, `,"expected_outcomes":{"base":"any"}`)),

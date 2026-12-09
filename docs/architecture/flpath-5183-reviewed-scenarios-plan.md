@@ -211,3 +211,57 @@ changing TSSC integration, adding VPE/VEX inputs or a second target, generating
 higher-level tests, and building the general model assessment harness
 ([FLPATH-5191](https://redhat.atlassian.net/browse/FLPATH-5191)). Track any
 confirmed capability gap separately with the evidence that exposed it.
+
+## General Analyze Follow-up
+
+The original run above remains baseline evidence, not a pass for general
+discovery. On newly dispatched tasks the pinned profile supplies comparison
+mode. Analyze reports `actionable`, `none_found`, `incomplete`, or
+`needs_evidence` separately from whether the worker completed its request.
+`none_found` is scoped to the supplied inventory, not proof of no gaps in the
+repository. Non-actionable reports retain their findings and can be reviewed;
+approval acknowledges the report but ends the run as blocked with an
+inconclusive generation outcome, without Plan or Code dispatch. Single-revision
+Plans cannot declare a candidate outcome.
+The existing paired Plan mapping still requires base and candidate outcomes.
+Read old artifacts with their historical shape; finish in-flight runs on their
+original worker/controller versions before deploying the changed task shape.
+
+The first typed Analyze-only smoke used the retained broad objective and pinned
+file inventory, with `single_revision` added to the task and one EnMaaS Inkling
+request permitted. Probe `phase-probe-73973a48ec06b6e0540a15de` received HTTP 200
+but finished `inconclusive` (`invalid_citation`): two citation ranges were
+outside the supplied file bounds. The worker published no usable Analyze report.
+The first result is retained in `results/phase-probes/flpath-5183-typed-inkling-first/`;
+no retry, Plan, Code, or execution was performed. This is live evidence of the
+citation guard, not a pass for the typed Analyze smoke.
+
+The line-anchor variant prefixes supplied Analyze source lines with their exact
+1-based numbers without changing the retained source or citation validation.
+The rendered context used 233,049 of 262,144 bytes. Probe
+`phase-probe-07c20eac346fe74eb50322f5` used the same broad objective, source
+inventory, and one Inkling request. It received HTTP 200 but still finished
+`inconclusive` (`invalid_citation`): its only rejected citation named a path
+not in the supplied context. Retained evidence is under
+`results/phase-probes/flpath-5183-typed-inkling-line-anchors/`. No retry or
+downstream phase ran. The line-anchor variant does not establish a smoke pass.
+
+The file-ID variant keeps numbered source lines and constrains model citations
+to worker-assigned IDs in the supplied inventory. Before publishing evidence,
+the worker resolves those IDs to exact paths and validates the original line
+ranges. Probe `phase-probe-a23f3e0dc500ab6a487d400d` completed after one HTTP 200
+response and returned `needs_evidence`: it reported a statement-import coverage
+gap and did not infer intended import behavior from interactive transaction
+rules. The artifact passed structural citation checks, which do not attest that
+every claim is correct. Retained evidence is under
+`results/phase-probes/flpath-5183-typed-inkling-file-ids/`. This is a typed
+Analyze protocol smoke pass, not approval, controller-gate execution, or
+evidence of general discovery performance.
+
+Next, bind individual reviewed candidates and their expected-behavior evidence
+to Plan. Evaluate broad prompts against frozen, held-out findings separately
+from grading the usefulness of novel findings. Only that independent assessment
+can record a miss. Retain first outcomes and require a fresh unsteered
+Code/Execute run on a supported profile, plus the unchanged CreditCheck paired
+control and TSSC adapter checks. Local component checks do not prove hosted TSSC
+issue, artifact, or revalidation linkage.

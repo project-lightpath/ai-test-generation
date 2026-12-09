@@ -147,12 +147,19 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 		}
 		seenTestPaths[scenario.TestPath] = true
 		for subject, outcome := range scenario.ExpectedOutcomes {
+			if subject == "candidate" && task.Source.ComparisonMode == "single_revision" {
+				return fmt.Errorf("single-revision Plan cannot declare a candidate outcome")
+			}
 			if (subject != "base" && subject != "candidate") || (outcome != "pass" && outcome != "fail" && outcome != "any") {
 				return fmt.Errorf("invalid plan expected outcome")
 			}
 		}
 		if scenario.TestIDs != nil || scenario.TargetSymbols != nil {
-			if len(scenario.TestIDs) < 1 || len(scenario.TestIDs) > 128 || len(scenario.TargetSymbols) < 1 || len(scenario.TargetSymbols) > 128 || len(scenario.ExpectedOutcomes) != 2 {
+			requiredOutcomes := 2
+			if task.Source.ComparisonMode == "single_revision" {
+				requiredOutcomes = 1
+			}
+			if len(scenario.TestIDs) < 1 || len(scenario.TestIDs) > 128 || len(scenario.TargetSymbols) < 1 || len(scenario.TargetSymbols) > 128 || len(scenario.ExpectedOutcomes) != requiredOutcomes {
 				return fmt.Errorf("incomplete or unbounded plan scenario quality mapping")
 			}
 			for _, id := range scenario.TestIDs {

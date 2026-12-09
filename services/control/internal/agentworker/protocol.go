@@ -91,6 +91,7 @@ type Result struct {
 	Retryable         bool              `json:"retryable"`
 	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details"`
 	generatedPaths    []string
+	analysisOutcome   string
 }
 
 // PhaseOutputCodec validates profile-specific Plan and Code payloads. Returned
@@ -120,6 +121,7 @@ type Fact struct {
 	Citations []Citation `json:"citations"`
 }
 type Analysis struct {
+	Outcome     string   `json:"outcome,omitempty"`
 	Summary     string   `json:"summary"`
 	Facts       []Fact   `json:"facts"`
 	Gaps        []string `json:"gaps"`
@@ -227,9 +229,11 @@ func validateResult(raw, taskRaw []byte, t Task, codec PhaseOutputCodec) (Result
 		return r, nil
 	}
 	if t.Phase == "analyze" {
-		if err := validateAnalysisOutput(t, r.Output); err != nil {
+		outcome, err := validateAnalysisOutput(t, r.Output)
+		if err != nil {
 			return r, err
 		}
+		r.analysisOutcome = outcome
 	} else {
 		paths, err := codec.ValidatePhaseOutput(t, r.Output)
 		if err != nil {
@@ -240,32 +244,50 @@ func validateResult(raw, taskRaw []byte, t Task, codec PhaseOutputCodec) (Result
 	return r, nil
 }
 
-func validateAnalysisOutput(t Task, raw []byte) error {
+func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 	files := map[string]SourceFile{}
 	for _, f := range t.Source.Files {
 		if artifact.Digest([]byte(f.Content)) != f.Digest {
-			return fmt.Errorf("source file digest mismatch")
+			return "", fmt.Errorf("source file digest mismatch")
 		}
 		files[f.Path] = f
 	}
 	var a Analysis
 	if t.Phase != "analyze" || strictJSON(raw, &a) != nil || !text(a.Summary) || a.Facts == nil || len(a.Facts) > 128 || !texts(a.Gaps) || !texts(a.Limitations) {
-		return fmt.Errorf("invalid analysis output")
+		return "", fmt.Errorf("invalid analysis output")
+	}
+	switch a.Outcome {
+	case "":
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		if t.Source.ComparisonMode != "" || fields["outcome"] != nil {
+			return "", fmt.Errorf("analysis outcome required")
+		}
+	case "actionable":
+		if len(a.Facts) == 0 {
+			return "", fmt.Errorf("actionable analysis requires cited facts")
+		}
+	case "none_found", "incomplete", "needs_evidence":
+		if len(a.Limitations) == 0 {
+			return "", fmt.Errorf("non-actionable analysis requires limitations")
+		}
+	default:
+		return "", fmt.Errorf("invalid analysis outcome")
 	}
 	for _, f := range a.Facts {
 		if !text(f.Claim) || len(f.Citations) < 1 || len(f.Citations) > 128 {
-			return fmt.Errorf("analysis facts require bounded citations")
+			return "", fmt.Errorf("analysis facts require bounded citations")
 		}
 		for _, c := range f.Citations {
 			src, ok := files[c.Path]
 			lines := strings.Count(src.Content, "\n")
-			if !strings.HasSuffix(src.Content, "\n") {
+			if src.Content != "" && !strings.HasSuffix(src.Content, "\n") {
 				lines++
 			}
 			if !ok || c.StartLine < 1 || c.EndLine < c.StartLine || c.EndLine > lines {
-				return fmt.Errorf("analysis citation outside supplied context")
+				return "", fmt.Errorf("analysis citation outside supplied context")
 			}
 		}
 	}
-	return nil
+	return a.Outcome, nil
 }
