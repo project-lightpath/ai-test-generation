@@ -73,6 +73,33 @@ def stub_for(phase="analyze", harness="pydantic_ai", response=None):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_single_revision_finding_is_required_and_bound_to_plan_oracle(self):
+        finding = {"id": "initial-balance", "behavior": "Initial balance is observable",
+                   "behavior_fact_refs": [1], "expected_behavior": "Assert zero",
+                   "expected_behavior_basis": "attributable", "expected_fact_refs": [1]}
+        analysis = dict(output_for(), outcome="actionable", finding=finding)
+        task = task_for()
+        task["source"].update(comparison_mode="single_revision", finding_binding=True)
+        unresolved = dict(finding, expected_behavior="", expected_behavior_basis="unresolved", expected_fact_refs=[])
+        for output, expected in (
+            (analysis, "completed"),
+            (dict(output_for(), outcome="actionable"), "inconclusive"),
+            (dict(analysis, finding=dict(finding, expected_fact_refs=[2])), "inconclusive"),
+            (dict(analysis, finding=unresolved), "inconclusive"),
+            (dict(analysis, outcome="needs_evidence", finding=unresolved, limitations=["No agreed rule."]), "completed"),
+        ):
+            harness, _ = stub_for(response=HarnessResponse(encode(output)))
+            self.assertEqual(run_task(encode(task), allow_model_calls=True, harness=harness)["status"], expected)
+        task["phase"] = "plan"
+        task["prior"].update(analysis_ref="analysis-1", analysis=analysis)
+        for finding_id, oracle, expected in (("initial-balance", "Assert zero", "completed"),
+                                              ("other", "Assert zero", "inconclusive"),
+                                              ("initial-balance", "Assert one", "inconclusive")):
+            plan = dict(output_for("plan"), finding_id=finding_id)
+            plan["scenarios"][0]["oracle"] = oracle
+            harness, _ = stub_for("plan", response=HarnessResponse(encode(plan)))
+            self.assertEqual(run_task(encode(task), allow_model_calls=True, harness=harness)["status"], expected)
+
     def test_scoped_analysis_renders_exact_line_anchors_without_changing_source(self):
         task = task_for()
         task["source"]["comparison_mode"] = "single_revision"
@@ -310,7 +337,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v11")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v13")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 

@@ -1,0 +1,13 @@
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "tssc-unit-coverage",
+  "statement": "Evaluate the existing JUnit tests for unit-test coverage. Prioritize public service and business-logic classes that currently lack coverage. Add focused new tests that fill a supported coverage gap. Keep tests deterministic and offline (no network, no live database). If coverage is adequate within the supplied scope, add no tests.",
+  "kind": "coverage",
+  "priority": "medium",
+  "acceptance": [
+    "Use the existing tests and supplied repository evidence to justify any proposed addition.",
+    "Only add new test files; do not change application source or existing tests."
+  ],
+  "evidence_refs": []
+}

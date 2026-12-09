@@ -14,6 +14,26 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
+func TestPlanBindsExactReviewedFindingAndOracle(t *testing.T) {
+	const path = "src/main/java/example/Account.java"
+	const content = "class Account {}\n"
+	task := agentworker.Task{Phase: "plan"}
+	task.Source.ComparisonMode = "single_revision"
+	task.Source.FindingBinding = true
+	task.Source.Files = []agentworker.SourceFile{{Path: path, Content: content, Digest: artifact.Digest([]byte(content))}}
+	task.Prior.Analysis = json.RawMessage(`{"outcome":"actionable","finding":{"id":"initial-balance","expected_behavior_basis":"attributable","expected_behavior":"Expect zero"}}`)
+	raw := `{"finding_id":"initial-balance","summary":"Balance","limitations":[],"scenarios":[{"name":"zero","source_paths":["` + path + `"],"test_path":"src/test/java/example/AccountTest.java","behavior":"Initial balance","oracle":"Expect zero"}]}`
+	codec := Adapter{}
+	if _, err := codec.ValidatePhaseOutput(task, []byte(raw)); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []string{strings.Replace(raw, "initial-balance", "other", 1), strings.Replace(raw, `"finding_id":"initial-balance",`, "", 1), strings.Replace(raw, "Expect zero", "Expect one", 1)} {
+		if _, err := codec.ValidatePhaseOutput(task, []byte(changed)); err == nil {
+			t.Fatalf("accepted altered binding: %s", changed)
+		}
+	}
+}
+
 func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	const source = "src/main/java/example/Account.java"
 	const content = "package example; class Account { int balance() { return 0; } }\n"

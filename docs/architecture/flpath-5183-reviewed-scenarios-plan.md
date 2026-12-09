@@ -258,10 +258,79 @@ every claim is correct. Retained evidence is under
 Analyze protocol smoke pass, not approval, controller-gate execution, or
 evidence of general discovery performance.
 
-Next, bind individual reviewed candidates and their expected-behavior evidence
-to Plan. Evaluate broad prompts against frozen, held-out findings separately
+New single-revision tasks now opt into finding binding. An actionable Analyze
+artifact carries one selected finding with an artifact-local ID, an observable
+behavior, and 1-based references into its cited facts. Expected behavior has
+separate fact references and an attributable basis, or is explicitly unresolved
+with no invented oracle. An
+Analyze approval already binds the entire immutable artifact, so it also binds
+that one finding; do not introduce a second approval record or pass the review
+rationale as model authority. Plan must reference that finding and account for
+its expected-behavior evidence by copying the expected behavior verbatim into
+each scenario oracle. Identity and evidence references are validated before
+Plan review; review still judges whether the citations support the claim and
+the scenarios actually test it. A report with unresolved intent remains reviewable but cannot authorize
+Code. A characterization test is not a substitute unless its scope is explicitly
+approved as such. The prescriptive paired path still uses its reviewed supplied
+objective and pinned comparison; it is not subject to finding binding. Finish
+in-flight runs on their original worker/controller versions before rollout.
+
+Evaluate broad prompts against frozen, held-out findings separately
 from grading the usefulness of novel findings. Only that independent assessment
 can record a miss. Retain first outcomes and require a fresh unsteered
 Code/Execute run on a supported profile, plus the unchanged CreditCheck paired
 control and TSSC adapter checks. Local component checks do not prove hosted TSSC
 issue, artifact, or revalidation linkage.
+
+### TSSC Unit Input Smoke
+
+The local `tssc-unit-coverage` scenario uses the default shape of the TSSC unit
+task: a pinned checkout, broad coverage guidance, deterministic offline tests,
+and new test files only. It does not name a feature or function. This is not a
+hosted PipelineRun.
+
+Inkling run `testgen-run-aabd8ccaf95bbcedeed84161bfa06b64` returned an actionable
+finding with one Analyze request. The pinned source and test inventory support
+the `AccountService.findByCustomerId` coverage gap. However, its bound expected
+behavior directed Plan to add tests to the existing `AccountServiceTest`, which
+the objective prohibits. The reviewer rejected the artifact at revision 6.
+Plan, Code, generated-test execution, and publication were not reached. The
+first result is retained in `results/tssc-unit-coverage/1796844880941/`.
+
+This validates broad input and review stopping an out-of-scope proposal. It does
+not validate automatic scope enforcement or successful downstream continuity.
+The next change should keep the finding's expected behavior about the application
+and leave test file placement to Plan, where new-file-only policy can be checked
+against the pinned source inventory before Code.
+
+The subsequent `tssc-unit-additive` variant states the invariant directly:
+add coverage without changing production code or existing test behavior or
+assertions. Analyze reserves the expected-behavior field for observable
+application behavior; Plan chooses placement. The current worker still cannot
+overwrite existing paths, so this variant does not enable edits to existing
+test files.
+
+Run `testgen-run-d8765a57507708bc56d7a40f663d48d9` reached Analyze review with an
+actionable finding for the missing-customer branch of
+`AccountService.findByCustomerId` after one Inkling request. Its oracle described
+service behavior instead of prescribing an edit. The operator approved moving
+to Plan, but the verifier's local review window expired before the decision
+could be recorded. The retained checkpoint is still `waiting_review` at
+revision 5; Plan, Code, and execution were not reached. Evidence is retained
+under `results/tssc-unit-additive/1796845563676/`.
+
+A fresh run of the same additive scenario,
+`testgen-run-e1fa9593763e41a6bf2458d1fc2ede3e`, completed at revision 14 with
+Analyze, Plan, and Code approvals recorded as `kilo-agent` (not human sign-off).
+Analyze discovered partial-update coverage gaps in `CustomerService.update`
+without a named target. Plan preserved the reviewed finding and oracle, and
+Code added three offline unit tests in one new file. Baseline verification
+passed 7 tests, focused verification passed all 3 new tests, and final
+verification passed all 10. The verifier checked 28 artifacts and finalized a
+local patch. Evidence is under `results/tssc-unit-additive/1796847042822/`.
+The first Analyze and Plan operations returned `invalid_citation` and
+`duplicate_test_path`, respectively. Controller-authorized protocol retries
+recovered both within generation attempt 1; this was not a first-response pass.
+This demonstrates one local end-to-end unsteered handoff. It does not establish
+general discovery performance, hosted TSSC compatibility, a paired differential,
+or signed attestation.

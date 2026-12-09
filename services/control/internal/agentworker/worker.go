@@ -152,6 +152,9 @@ func (w *Worker) task(ctx context.Context, r StageRequest) (Task, []byte, error)
 			return Task{}, nil, fmt.Errorf("prior generation artifact identity mismatch")
 		}
 		if p.phase == "analyze" {
+			if prior.Source.FindingBinding != t.Source.FindingBinding {
+				return Task{}, nil, fmt.Errorf("prior analysis finding binding differs from task")
+			}
 			if output.analysisOutcome != "" && output.analysisOutcome != "actionable" {
 				return Task{}, nil, fmt.Errorf("generation requires actionable Analyze evidence")
 			}

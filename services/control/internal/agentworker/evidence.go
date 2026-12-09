@@ -350,7 +350,7 @@ func (w *Worker) validateTaskSource(ctx context.Context, t Task) error {
 		return fmt.Errorf("invalid retained generation task")
 	}
 	p, _, err := w.sourceProfile(ctx, t.ProfileDigest)
-	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || p.Commit != t.Source.Commit || (t.Source.ComparisonMode != "" && t.Source.ComparisonMode != profileComparisonMode(p)) {
+	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || p.Commit != t.Source.Commit || (t.Source.ComparisonMode != "" && t.Source.ComparisonMode != profileComparisonMode(p)) || (t.Source.FindingBinding && t.Source.ComparisonMode != "single_revision") {
 		return fmt.Errorf("retained source/profile binding mismatch")
 	}
 	archive, err := w.get(ctx, t.Source.ArtifactRef, maxArchiveBytes)

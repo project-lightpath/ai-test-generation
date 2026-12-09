@@ -1,0 +1,13 @@
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "tssc-unit-additive",
+  "statement": "Evaluate the existing JUnit unit tests and identify one useful behavior in the public service or business logic whose coverage could be improved. Describe the observable behavior to verify and cite the evidence for expecting it. Prioritize focused, deterministic tests that need no network or live database. If no supported gap is evident within the supplied scope, report that rather than proposing a test.",
+  "kind": "coverage",
+  "priority": "medium",
+  "acceptance": [
+    "Add coverage without changing production code, existing test behavior, or existing assertions.",
+    "Base any expected behavior on supplied evidence and preserve uncertainty when intent is unresolved."
+  ],
+  "evidence_refs": []
+}

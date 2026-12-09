@@ -17,7 +17,7 @@ from .output_adapter import OutputAdapter
 from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, analysis_files, encode, prompt_bytes
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v11"
+PROMPT_VERSION = "generation-stage-v13"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -187,12 +187,20 @@ class PydanticAIHarness:
             reference = {"file_id": (Literal[tuple(files)], ...)} if files else {"path": (str, ...)}
             citation = create_model("Citation", __config__=config, start_line=(int, ...), end_line=(int, ...), **reference)
             fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
+            if task["source"].get("finding_binding"):
+                finding = create_model("AnalysisFinding", __config__=config, id=(str, ...), behavior=(str, ...),
+                                       behavior_fact_refs=(list[int], ...), expected_behavior=(str, ...),
+                                       expected_behavior_basis=(Literal["attributable", "unresolved"], ...),
+                                       expected_fact_refs=(list[int], ...))
+                fields["finding"] = (finding | None, None)
             output_type = create_model("GenerationOutput", __config__=config, summary=(str, ...),
                                        limitations=(list[str], ...), facts=(list[fact], ...), gaps=(list[str], ...), **fields)
         else:
-            output_type = adapter.build_output_type(
-                task["phase"], config=config, create_model=create_model
-            )
+            fields = {}
+            if task["phase"] == "plan" and task["source"].get("finding_binding"):
+                analysis = task["prior"]["analysis"]
+                fields["finding_id"] = analysis["finding"]["id"]
+            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model, **fields)
         empty_output = create_model("EmptyOutput", __config__=config)
         response_type = create_model("ModelResponse", __config__=config,
                                      status=(Literal["completed", "blocked", "inconclusive"], ...),
@@ -256,10 +264,23 @@ class PydanticAIHarness:
                 instructions = INSTRUCTIONS
                 if task["phase"] == "analyze":
                     instructions += ANALYZE_INSTRUCTIONS
+                    if task["source"].get("finding_binding"):
+                        instructions += (" Include one finding for actionable results. Fact references are 1-based indices "
+                                         "into facts. Cite observed behavior separately from attributable evidence for "
+                                         "the expected behavior; current implementation alone does not establish intent. "
+                                         "expected_behavior must describe what the application should observably do, not "
+                                         "how to implement a test. Do not put test paths, test class names, fixture or mocking "
+                                         "instructions, or file edits into the expected behavior; Plan decides test placement. "
+                                         "For a concrete unresolved finding, use needs_evidence and basis unresolved, "
+                                         "with an empty expected_behavior and no expected_fact_refs. Omit finding otherwise.")
                 else:
                     instructions += GENERATION_INSTRUCTIONS + " " + adapter.instructions
                     if task["source"].get("comparison_mode") == "single_revision":
                         instructions += " Only the base subject exists; never include a candidate outcome."
+                    if task["phase"] == "plan" and task["source"].get("finding_binding"):
+                        instructions += (" Use the reviewed finding_id and copy its expected_behavior verbatim into each "
+                                         "scenario oracle. Choose a new test path: this worker cannot overwrite a tracked "
+                                         "file, including an existing test file.")
                 agent = Agent(model, output_type=response_type, instructions=instructions, tools=(),
                               retries=0)
                 prompt = prompt_bytes(task).decode("utf-8")

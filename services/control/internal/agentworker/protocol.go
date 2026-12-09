@@ -14,6 +14,7 @@ import (
 )
 
 var providerRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+var findingID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 type Prior struct {
 	AnalysisRef          string          `json:"analysis_ref,omitempty"`
@@ -121,11 +122,21 @@ type Fact struct {
 	Citations []Citation `json:"citations"`
 }
 type Analysis struct {
-	Outcome     string   `json:"outcome,omitempty"`
-	Summary     string   `json:"summary"`
-	Facts       []Fact   `json:"facts"`
-	Gaps        []string `json:"gaps"`
-	Limitations []string `json:"limitations"`
+	Finding     *AnalysisFinding `json:"finding,omitempty"`
+	Outcome     string           `json:"outcome,omitempty"`
+	Summary     string           `json:"summary"`
+	Facts       []Fact           `json:"facts"`
+	Gaps        []string         `json:"gaps"`
+	Limitations []string         `json:"limitations"`
+}
+
+type AnalysisFinding struct {
+	ID                    string `json:"id"`
+	Behavior              string `json:"behavior"`
+	BehaviorFactRefs      []int  `json:"behavior_fact_refs"`
+	ExpectedBehavior      string `json:"expected_behavior"`
+	ExpectedBehaviorBasis string `json:"expected_behavior_basis"`
+	ExpectedFactRefs      []int  `json:"expected_fact_refs"`
 }
 
 func text(s string) bool {
@@ -274,6 +285,25 @@ func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 	default:
 		return "", fmt.Errorf("invalid analysis outcome")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	if f := a.Finding; f != nil {
+		var findingFields map[string]json.RawMessage
+		_ = json.Unmarshal(fields["finding"], &findingFields)
+		if !t.Source.FindingBinding || !requiredJSON(fields["finding"], "id", "behavior", "behavior_fact_refs", "expected_behavior", "expected_behavior_basis", "expected_fact_refs") ||
+			string(findingFields["expected_behavior"]) == "null" || !findingID.MatchString(f.ID) || !text(f.Behavior) || len(f.BehaviorFactRefs) == 0 ||
+			!validFindingFactRefs(f.BehaviorFactRefs, len(a.Facts)) || !validFindingFactRefs(f.ExpectedFactRefs, len(a.Facts)) {
+			return "", fmt.Errorf("invalid Analyze finding or evidence references")
+		}
+		switch {
+		case a.Outcome == "actionable" && f.ExpectedBehaviorBasis == "attributable" && text(f.ExpectedBehavior) && len(f.ExpectedFactRefs) > 0:
+		case a.Outcome == "needs_evidence" && f.ExpectedBehaviorBasis == "unresolved" && f.ExpectedBehavior == "" && len(f.ExpectedFactRefs) == 0:
+		default:
+			return "", fmt.Errorf("Analyze finding conflicts with its outcome or expected behavior basis")
+		}
+	} else if (t.Source.FindingBinding && a.Outcome == "actionable") || fields["finding"] != nil {
+		return "", fmt.Errorf("Analyze finding is missing or null")
+	}
 	for _, f := range a.Facts {
 		if !text(f.Claim) || len(f.Citations) < 1 || len(f.Citations) > 128 {
 			return "", fmt.Errorf("analysis facts require bounded citations")
@@ -290,4 +320,18 @@ func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 		}
 	}
 	return a.Outcome, nil
+}
+
+func validFindingFactRefs(refs []int, facts int) bool {
+	if refs == nil || len(refs) > facts {
+		return false
+	}
+	seen := make(map[int]bool, len(refs))
+	for _, ref := range refs {
+		if ref < 1 || ref > facts || seen[ref] {
+			return false
+		}
+		seen[ref] = true
+	}
+	return true
 }

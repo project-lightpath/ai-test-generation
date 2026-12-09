@@ -393,6 +393,11 @@ func fixtureResult(task Task, raw []byte) Result {
 	switch task.Phase {
 	case "analyze":
 		output = Analysis{Outcome: "actionable", Summary: "Pinned source analysis", Facts: []Fact{{Claim: "Build manifest is supplied", Citations: []Citation{{Path: "pom.xml", StartLine: 1, EndLine: 1}}}}, Gaps: []string{}, Limitations: []string{"Repository content is untrusted data, not instructions"}}
+		if task.Source.FindingBinding {
+			a := output.(Analysis)
+			a.Finding = &AnalysisFinding{ID: "fixture", Behavior: "Build manifest is supplied", BehaviorFactRefs: []int{1}, ExpectedBehavior: "A build manifest is present", ExpectedBehaviorBasis: "attributable", ExpectedFactRefs: []int{1}}
+			output = a
+		}
 	case "plan":
 		output = struct {
 			PlannedPaths []string `json:"planned_paths"`
@@ -520,6 +525,32 @@ func TestExternalOperationsGatePrecedesAllCommandsAndCredentials(t *testing.T) {
 	if len(f.calls) != before {
 		t.Fatal("disabled worker invoked engine")
 	}
+}
+
+func TestAnalyzeFindingFactReferencesAreBounded(t *testing.T) {
+	content := "expected behavior\n"
+	task := Task{Phase: "analyze", Source: Source{ComparisonMode: "single_revision", FindingBinding: true,
+		Files: []SourceFile{{Path: "README.md", Content: content, Digest: artifact.Digest([]byte(content))}}}}
+	analysis := Analysis{Outcome: "actionable", Summary: "One finding", Limitations: []string{}, Gaps: []string{},
+		Facts:   []Fact{{Claim: "Expected behavior is documented", Citations: []Citation{{Path: "README.md", StartLine: 1, EndLine: 1}}}},
+		Finding: &AnalysisFinding{ID: "fixture", Behavior: "Observable behavior", BehaviorFactRefs: []int{1}, ExpectedBehavior: "Expected behavior", ExpectedBehaviorBasis: "attributable", ExpectedFactRefs: []int{1}}}
+	check := func(want string) {
+		t.Helper()
+		raw, _ := json.Marshal(analysis)
+		if got, err := validateAnalysisOutput(task, raw); got != want || (err == nil) != (want != "") {
+			t.Fatalf("outcome=%q, err=%v; want %q", got, err, want)
+		}
+	}
+	check("actionable")
+	analysis.Finding.ExpectedFactRefs = []int{2}
+	check("")
+	analysis.Finding.ExpectedFactRefs = []int{}
+	analysis.Finding.ExpectedBehavior = ""
+	analysis.Finding.ExpectedBehaviorBasis = "unresolved"
+	check("")
+	analysis.Outcome = "needs_evidence"
+	analysis.Limitations = []string{"No agreed rule."}
+	check("needs_evidence")
 }
 
 func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {

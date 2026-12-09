@@ -58,6 +58,10 @@ SCENARIOS = {
                                     differential_test_limit=3),
     "application-test-gap": Scenario("profile-unit-online.json", "application-test-gap-objective.json",
                                       required_review_mode="manual"),
+    "tssc-unit-coverage": Scenario("profile-unit-online.json", "tssc-unit-coverage-objective.json",
+                                   required_review_mode="manual"),
+    "tssc-unit-additive": Scenario("profile-unit-online.json", "tssc-unit-additive-objective.json",
+                                   required_review_mode="manual"),
     "woodstox-inventory": Scenario("profile-unit-online.json", "woodstox-inventory-objective.json",
                                   "woodstox-inventory-context.json", required_review_mode="manual"),
 }

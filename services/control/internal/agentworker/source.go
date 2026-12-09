@@ -26,6 +26,7 @@ type SourceFile struct {
 
 type Source struct {
 	ComparisonMode string       `json:"comparison_mode,omitempty"`
+	FindingBinding bool         `json:"finding_binding,omitempty"`
 	RepositoryURL  string       `json:"repository_url"`
 	Commit         string       `json:"commit"`
 	TreeID         string       `json:"tree_id"`
@@ -103,7 +104,7 @@ func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source,
 	if err != nil {
 		return Source{}, err
 	}
-	return Source{ComparisonMode: profileComparisonMode(p), RepositoryURL: p.RepositoryURL, Commit: p.Commit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
+	return Source{ComparisonMode: profileComparisonMode(p), FindingBinding: p.ExecutionPair == nil, RepositoryURL: p.RepositoryURL, Commit: p.Commit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
 }
 
 func profileComparisonMode(p localworker.Profile) string {

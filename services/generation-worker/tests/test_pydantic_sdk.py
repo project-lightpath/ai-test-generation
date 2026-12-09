@@ -39,6 +39,9 @@ class PydanticSDKTests(unittest.TestCase):
             "code": output_for("code"),
             "analyze": {
                 "outcome": "actionable",
+                "finding": {"id": "initial-balance", "behavior": "Read balance on a new account.",
+                            "behavior_fact_refs": [1], "expected_behavior": "Assert zero",
+                            "expected_behavior_basis": "attributable", "expected_fact_refs": [1]},
                 "summary": "The supplied balance method returns zero.",
                 "limitations": [],
                 "facts": [{"claim": "balance returns zero", "citations": [{
@@ -105,6 +108,7 @@ class PydanticSDKTests(unittest.TestCase):
                 task = task_for(phase)
                 task["source"]["comparison_mode"] = "differential"
                 if phase == "analyze":
+                    task["source"].update(comparison_mode="single_revision", finding_binding=True)
                     task["model"].update(service_tier="flex", reasoning_effort="none")
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
                     result = PydanticAIHarness().run(
