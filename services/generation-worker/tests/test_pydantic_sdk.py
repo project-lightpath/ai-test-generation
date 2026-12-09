@@ -71,20 +71,26 @@ class PydanticSDKTests(unittest.TestCase):
             },
         }
 
-        for phase, output in outputs.items():
-            with self.subTest(phase=phase):
+        for phase, mode in (("code", "differential"), ("plan", "differential"),
+                            ("analyze", "single_revision"), ("analyze", "differential"), ("analyze", None)):
+            with self.subTest(phase=phase, mode=mode):
+                output = deepcopy(outputs[phase])
+                if phase == "analyze" and mode != "single_revision":
+                    del output["finding"]
+                    if mode is None:
+                        del output["outcome"]
                 requests = []
-                file_id = "F1"
+                citation_override = "F1"
 
                 def respond(request):
                     payload = json.loads(request.content)
                     requests.append((request.url.path, payload))
                     tool_name = payload["tools"][0]["function"]["name"]
                     model_output = deepcopy(output)
-                    if phase == "analyze":
+                    if phase == "analyze" and mode is not None:
                         citation = model_output["facts"][0]["citations"][0]
                         del citation["path"]
-                        citation["file_id"] = file_id
+                        citation["file_id"] = citation_override
                     response_output = {"status": "completed", "output": model_output, "diagnostic": ""}
                     return httpx2.Response(200, json={
                         "id": "chatcmpl-offline", "object": "chat.completion", "created": 1,
@@ -106,9 +112,11 @@ class PydanticSDKTests(unittest.TestCase):
                         super().__init__(*args, **kwargs)
 
                 task = task_for(phase)
-                task["source"]["comparison_mode"] = "differential"
+                if mode is not None:
+                    task["source"]["comparison_mode"] = mode
                 if phase == "analyze":
-                    task["source"].update(comparison_mode="single_revision", finding_binding=True)
+                    if mode == "single_revision":
+                        task["source"]["finding_binding"] = True
                     task["model"].update(service_tier="flex", reasoning_effort="none")
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
                     result = PydanticAIHarness().run(
@@ -127,16 +135,18 @@ class PydanticSDKTests(unittest.TestCase):
                     self.assertEqual(payload["service_tier"], "flex")
                     self.assertEqual(payload["reasoning_effort"], "none")
                     self.assertIn("without assuming a target", json.dumps(payload["messages"]))
+                    self.assertEqual("Each source line starts" in json.dumps(payload["messages"]), mode is not None)
                 else:
                     self.assertNotIn("service_tier", payload)
                     self.assertNotIn("reasoning_effort", payload)
                 self.assertEqual(len(payload["tools"]), 1)
                 self.assertIn("Only the provided output-submission tool", json.dumps(payload["messages"]))
-                if phase == "analyze":
-                    file_id = "F999"
-                    with patch("openai.AsyncOpenAI", OfflineOpenAI), self.assertRaises(HarnessFailure):
+                if phase == "analyze" and mode == "single_revision":
+                    requests.clear()
+                    citation_override = "F999"
+                    with patch("openai.AsyncOpenAI", OfflineOpenAI), self.assertRaisesRegex(HarnessFailure, "^schema_validation$"):
                         PydanticAIHarness().run(task, "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True)
-                    self.assertEqual(len(requests), 2)
+                    self.assertEqual(len(requests), 1)
 
     def test_gateway_retry_respects_request_budget_and_status(self):
         import httpx2

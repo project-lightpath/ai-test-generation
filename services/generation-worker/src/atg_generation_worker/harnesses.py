@@ -17,7 +17,7 @@ from .output_adapter import OutputAdapter
 from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, analysis_files, encode, prompt_bytes
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v13"
+PROMPT_VERSION = "generation-stage-v14"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -40,16 +40,17 @@ ANALYZE_INSTRUCTIONS = (
     "for useful observable behavior without assuming a target. Separate what the code does from what it "
     "should do. Cite evidence for behavior and for claims about existing tests. Report only on the supplied "
     "inventory; do not infer absence of coverage outside it or claim exhaustive repository coverage. "
-    "For tasks with comparison_mode, cite the supplied file_id, not the file path. "
-    "Each source line starts with its 1-based number and a pipe. Use the exact displayed line numbers "
-    "for the smallest span supporting each claim; "
-    "if you cannot locate the supporting lines, report a limitation rather than guessing. "
+    "If you cannot locate the supporting lines, report a limitation rather than guessing. "
     "For tasks with comparison_mode, return actionable only when there is a focused, evidence-backed "
     "test objective with established expected behavior. Use needs_evidence when intent or expected behavior "
     "cannot be established, incomplete when the supplied scope prevents assessment, and none_found when "
     "the scoped search finds no actionable or unresolved finding. Explain scope and material limitations. "
     "Keep these assessments as completed reports, not worker failures. Do not invent a business rule, "
     "candidate revision, or observed execution result."
+)
+ANCHORED_CITATION_INSTRUCTIONS = (
+    " Cite the supplied file_id, not the file path. Each source line starts with its 1-based number "
+    "and a pipe. Use the exact displayed line numbers for the smallest span supporting each claim."
 )
 GENERATION_INSTRUCTIONS = (
     " The selected adapter and execution profile policy determine generated "
@@ -184,6 +185,7 @@ class PydanticAIHarness:
             if "comparison_mode" in task["source"]:
                 files = analysis_files(task)
                 fields["outcome"] = (Literal["actionable", "none_found", "incomplete", "needs_evidence"], ...)
+            # Literal unpacks the nonempty inventory into allowed ID values; never construct Literal[()].
             reference = {"file_id": (Literal[tuple(files)], ...)} if files else {"path": (str, ...)}
             citation = create_model("Citation", __config__=config, start_line=(int, ...), end_line=(int, ...), **reference)
             fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
@@ -264,6 +266,8 @@ class PydanticAIHarness:
                 instructions = INSTRUCTIONS
                 if task["phase"] == "analyze":
                     instructions += ANALYZE_INSTRUCTIONS
+                    if files:
+                        instructions += ANCHORED_CITATION_INSTRUCTIONS
                     if task["source"].get("finding_binding"):
                         instructions += (" Include one finding for actionable results. Fact references are 1-based indices "
                                          "into facts. Cite observed behavior separately from attributable evidence for "

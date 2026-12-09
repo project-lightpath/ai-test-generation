@@ -494,6 +494,9 @@ from the repository root. Results are retained under `results/ci-generation/`.
 
 ### Standalone ATG Demo With Admission
 
+Analyze's numbered lines and file IDs count against the rendered context
+budget, so an inventory that fit before numbering may now exceed the limit.
+
 Use this lane as the first FLPATH-5173 end-to-end gate, before integrating
 with SSC/Tekton or another demo host. Reuse the existing demo target profile
 and reviewed scenario. The Go control service, PostgreSQL, artifact store,

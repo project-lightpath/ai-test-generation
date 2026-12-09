@@ -478,7 +478,10 @@
             "if": {"required": ["test_ids"]},
             "then": {
               "properties": {
-                 "expected_outcomes": {"required": ["base"]}
+                 "expected_outcomes": {
+                   "$comment": "The worker and controller also require candidate for a mapped differential scenario, using the originating task's comparison_mode.",
+                   "required": ["base"]
+                 }
               }
             },
             "properties": {

@@ -337,7 +337,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v13")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v14")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 

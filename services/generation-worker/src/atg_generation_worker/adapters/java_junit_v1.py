@@ -66,6 +66,7 @@ class JavaJUnitV1Adapter:
             )
             fields = {"scenarios": (list[scenario], ...)}
             if finding_id:
+                # A validated prior finding supplies one permitted value; unbound Plans omit the field.
                 fields["finding_id"] = (Literal[finding_id], ...)
         elif phase == "code":
             generated_file = create_model("JavaJUnitGeneratedFile", __config__=config,

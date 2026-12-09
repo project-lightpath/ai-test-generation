@@ -1,8 +1,10 @@
 # FLPATH-5183: Validate the Local ATG Flow Across Reviewed Scenarios
 
-Status: scenario implemented; live run reviewed through Plan and stopped before
-Code or test execution. The Analyze finding is recorded as a potential policy
-gap, not a confirmed defect.
+Status: bounded local validation complete. The initial `application-test-gap`
+run stopped at Plan with an unresolved policy gap, not a confirmed defect.
+A later `tssc-unit-additive` live run completed Analyze through execution, and
+the model-free producer smoke verified the terminal patch output. Hosted TSSC
+integration and a fresh live paired differential are not covered by these runs.
 
 This plan covers [FLPATH-5183](https://redhat.atlassian.net/browse/FLPATH-5183)
 under [FLPATH-5172](https://redhat.atlassian.net/browse/FLPATH-5172). Use the
@@ -223,7 +225,11 @@ repository. Non-actionable reports retain their findings and can be reviewed;
 approval acknowledges the report but ends the run as blocked with an
 inconclusive generation outcome, without Plan or Code dispatch. Single-revision
 Plans cannot declare a candidate outcome.
-The existing paired Plan mapping still requires base and candidate outcomes.
+Paired tasks also receive the revised Analyze prompt and must report a typed
+outcome; non-actionable results stop before Plan in both lanes. The paired Plan
+mapping still requires base and candidate outcomes for mapped scenarios, without
+single-revision finding binding. The standalone result schema cannot enforce the
+candidate requirement without task context; the worker and controller enforce it.
 Read old artifacts with their historical shape; finish in-flight runs on their
 original worker/controller versions before deploying the changed task shape.
 
@@ -278,7 +284,7 @@ in-flight runs on their original worker/controller versions before rollout.
 Evaluate broad prompts against frozen, held-out findings separately
 from grading the usefulness of novel findings. Only that independent assessment
 can record a miss. Retain first outcomes and require a fresh unsteered
-Code/Execute run on a supported profile, plus the unchanged CreditCheck paired
+Code/Execute run on a supported profile, plus the prescriptive CreditCheck paired
 control and TSSC adapter checks. Local component checks do not prove hosted TSSC
 issue, artifact, or revalidation linkage.
 
