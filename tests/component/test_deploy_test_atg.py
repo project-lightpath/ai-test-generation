@@ -192,10 +192,14 @@ class DeployTestATGTests(unittest.TestCase):
                     self.assertIn(message, stderr.getvalue())
 
     def test_live_manual_review_requires_consistent_reviewer_attribution(self):
-        args = ["--scenario", "application-test-gap", "--allow-model-calls"]
+        args = ["--scenario", "application-test-gap", "--allow-model-calls",
+                "--model-endpoint", "https://model.example.invalid/v1", "--model-id", "fixture"]
         with patch.dict(os.environ, {"ATG_GENERATION_REVIEW_GATE_MODE": "manual"}, clear=True):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
                 demo.options(args)
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("manual review requires ATG_DEVELOPMENT_REVIEWER_ID", stderr.getvalue())
 
         reviewer = {
             "ATG_GENERATION_REVIEW_GATE_MODE": "manual",
@@ -208,8 +212,11 @@ class DeployTestATGTests(unittest.TestCase):
 
         reviewer["ATG_DEVELOPMENT_REVIEWER_ROLE"] = "engineer"
         with patch.dict(os.environ, reviewer, clear=True):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
                 demo.options(args)
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("ATG_DEVELOPMENT_REVIEWER_ROLE must be developer or reviewer", stderr.getvalue())
 
     def test_retains_failed_run_and_removes_credentials(self):
         self.check_failed_run_cleanup()
