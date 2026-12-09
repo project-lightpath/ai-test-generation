@@ -1,0 +1,213 @@
+# FLPATH-5183: Validate the Local ATG Flow Across Reviewed Scenarios
+
+Status: scenario implemented; live run reviewed through Plan and stopped before
+Code or test execution. The Analyze finding is recorded as a potential policy
+gap, not a confirmed defect.
+
+This plan covers [FLPATH-5183](https://redhat.atlassian.net/browse/FLPATH-5183)
+under [FLPATH-5172](https://redhat.atlassian.net/browse/FLPATH-5172). Use the
+existing standalone Go controller, generation worker, and execution verifier on
+the TSSC sample application. Measure what Analyze discovers and what the
+lifecycle actually carries into Plan. Do not change shared behavior to make a
+scenario pass.
+
+This is bounded acceptance evidence, not a claim that Analyze works for every
+repository or request. It evaluates two claims separately: Analyze identifies
+one relevant, source-supported test gap without a supplied target function; and
+the existing post-Analyze workflow can consume that reviewed finding and
+continue through Plan, Code, and execution without scenario-specific lifecycle
+changes. The discovery run tests their integration. Retained prescriptive
+CreditCheck evidence remains a workflow reference, not evidence of discovery.
+
+## Scope and Interpretation
+
+- **Repository-root discovery, not a named-function test.** Analyze the
+  production and unit-test roots configured by the pinned profile. The request
+  excludes the already represented CreditCheck feature only to ensure the
+  discovered behavior is unrelated; it names no other domain, class, method,
+  behavior, or test. The profile contains 80 files under those roots, below its
+  128-file discovery cap. Report the actual discovered-file inventory; do not
+  describe this as analysis of docs, build output, or the entire repository.
+- **Partial results are valid results.** A case may stop at Analyze, fail
+  review, or never reach execution. Completion means running the scoped cases
+  and reporting what each proved; it does not require every case to pass.
+- **No lifecycle tailoring.** Add only scenario inputs and selector entries
+  needed to run them. No scenario-specific controller, review, or verifier
+  logic. If the discovery input cannot be expressed without naming the answer,
+  record that limitation instead of changing lifecycle semantics here.
+
+## Fixed Run Configuration
+
+| Case | Profile | Review | Attempt budget | Gateway retry |
+| --- | --- | --- | --- | --- |
+| Prescriptive CreditCheck | Existing paired profile | Retained evidence only; no new run | — | — |
+| Open-ended test-gap discovery | `workers/java17-maven/profile-unit-online.json` v1.0.6 at `83b6f931c08071133678284548ff19b13f6f8db0` | Manual service mode | 1 | Off |
+
+The review mode is a service-wide setting, so a manual run pauses at Analyze,
+Plan, and Code. Auto-approving an intermediate checkpoint is acceptable only
+when its retained artifact has been inspected against the criteria below.
+
+- Use EnMaaS model `rits/thinkingmachines/Inkling-2-Small` at
+  `https://api.enmaas.devshift.net/v1`. Record the resolved model, endpoint,
+  and policy from nonsecret local configuration. A different model or endpoint
+  is a separate variant, not a rerun. No tier fallback.
+- Record whether each approval is human or agent-attributed. Manual review by
+  an agent is not human sign-off, and automatic review is not sign-off at all.
+- The discovery profile is a single pinned revision. No candidate diff or
+  differential outcome is supplied to Analyze or used as its answer key.
+
+## Evaluator-Only Oracle
+
+Freeze the evaluator rubric before any model call. Do not preselect or include a
+target function, expected behavior, or candidate change in the discovery input.
+After Analyze returns, have the reviewer derive a case-specific oracle from the
+pinned source and test inventory, outside all model input. Store it under
+Git-ignored `results/scenario-evaluation/<case>/oracle.json`; record its digest
+and findings in the tracked report, not the raw run bundle.
+
+Judge the discovered candidate on whether it: (1) describes real observable
+application behavior, (2) cites supplied source that supports the behavior,
+(3) accurately identifies an existing test gap or distinguishes itself from
+existing tests, (4) proposes a focused, non-tautological assertion, and
+(5) states material uncertainty or limitations. Accept any candidate meeting
+the rubric; do not require a preselected method or regression. Reject
+unsupported, redundant, or merely metadata-based claims. The objective and
+context must not disclose a reviewer-selected answer because no such answer is
+selected before the call.
+
+## Scenario Matrix
+
+| Case | Input | Independent success check |
+| --- | --- | --- |
+| Prescriptive CreditCheck | Keep the existing profile and objective unchanged. | Use retained passing evidence as workflow context only; it is not evidence of open-ended objective discovery. |
+| Open-ended test-gap discovery | On the pinned single revision, ask Analyze to inspect the configured production source and unit tests, then identify one high-value behavior outside CreditCheck that is not adequately covered and could support a focused test. Do not name a function, behavior, expected assertion, or test. | Blindly review the returned candidate against the frozen rubric and pinned source/test inventory. If approved, continue that exact finding through Plan, Code, and single-revision execution. |
+
+The existing Woodstox Inventory result covers supplemental context and
+dependency metadata; it does not exercise this open-ended test-gap objective.
+
+## Current Run Evidence
+
+On 2026-12-09, scenario `application-test-gap` ran with EnMaaS
+`rits/thinkingmachines/Inkling-2-Small` and profile
+`profile-unit-online.json` v1.0.6 at commit
+`83b6f931c08071133678284548ff19b13f6f8db0`.
+
+- Analyze completed after receiving 77 files from the configured production
+  and test roots. It selected the uncovered handling of an unrecognized
+  statement transaction type. Source and test citations were verified against
+  the pinned commit. Review approved the finding with a caveat: for a supplied
+  type and amount, the current code imports/counts the entry; the Analyze
+  summary's "possibly-zero" count wording is not accepted.
+- Plan consumed the approved Analyze artifact and proposed a test asserting
+  that an unrecognized type must not debit the balance. It also expected a
+  base-fail/candidate-pass result despite the single-revision profile. Because
+  the repository does not specify the intended handling and no candidate is
+  configured, this is not an established oracle. Review rejected the Plan;
+  Code and test execution were not reached.
+- Review decisions were recorded as reviewer `tstetson`, role `developer`,
+  authorization reference `FLPATH-5183`. The run was rejected at revision 8.
+- Raw evidence is retained under
+  `results/application-test-gap/1796838302778/` for run
+  `testgen-run-9af76b9db5a35780d0be309e5a6fbf9d`. The run's baseline package
+  operation succeeded. Analyze and Plan each completed with one HTTP 200 model
+  response; there was no Code-phase request and no generated test execution.
+- Two earlier pre-run failures are retained separately:
+  `results/application-test-gap/1796837892057/` records reviewer configuration
+  rejected at startup; `results/application-test-gap/1796838067653/` records
+  HTTP 400 admission before run creation due the unsupported optional
+  `driver_type` field. Neither made a model call. The objective now omits that
+  field to match the current Go admission subset.
+
+This evidence supports a bounded Analyze discovery and confirms that the
+approved Analyze artifact reached Plan. It does not establish downstream Code
+or execution continuity for the discovered finding, nor does it confirm that
+the unknown-type behavior is a defect.
+
+## Implementation Sequence
+
+1. **Freeze inputs and evaluator criteria.** Define bounded objectives using
+   the existing admission envelope. For discovery, start with: "Review the
+   application's production source and unit tests. Identify one high-value
+   behavior outside the CreditCheck feature that is not adequately covered and
+   could support a focused test. Select it from repository evidence; do not
+   assume a target function or test name. Cite the source and relevant test
+   evidence, and state any uncertainty."
+   Freeze the rubric before the call; derive the case-specific oracle only
+   after Analyze, from its pinned source and test inventory. Record exact input
+   bytes and digests, profile and source pins, model and policy, and planned
+   request/attempt budgets. Do not add a function-specific expected result as
+   hidden context or acceptance text.
+2. **Register the scenario inputs.** Add only the new objective documents and
+   selector entries. Reuse the existing single-subject profile, review API, and
+   verifier. Keep the objective within the current Go admission subset; in
+   particular, omit optional `driver_type` because the live admission DTO
+   rejects unknown fields even though the canonical schema defines it. Do not
+   add scenario-specific logic.
+3. **Review Analyze before approval.** Use manual checkpoints. From the retained
+   Analyze task and result, confirm the exact files/revisions supplied and
+   actual discovered-file inventory. Credit findings only when the citations
+   support observable behavior and the test inventory supports the claimed gap.
+   Separate facts from predictions; unsupported claims, restatements, metadata,
+   and already-covered behavior do not pass. Do not require any particular
+   function, gap, or candidate change.
+4. **Score discovery explicitly.** Classify the result as **supported and
+   actionable**, **supported but incomplete/low-value**, **unsupported**,
+   **redundant**, or **none** using the frozen rubric. Record why the chosen
+   behavior is valuable and what existing test evidence was checked. This is a
+   source-grounded quality judgment, not exact-match grading against a hidden
+   target method.
+5. **Check the Analyze-to-Plan handoff independently.** Confirm Plan's task
+   references the exact approved Analyze artifact. Then assess whether Plan
+   actually uses the reviewed, source-supported finding, not merely whether an
+   artifact reference is present. Record the representation that crosses the
+   boundary (structured fields, free text, or both) and whether it was
+   sufficient for Plan to proceed. Do not make a structured objective
+   candidate a success criterion unless the current contract promises one; the
+   Analyze protocol exposes `summary`, `facts`, `gaps`, and `limitations`. An
+   artifact link proves technical handoff, not semantic continuity.
+6. **Continue reviewed work through the existing downstream stages.** If the
+   discovered candidate is approved, pass the exact Analyze artifact and
+   approved finding into Plan, then review Code and run the test on the pinned
+   single revision. This case is not a differential claim: verify the test
+   exercises the discovered behavior, has meaningful assertions, passes, and
+   preserves the existing baseline. If a gate rejects the finding, retain that
+   result; do not inject a different target to force downstream success.
+
+## Per-Case Reporting
+
+For each case, report these separately and mark any not reached:
+
+| Stage | Evidence |
+| --- | --- |
+| Provider response | HTTP status/timing, model route, schema acceptance, provider failure |
+| Analyze discovery | Supported/actionable, incomplete, unsupported, redundant, or none; citations and stated gaps |
+| Objective handoff | Exact artifact reference carried forward; structured candidate present or absent |
+| Plan review | Approved plan and expected outcomes, or rejection reason |
+| Code review | Generated files inspected, assertion-quality findings |
+| Execution | Focused and final single-revision outcomes, artifacts verified |
+
+Keep raw evidence under Git-ignored `results/<scenario>/<start-epoch-ms>/`.
+Put the tracked findings summary in a documentation file or the Jira issue,
+without credentials, provider payloads, or unreviewed generated content.
+
+## Verification and Reporting
+
+- Before live runs, validate objectives against the schema and run the affected
+  model-free scenario-selection and verifier tests. Use the
+  [standalone demo runbook](../../deploy/development-harness/README.md#standalone-atg-demo-with-admission)
+  for this single-revision live-model lane. Record endpoint, model policy,
+  request budget, worker image IDs, and reviewer attribution. This run does not
+  establish a base/candidate differential or canonical quality decision.
+- Keep the first outcome for every case, including provider failures, review
+  rejection, and `outcome_unknown`. Do not retry to obtain a greener result;
+  respect provider backoff. A changed model, objective, context, profile, or
+  policy is a new variant, not an unchanged rerun.
+- Retain run IDs, source and input pins, review records, and evidence references
+  together. Remove temporary credentials before retaining evidence and follow
+  the cleanup procedure in the runbook.
+
+Out of scope: implementing objective selection or a new lifecycle contract,
+changing TSSC integration, adding VPE/VEX inputs or a second target, generating
+higher-level tests, and building the general model assessment harness
+([FLPATH-5191](https://redhat.atlassian.net/browse/FLPATH-5191)). Track any
+confirmed capability gap separately with the evidence that exposed it.

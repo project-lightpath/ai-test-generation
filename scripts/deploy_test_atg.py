@@ -56,6 +56,8 @@ SCENARIOS = {
     "creditcheck": Scenario("profile-quality-credit-check-online.json", "creditcheck-objective.json"),
     "creditcheck-bounded": Scenario("profile-quality-credit-check-online.json", "creditcheck-bounded-objective.json",
                                     differential_test_limit=3),
+    "application-test-gap": Scenario("profile-unit-online.json", "application-test-gap-objective.json",
+                                      required_review_mode="manual"),
     "woodstox-inventory": Scenario("profile-unit-online.json", "woodstox-inventory-objective.json",
                                   "woodstox-inventory-context.json", required_review_mode="manual"),
 }
@@ -123,9 +125,14 @@ def options(argv=None):
         p.error("port must be 1..65535 and timeout 1..3600 seconds")
     if not a.dry_run and not a.allow_model_calls:
         p.error("live execution requires --allow-model-calls")
-    if not a.dry_run and not a.test_only and a.review == "manual" and not all(os.getenv("ATG_DEVELOPMENT_REVIEWER_" + field)
-            for field in ("ID", "ROLE", "AUTHORIZATION_REF")):
-        p.error("manual review requires ATG_DEVELOPMENT_REVIEWER_ID, _ROLE, and _AUTHORIZATION_REF")
+    if not a.dry_run and not a.test_only and a.review == "manual":
+        if not all((os.getenv("ATG_DEVELOPMENT_REVIEWER_ID"),
+                    os.getenv("ATG_DEVELOPMENT_REVIEWER_ROLE"),
+                    os.getenv("ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF"))):
+            p.error("manual review requires ATG_DEVELOPMENT_REVIEWER_ID, ATG_DEVELOPMENT_REVIEWER_ROLE, "
+                    "and ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF")
+        if os.getenv("ATG_DEVELOPMENT_REVIEWER_ROLE") not in {"developer", "reviewer"}:
+            p.error("ATG_DEVELOPMENT_REVIEWER_ROLE must be developer or reviewer")
     return a
 
 

@@ -13,6 +13,19 @@ from scripts import deploy_test_atg as demo
 
 
 class DeployTestATGTests(unittest.TestCase):
+    def test_application_test_gap_is_a_manual_single_revision_scenario(self):
+        args = demo.options(["--dry-run", "--scenario", "application-test-gap"])
+        scenario = demo.SCENARIOS[args.scenario]
+        objective = json.loads((demo.HARNESS / scenario.objective).read_text())
+
+        self.assertEqual(scenario.profile, "profile-unit-online.json")
+        self.assertEqual(scenario.objective, "application-test-gap-objective.json")
+        self.assertEqual(scenario.required_review_mode, "manual")
+        self.assertEqual(args.review, "manual")
+        self.assertIsNone(scenario.differential_test_limit)
+        self.assertEqual(objective["kind"], "coverage")
+        self.assertNotIn("driver_type", objective)
+
     def test_outcome_summary_distinguishes_provider_failure_from_unreached_execution(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
@@ -169,13 +182,34 @@ class DeployTestATGTests(unittest.TestCase):
     def test_live_requires_opt_in_and_woodstox_rejects_automatic_review(self):
         with patch.dict(os.environ, {"ATG_GENERATION_REVIEW_GATE_MODE": "automatic"}, clear=True):
             for args, message in (([], "requires --allow-model-calls"),
-                                  (["--dry-run", "--scenario", "woodstox-inventory"], "requires manual artifact review")):
+                                  (["--dry-run", "--scenario", "woodstox-inventory"], "requires manual artifact review"),
+                                  (["--dry-run", "--scenario", "application-test-gap"], "requires manual artifact review")):
                 with self.subTest(args=args):
                     stderr = io.StringIO()
                     with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as result:
                         demo.options(args)
                     self.assertEqual(result.exception.code, 2)
                     self.assertIn(message, stderr.getvalue())
+
+    def test_live_manual_review_requires_consistent_reviewer_attribution(self):
+        args = ["--scenario", "application-test-gap", "--allow-model-calls"]
+        with patch.dict(os.environ, {"ATG_GENERATION_REVIEW_GATE_MODE": "manual"}, clear=True):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                demo.options(args)
+
+        reviewer = {
+            "ATG_GENERATION_REVIEW_GATE_MODE": "manual",
+            "ATG_DEVELOPMENT_REVIEWER_ID": "tstetson",
+            "ATG_DEVELOPMENT_REVIEWER_ROLE": "developer",
+            "ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF": "FLPATH-5183",
+        }
+        with patch.dict(os.environ, reviewer, clear=True):
+            self.assertEqual(demo.options(args).review, "manual")
+
+        reviewer["ATG_DEVELOPMENT_REVIEWER_ROLE"] = "engineer"
+        with patch.dict(os.environ, reviewer, clear=True):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                demo.options(args)
 
     def test_retains_failed_run_and_removes_credentials(self):
         self.check_failed_run_cleanup()
@@ -420,18 +454,24 @@ class DeployTestATGTests(unittest.TestCase):
             self.assertIn(f"Pinned commits: base: {'a' * 40}; candidate: {'b' * 40}", output.getvalue())
             self.assertIn(f"Patch: sha256:{'c' * 64}; signed attestation: not produced", output.getvalue())
 
-    def test_woodstox_test_only_requires_manual_mode_on_submission(self):
-        args = demo.options(["--test-only", "--scenario", "woodstox-inventory", "--allow-model-calls"])
-        verifier = Mock(stdout=io.StringIO())
-        verifier.wait.return_value = verifier.poll.return_value = 0
-        with tempfile.TemporaryDirectory() as temp, patch.object(demo.subprocess, "Popen", return_value=verifier) as spawn:
-            work = Path(temp)
-            scenario = demo.SCENARIOS[args.scenario]
-            demo.verify_run(args, work, scenario.profile, scenario.objective, scenario.context, {},
-                            Mock(url="http://127.0.0.1:18081", token="test-token"), {})
-        command = spawn.call_args.args[0]
-        self.assertEqual(command[command.index("--require-review-mode") + 1], "manual")
-        self.assertEqual(Path(command[command.index("--context-input") + 1]).name, scenario.context)
+    def test_manual_scenarios_require_manual_mode_on_submission(self):
+        for name in ("woodstox-inventory", "application-test-gap"):
+            with self.subTest(scenario=name):
+                args = demo.options(["--test-only", "--scenario", name, "--allow-model-calls"])
+                verifier = Mock(stdout=io.StringIO())
+                verifier.wait.return_value = verifier.poll.return_value = 0
+                with tempfile.TemporaryDirectory() as temp, patch.object(
+                        demo.subprocess, "Popen", return_value=verifier) as spawn:
+                    work = Path(temp)
+                    scenario = demo.SCENARIOS[args.scenario]
+                    demo.verify_run(args, work, scenario.profile, scenario.objective, scenario.context, {},
+                                    Mock(url="http://127.0.0.1:18081", token="test-token"), {})
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[command.index("--require-review-mode") + 1], "manual")
+                self.assertEqual(Path(command[command.index("--canonical-objective") + 1]).name,
+                                 scenario.objective)
+                if scenario.context:
+                    self.assertEqual(Path(command[command.index("--context-input") + 1]).name, scenario.context)
 
     def test_waiting_review_names_checkpoint_and_keeps_json_in_log(self):
         event = {"status": "waiting_review", "stage": "generate_tests", "revision": 7, "review_stage": "plan"}

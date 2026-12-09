@@ -1,0 +1,14 @@
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "application-test-gap-discovery",
+  "statement": "Review the application's production source and unit tests. Identify one high-value behavior outside the CreditCheck feature that is not adequately covered and could support a focused test. Select it from repository evidence; do not assume a target function or test name. Cite the source and relevant test evidence, and state any uncertainty.",
+  "kind": "coverage",
+  "priority": "medium",
+  "acceptance": [
+    "The proposed behavior is observable and supported by cited source in the pinned repository context.",
+    "The proposed test gap is supported by the available test inventory and is not merely a restatement of existing coverage.",
+    "The proposed test has a focused, non-tautological assertion and can run with the existing single-revision profile without production changes."
+  ],
+  "evidence_refs": []
+}
