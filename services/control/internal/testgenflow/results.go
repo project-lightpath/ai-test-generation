@@ -25,7 +25,11 @@ type GenerationTaskResults struct {
 }
 
 func (r Run) CompatibilityResults() (PipelineResults, GenerationTaskResults) {
-	testsAdded := strconv.Itoa(r.TestsAdded)
+	// Downstream tasks use this string to gate execution and publication.
+	testsAdded := "0"
+	if r.Status == StatusCompleted {
+		testsAdded = strconv.Itoa(r.TestsAdded)
+	}
 	return PipelineResults{
 			ChainsGitURL:      r.Request.RepositoryURL,
 			ChainsGitCommit:   r.ResolvedCommit,

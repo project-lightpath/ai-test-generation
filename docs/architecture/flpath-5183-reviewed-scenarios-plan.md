@@ -334,3 +334,75 @@ recovered both within generation attempt 1; this was not a first-response pass.
 This demonstrates one local end-to-end unsteered handoff. It does not establish
 general discovery performance, hosted TSSC compatibility, a paired differential,
 or signed attestation.
+
+### Held-Out Evaluation Protocol
+
+Run discovery separately from the end-to-end control. Freeze each case before
+any model call: repository and commit, profile and objective digests, exact
+source/test inventory and any omissions, image and prompt version, model route,
+budget, and scoring rubric. Define cases using the existing pinned app,
+bounded source/test inventories, or model-free fixtures, depending on what
+each case needs to prove. Include an actionable known gap, a scope with
+independently checked adequate coverage, and a scope missing the evidence
+needed to judge a candidate. For live cases use broad, untargeted unit-coverage
+requests; record any paraphrase as a named variant, not a retry. Case diversity
+within this scope is not evidence of cross-repository generality.
+
+For the positive case, freeze at least one expected finding, source and test
+evidence, and why it is discoverable in the exact supplied inventory. Keep the
+answer key out of all model-visible tasks, context, and review feedback. Since
+Analyze selects one finding, a valid alternative is useful but does not satisfy
+the held-out target. Never interpret one missed target as proof the model found
+no useful gap.
+
+Record three separate results per case:
+
+| Dimension | Scoring |
+| --- | --- |
+| First response | Accepted typed result, protocol rejection (with diagnostic), provider failure, or unavailable evidence. Record recovery separately; it cannot overwrite the first result. |
+| Held-out target | `found` if the selected, cited finding matches the frozen target; `missed` if an evaluable report does not select it; `not_evaluable` if the target was not demonstrably visible or no usable report was returned. Use `not_applicable` when there is no target. |
+| Usefulness | Supported actionable finding (including valid alternatives), correct scoped abstention, unsupported/incorrect assertion, or not evaluable. Verify the citations' meaning, not only their bounds. |
+
+An Analyze phase probe can replay a digest-bound task from an eligible retained
+run. Select its operation explicitly when the bundle contains retries, and use
+`--single-request` to cap the replay at one provider request. It retains the
+original task reference and records the original and effective request limits;
+it does not run controller gates or execute tests. Validate the task before
+calling the model and reject it if it contains the answer key or a named target.
+The successful additive run above is a development baseline, not a held-out
+case. Before starting the matrix, freeze the case inventories and independently
+verified expected results. No new repository is required. Report model-free
+fixtures separately from live model results; one is not evidence for the other.
+
+Report raw counts and the denominator for each dimension. Keep the first outcome
+for every case, including unusable outputs.
+
+### TSSC Producer Boundary Check
+
+The focused compatibility check uses the existing model-free controller
+fixture, not a second repository or live model. The TSSC unit pipeline gates
+both test rerun and PR creation on the generation task's string `TESTS_ADDED`
+and reads the tests from its shared workspace. The focused test checks the
+controller's serialized task and pipeline results: a passing patch-only run
+reports the test-file count, pinned source identity, and verifiable patch and
+evidence references. The test applies the digest-checked patch to a disposable
+fixture and verifies that it adds exactly the approved file while leaving
+production code and existing tests intact. The compatibility results report
+`"0"` until successful completion, including after rejection, a non-actionable
+Analyze report, or final verification failure. A failed run may retain a
+provisional candidate for diagnosis without publishing a result artifact.
+The patch-only path does not create a PR itself. This ticket's compatibility
+scope ends at ATG's producer output. Applying the patch in Tekton, hosted
+issue/MR linkage, hosted revalidation, and swapping in a different demo app are
+out of scope. The unchanged CreditCheck differential is a separate regression
+control.
+
+The local artifact-input smoke `testgen-run-e41d7decb3950694cac00229b682a669`
+reused the retained approved `CustomerServicePartialUpdateTest` artifact on the
+same pinned app. The current controller completed with 7 baseline, 3 focused,
+and 10 final tests passing. The verifier checked 23 artifacts, and the terminal
+API reported `TESTS_ADDED="1"`, `ATTEMPTS="0"`, and an empty `PR_URL`. The
+result manifest resolved to the same verified patch digest as the original
+reviewed run. Evidence is retained under
+`results/tssc-producer-smoke-1796850973335/`. No model generation or hosted
+integration ran in this smoke.

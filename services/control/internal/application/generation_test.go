@@ -10,7 +10,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,6 +25,7 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/httpapi"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
@@ -39,13 +43,11 @@ type generationTestArtifact struct {
 }
 
 func (a generationTestArtifact) PatchContent() []byte {
-	var patch strings.Builder
+	var patch localworker.TestArtifact
 	for _, file := range a.Files {
-		patch.WriteString(file.Path)
-		patch.WriteByte('\n')
-		patch.WriteString(file.Content)
+		patch.Files = append(patch.Files, localworker.TestFile{Path: file.Path, Content: file.Content})
 	}
-	return []byte(patch.String())
+	return patch.PatchContent()
 }
 
 func decodeGenerationTestArtifact(raw []byte) (generationTestArtifact, error) {
@@ -387,6 +389,7 @@ func TestNonActionableAnalyzeStopsBeforePlanAfterReview(t *testing.T) {
 			if run.Status != testgenflow.StatusBlocked || run.GenerationOutcome != "inconclusive" || !strings.Contains(run.LastError, outcome) || !slices.Equal(h.model.phases(), []string{"analyze"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage}) {
 				t.Fatalf("wrong outcome or downstream dispatch: status=%s diagnostic=%q model=%v execution=%v", run.Status, run.LastError, h.model.phases(), h.worker.phases())
 			}
+			h.assertTSSCUnitOutput(t, run, "0", "blocked")
 		})
 	}
 }
@@ -431,7 +434,7 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || len(h.worker.executions) != 1 {
 		t.Fatalf("unreviewed code dispatched focused tests: %t %v", worked, err)
 	}
-	ids := []string{"test:generated/human-selected"}
+	ids := []string{"test:generated/first", "test:generated/second", "test:generated/third"}
 	approved := h.review(t, code, "approve", ids)
 	if len(approved.Reviews) != 3 || !slices.Equal(approved.Reviews[2].ExpectedTestIDs, ids) || approved.Reviews[2].ApprovedTestArtifactDigest == "" {
 		t.Fatalf("code review lacks independent retained inventory: %#v", approved.Reviews)
@@ -450,6 +453,64 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 		t.Fatalf("candidate, source, or execution bindings changed: worker=%#v", h.worker)
 	}
 	h.assertManifest(t, completed, 3, 1)
+	h.assertTSSCUnitOutput(t, completed, "1", "completed")
+	dir := t.TempDir()
+	baseline := map[string]string{"src/main/java/Service.java": "class Service {}\n", "tests/existing.test": "existing check\n"}
+	for name, content := range baseline {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	patch := h.get(t, completed.PatchDigest)
+	if artifact.Digest(patch) != completed.PatchDigest {
+		t.Fatal("emitted patch does not match its digest")
+	}
+	cmd := exec.CommandContext(t.Context(), "git", "apply", "-")
+	cmd.Dir, cmd.Stdin = dir, bytes.NewReader(patch)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("apply published patch: %v: %s", err, output)
+	}
+	baseline[generationFixturePath] = candidate.Files[0].Content
+	actual := make(map[string]string)
+	if err := filepath.WalkDir(dir, func(name string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, name)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(name)
+		actual[filepath.ToSlash(rel)] = string(raw)
+		return err
+	}); err != nil || !reflect.DeepEqual(actual, baseline) {
+		t.Fatalf("applied patch did not add exactly the approved file: %v, files=%v", err, actual)
+	}
+}
+
+func TestGenerationServiceDoesNotAdvertisePatchAfterFinalVerificationFailure(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.worker.failFinalVerification = true
+	h.create(t)
+	h.review(t, h.checkpoint(t, "plan"), "approve", nil)
+	h.review(t, h.checkpoint(t, "code"), "approve", []string{"test:generated/reviewed"})
+	for i := 0; i < 10 && h.run(t).Stage != testgenflow.StageFinalVerify; i++ {
+		h.drive(t)
+	}
+	provisional := h.run(t)
+	if provisional.Stage != testgenflow.StageFinalVerify || provisional.TestsAdded != 1 || provisional.PatchDigest == "" {
+		t.Fatalf("focused success did not retain the provisional candidate: %#v", provisional)
+	}
+	h.assertTSSCUnitOutput(t, provisional, "0", "running")
+	failed := h.terminal(t)
+	if failed.Status != testgenflow.StatusFailed || failed.PatchDigest != provisional.PatchDigest || !strings.Contains(failed.LastError, "synthetic final verification failure") {
+		t.Fatalf("expected final verification failure with retained candidate: %#v", failed)
+	}
+	h.assertTSSCUnitOutput(t, failed, "0", "failed")
 }
 
 func TestGenerationServiceRejectsWithoutGeneratingOrExecutingLaterStages(t *testing.T) {
@@ -467,6 +528,7 @@ func TestGenerationServiceRejectsWithoutGeneratingOrExecutingLaterStages(t *test
 			if rejected.Status != testgenflow.StatusRejected || rejected.TestsAdded != 0 || rejected.ResultArtifactRef != "" {
 				t.Fatalf("rejection became a passing result: %#v", rejected)
 			}
+			h.assertTSSCUnitOutput(t, rejected, "0", "rejected")
 			if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil || !slices.Equal(before, h.model.phases()) || len(h.worker.executions) != 1 || len(h.worker.materialized) != 0 {
 				t.Fatalf("rejected run dispatched work: %t %v model=%v execution=%v", worked, err, h.model.phases(), h.worker.phases())
 			}
@@ -1122,6 +1184,38 @@ func (h *generationServiceFixture) run(t *testing.T) testgenflow.Run {
 	}
 	return run
 }
+
+func (h *generationServiceFixture) assertTSSCUnitOutput(t *testing.T, run testgenflow.Run, files, status string) {
+	t.Helper()
+	response := h.request(http.MethodGet, "/test-generation-runs/"+run.RunID, nil)
+	var output struct {
+		Pipeline map[string]string `json:"pipeline_results"`
+		Task     map[string]string `json:"generation_task_results"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &output); response.Code != http.StatusOK || err != nil {
+		t.Fatalf("read TSSC-compatible API output: %d %v %s", response.Code, err, response.Body.String())
+	}
+	// The TSSC unit Pipeline uses the task result as a string, not the count of JUnit methods.
+	if output.Task["TESTS_ADDED"] != files || output.Pipeline["TESTS_ADDED"] != files ||
+		output.Pipeline["CHAINS-GIT_URL"] != run.Request.RepositoryURL || output.Pipeline["CHAINS-GIT_COMMIT"] != run.Request.Revision ||
+		output.Pipeline["RUN_REF"] != run.RunID || output.Pipeline["terminal_status"] != status {
+		t.Fatalf("TSSC-compatible result fields: pipeline=%v task=%v", output.Pipeline, output.Task)
+	}
+	if url, present := output.Pipeline["PR_URL"]; !present || url != "" {
+		t.Fatalf("patch-only PR_URL = %q (present=%t)", url, present)
+	}
+	if files == "0" {
+		if output.Pipeline["RESULT_ARTIFACT_REF"] != "" {
+			t.Fatalf("output exposes a publishable result before success: %v", output.Pipeline)
+		}
+		return
+	}
+	if output.Pipeline["EVIDENCE_REF"] == "" || output.Pipeline["EVIDENCE_REF"] != run.EvidenceRef ||
+		output.Pipeline["RESULT_ARTIFACT_REF"] == "" || output.Pipeline["RESULT_ARTIFACT_REF"] != run.ResultArtifactRef {
+		t.Fatalf("patch-only result lost its evidence or manifest reference: %v", output.Pipeline)
+	}
+}
+
 func (h *generationServiceFixture) drive(t *testing.T) {
 	t.Helper()
 	worked, err := h.service.DriveOnce(t.Context())
@@ -1581,6 +1675,7 @@ func generationPut(ctx context.Context, store artifact.Store, value any) (string
 type generationFakeExecution struct {
 	files                                    artifact.Store
 	readyCalls, sourceCalls, focusedFailures int
+	failFinalVerification                    bool
 	focusedFailureLog                        string
 	sourceRunIDs                             []string
 	sourceEvidence                           string
@@ -1629,6 +1724,9 @@ func (w *generationFakeExecution) RunExecution(ctx context.Context, work testgen
 		succeeded = false
 		w.focusedFailures--
 	}
+	if work.Phase == testgenflow.ExecutionPhaseFinalVerify && w.failFinalVerification {
+		succeeded = false
+	}
 	logText := "synthetic execution diagnostic for an explicit in-memory fixture\n"
 	if !succeeded && w.focusedFailureLog != "" {
 		logText = w.focusedFailureLog
@@ -1645,6 +1743,9 @@ func (w *generationFakeExecution) RunExecution(ctx context.Context, work testgen
 	diagnostic := ""
 	if !succeeded {
 		diagnostic = "synthetic focused failure with retained fake evidence"
+		if work.Phase == testgenflow.ExecutionPhaseFinalVerify {
+			diagnostic = "synthetic final verification failure with retained fake evidence"
+		}
 	}
 	return testgenflow.ExecutionResult{Succeeded: succeeded, EvidenceRef: ref, Diagnostic: diagnostic}, err
 }
