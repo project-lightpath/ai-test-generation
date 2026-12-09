@@ -2,6 +2,7 @@ package javajunit
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
 func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
@@ -28,11 +30,13 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	const ids = `,"test_ids":["example.AccountTest#zero","example.AccountTest#empty"]`
 	const targets = `,"target_symbols":["example.Account#balance"]`
 	const outcomes = `,"expected_outcomes":{"base":"fail","candidate":"pass"}`
+	const unconstrained = `,"expected_outcomes":{"base":"any","candidate":"pass"}`
 	mapped := scenario("zero balance", accountPath, ids+targets+outcomes)
 	codec := Adapter{}
 	for _, raw := range [][]byte{
 		plan(scenario("legacy", accountPath, "")),
 		plan(scenario("legacy", accountPath, `,"expected_outcomes":{"base":"any"}`)),
+		plan(scenario("not yet selected", accountPath, ids+targets+unconstrained)),
 		plan(mapped, scenario("alternate", alternatePath, `,"test_ids":["example.AccountTest#alternate"]`+targets+outcomes)),
 		plan(scenario("digits", accountPath, `,"test_ids":["example.Account2Test#test1"]`+targets+outcomes)),
 	} {
@@ -95,6 +99,40 @@ func TestPlanValidationPreservesJavaJUnitQualityMappings(t *testing.T) {
 	badDigest.Source.Files[0].Digest = artifact.Digest([]byte("different source"))
 	if _, err := codec.ValidatePhaseOutput(badDigest, plan(scenario("bad digest", accountPath, ""))); err == nil {
 		t.Fatal("plan accepted source context with a mismatched digest")
+	}
+}
+
+type retainedPlanOutput struct {
+	agentworker.RetainedPhaseOutput
+}
+
+func (p retainedPlanOutput) ReadPhaseOutput(context.Context, string) (agentworker.RetainedPhaseOutput, error) {
+	return p.RetainedPhaseOutput, nil
+}
+
+func TestReadApprovedPlanRequiresConcreteOutcomesOnlyForSelectedQualityMappings(t *testing.T) {
+	const mappedPath = "src/test/java/example/AccountTest.java"
+	const unmappedPath = "src/test/java/example/LegacyTest.java"
+	plan := retainedPlanOutput{agentworker.RetainedPhaseOutput{
+		Task: agentworker.Task{Phase: "plan", RunID: "run-1", Attempt: 1, ProfileDigest: "profile", PolicyDigest: "policy"},
+		Result: agentworker.Result{Output: json.RawMessage(`{"scenarios":[
+			{"test_path":"` + mappedPath + `","test_ids":["example.AccountTest#zero"],"target_symbols":["example.Account#balance"],"expected_outcomes":{"base":"any","candidate":"pass"}},
+			{"test_path":"` + unmappedPath + `","expected_outcomes":{"base":"any"}}
+		]}`)},
+	}}
+	work := testgenflow.WorkRequest{RunID: "run-1", Attempt: 1, Request: testgenflow.Request{
+		ProfileDigest: "profile", Generation: &testgenflow.GenerationRequest{PolicyDigest: "policy"},
+	}}
+	for _, paths := range [][]string{nil, {unmappedPath}, {mappedPath}} {
+		work.ChangedTestPaths = paths
+		decoded, err := (Adapter{}).ReadApprovedPlan(t.Context(), plan, "plan-ref", work)
+		if len(paths) > 0 && paths[0] == mappedPath {
+			if err == nil || !strings.Contains(err.Error(), "concrete pass or fail") {
+				t.Fatalf("selected mapping accepted any: %v", err)
+			}
+		} else if err != nil || len(decoded.Scenarios) != 2 || decoded.Scenarios[0].ExpectedOutcomes["base"] != "any" {
+			t.Fatalf("paths %v: unselected mapping was not preserved: %+v, %v", paths, decoded, err)
+		}
 	}
 }
 

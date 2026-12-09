@@ -7,19 +7,21 @@ on:
       - ".github/workflows/**"
       - "contracts/**"
       - "docs/**"
+      - "deploy/**"
       - "scripts/**"
-      - "src/**"
+      - "experiments/**"
       - "tests/**"
-      - "pyproject.toml"
+      - "requirements-contracts.txt"
   push:
     branches: [main]
     paths:
       - ".github/workflows/**"
       - "contracts/**"
+      - "deploy/**"
       - "scripts/**"
-      - "src/**"
+      - "experiments/**"
       - "tests/**"
-      - "pyproject.toml"
+      - "requirements-contracts.txt"
 
 permissions:
   contents: read
@@ -32,42 +34,21 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Install test dependencies
-        run: python -m pip install -e '.[test]'
+      - name: Install contract validation dependencies
+        run: python -m pip install -r requirements-contracts.txt
       - name: Validate schemas and fixtures
         run: python scripts/validate_contracts.py
-      - name: Verify installed wheel contract assets
-        run: |
-          python -m pip wheel . --wheel-dir "$RUNNER_TEMP/wheels"
-          python -m venv "$RUNNER_TEMP/atg-wheel"
-          "$RUNNER_TEMP/atg-wheel/bin/pip" install "$RUNNER_TEMP"/wheels/atg_reference-*.whl
-          cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/atg-wheel/bin/python" - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          from atg.domain.schema_validation import contract_asset_path, validate_contract_document
-          assert (contract_asset_path("v1") / "analysis.schema.json").is_file()
-          example = Path(os.environ["GITHUB_WORKSPACE"]) / "contracts/examples/execution-pair-view.json"
-          validate_contract_document(json.loads(example.read_text()), "execution-pair-view")
-          PY
-      - name: Run unit tests
+      - name: Test standalone smoke clients without the reference runtime
         env:
-          PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests/unit -p 'test_*.py' -v
+        run: |
+          python -m unittest discover -s tests/component -p 'test_*.py' -v
+          python -m unittest discover -s tests -p 'test_validate_local_quality.py' -v
       - name: Run contract tests
         env:
-          PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/contract -p 'test_*.py' -v
-      - name: Run component tests
-        env:
-          PYTHONPATH: src
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests/component -p 'test_*.py' -v
       - name: Run replay tests
         env:
-          PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover -s tests/replay -p 'test_*.py' -v

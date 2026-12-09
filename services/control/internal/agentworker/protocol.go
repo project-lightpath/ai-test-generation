@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 )
+
+var providerRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
 type Prior struct {
 	AnalysisRef          string          `json:"analysis_ref,omitempty"`
@@ -43,6 +47,19 @@ type Usage struct {
 	Requests     *int `json:"requests"`
 }
 
+type ProviderRequest struct {
+	StartedAt           time.Time `json:"started_at"`
+	ElapsedMS           *int32    `json:"elapsed_ms"`
+	RequestBytes        *int32    `json:"request_bytes"`
+	Outcome             string    `json:"outcome"`
+	HTTPStatus          *int      `json:"http_status,omitempty"`
+	RequestID           string    `json:"request_id,omitempty"`
+	RequestIDHeader     string    `json:"request_id_header,omitempty"`
+	ProviderErrorCode   string    `json:"provider_error_code,omitempty"`
+	RetryAfterSeconds   *int      `json:"retry_after_seconds,omitempty"`
+	ReturnedServiceTier string    `json:"returned_service_tier,omitempty"`
+}
+
 type CitationDiagnostic struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
@@ -68,6 +85,7 @@ type Result struct {
 	Status            string            `json:"status"`
 	Output            json.RawMessage   `json:"output"`
 	Usage             *Usage            `json:"usage"`
+	ProviderRequests  []ProviderRequest `json:"provider_requests,omitempty"`
 	Versions          map[string]string `json:"versions"`
 	Diagnostic        string            `json:"diagnostic"`
 	Retryable         bool              `json:"retryable"`
@@ -133,6 +151,36 @@ func validateResult(raw, taskRaw []byte, t Task, codec PhaseOutputCodec) (Result
 	}
 	if !slices.Contains([]string{"completed", "blocked", "inconclusive", "failed"}, r.Status) || r.Usage == nil || len(r.Versions) < 1 || len(r.Versions) > 16 || len(r.Diagnostic) > 2048 || r.Retryable && r.Status != "inconclusive" {
 		return r, fmt.Errorf("invalid generation result status/metadata")
+	}
+	if len(r.ProviderRequests) > t.Limits.MaxRequests {
+		return r, fmt.Errorf("provider observations exceed request budget")
+	}
+	for _, observation := range r.ProviderRequests {
+		_, offset := observation.StartedAt.Zone()
+		if observation.StartedAt.IsZero() || offset != 0 || observation.ElapsedMS == nil || *observation.ElapsedMS < 0 ||
+			observation.RequestBytes == nil || *observation.RequestBytes < 0 {
+			return r, fmt.Errorf("invalid provider observation metadata")
+		}
+		switch observation.Outcome {
+		case "http_response":
+			if observation.HTTPStatus == nil || *observation.HTTPStatus < 100 || *observation.HTTPStatus > 599 ||
+				(observation.RequestID != "" && !providerRequestID.MatchString(observation.RequestID)) {
+				return r, fmt.Errorf("invalid provider HTTP observation")
+			}
+			if (observation.RequestIDHeader != "" && (observation.RequestID == "" || !slices.Contains([]string{"x-request-id", "x-correlation-id", "traceparent", "x-amzn-requestid", "cf-ray"}, observation.RequestIDHeader))) ||
+				(observation.ProviderErrorCode != "" && (*observation.HTTPStatus < 400 || !slices.Contains([]string{"flex_unavailable", "rate_limit_exceeded", "insufficient_quota", "server_error", "service_unavailable", "gateway_timeout"}, observation.ProviderErrorCode))) ||
+				(observation.RetryAfterSeconds != nil && (*observation.RetryAfterSeconds < 0 || *observation.RetryAfterSeconds > 86400)) ||
+				(observation.ReturnedServiceTier != "" && !slices.Contains([]string{"auto", "default", "flex", "priority", "scale"}, observation.ReturnedServiceTier)) {
+				return r, fmt.Errorf("invalid provider response metadata")
+			}
+		case "no_response", "transport_timeout", "connect_error":
+			if observation.HTTPStatus != nil || observation.RequestID != "" || observation.RequestIDHeader != "" ||
+				observation.ProviderErrorCode != "" || observation.RetryAfterSeconds != nil || observation.ReturnedServiceTier != "" {
+				return r, fmt.Errorf("invalid provider transport observation")
+			}
+		default:
+			return r, fmt.Errorf("invalid provider observation outcome")
+		}
 	}
 	if len(r.DiagnosticDetails.InvalidCitations) > 32 || len(r.DiagnosticDetails.AvailableSourcePaths) > 128 {
 		return r, fmt.Errorf("invalid diagnostic detail bounds")

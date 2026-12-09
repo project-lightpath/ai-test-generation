@@ -1,0 +1,5 @@
+{
+  "scenario_label": "CVE-2022-40152",
+  "component": "com.fasterxml.woodstox:woodstox-core",
+  "purpose": "Dependency inventory and provenance only. The CVE label is supplemental context, not a VEX determination, an affected-version claim, or a request to reproduce the vulnerability."
+}

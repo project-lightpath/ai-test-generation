@@ -198,26 +198,108 @@ After separately permitted setup, model mode requires:
 - Optional `ATG_GENERATION_MAX_ATTEMPTS` (default 2, maximum 6) and
   `ATG_GENERATION_REVIEW_TTL` (default `1h`, range `1m` through `24h`).
 
-Create accepts `objective`, not caller-selected context, models, or commands.
+Create accepts `objective` and optional bounded JSON `context_input` as
+untrusted supplemental data. The operator-selected profile controls source
+discovery and pins the application; callers do not select repositories, source
+paths, models, or commands. VPE/VEX is not required, and a caller-supplied CVE
+reference is neither a policy decision nor evidence of applicability.
 Each phase has a durable identity and retained inputs/outputs. The run pauses as
-`waiting_review` after Plan and Code. Completed phases are reused after review
-or restart; review metadata cannot mutate their input hashes or become model
-context. No later phase/test is dispatched before its checkpoint approval.
+`waiting_review` after Analyze, Plan, and Code; `checkpoint.stage` distinguishes
+the phase. Completed phases are reused after review or restart; review metadata
+cannot mutate their input hashes or become model context. No later phase/test is
+dispatched before its checkpoint approval.
+
+### Local Canonical Admission
+
+To exercise stage-zero admission in model-generation mode, configure all of
+`ATG_LOCAL_ADMISSION_REQUESTER_ID`, `ATG_LOCAL_ADMISSION_TENANT_ID`, and
+`ATG_LOCAL_ADMISSION_AUTHORIZATION_REF`. These bind the single development bearer
+credential to an operator-configured service principal. They do not establish
+production authentication, individual human identity, or authorization across
+tenants. This opt-in replaces the objective-text submission path on that service
+instance; with the settings unset, the existing demo API is unchanged.
+
+Use the same authenticated `POST /test-generation-runs` and `Idempotency-Key`:
+
+```json
+{
+  "canonical_objective": {
+    "contract": "atg.objective",
+    "version": "1.0",
+    "objective_id": "demo-account-display",
+    "statement": "Verify ordinary account display formatting.",
+    "kind": "behavior",
+    "priority": "medium",
+    "acceptance": ["The account label follows the documented display format."],
+    "evidence_refs": []
+  },
+  "requested_capabilities": ["local-test-generation"]
+}
+```
+
+The server derives the `atg.request` from the submitted objective, optional
+`context_input`, pinned profile, and authenticated service principal; callers
+do not supply identity, repository, or policy claims. `run.admission` retains
+the request, objective, admission result, and a terminal record on denial.
+The result digest binds the exact retained request JSON. The operational
+idempotency digest also binds runtime options. An unsupported capability
+records `blocked` at revision one rather than scheduling work; check the run
+and admission status even on HTTP `201`. Same-key replay returns the existing
+run and its original admission record. No VPE/VEX policy is evaluated.
+
+`GET /readiness` reports the current platform checks as `atg.platform_readiness`.
+Unlike `/health/ready`, its HTTP `200` means evaluation succeeded, not that
+the platform is ready. Inspect the document's `status` and `checks`. New
+canonical admissions retain their own observation in `run.admission.readiness`.
+A required failure or degradation affecting a requested capability blocks
+dispatch. Exact replay returns the original decision without probing again;
+after fixing a failed prerequisite, use a new idempotency key to try again.
+If the run store itself is unavailable, the API returns `503` rather than
+claiming that a blocked run was recorded. Readiness does not call the model.
+
+This slice covers local capability and readiness checks and a bounded objective subset (no
+pre-existing evidence references). It does not admit arbitrary `atg.request`
+documents or replace production identity, policy, or capability adapters.
+
+### Reviews and Artifacts
+
+The staged path includes a distinct `analysis` review checkpoint between Analyze
+and Plan, bound to the retained immutable worker stage-result artifact. Plan
+feedback can return to Plan while the run remains in generation; returns to
+other phases and feedback after execution begins remain unimplemented. These
+transitions belong in this same run lifecycle, not standalone `/analyses` or
+`/plans` services. The internal projection still uses generic `waiting_review`;
+full `atg.run_state` status and execution/quality checkpoint integration remain
+separate conformance work. Stage artifacts are currently
+`generation-stage-result` documents, not normalized canonical
+`atg.analysis`/`atg.plan` records; source/objective mapping must be resolved
+before claiming full contract parity.
 
 `POST /test-generation-runs/{runID}/reviews` accepts
-`expected_revision`, `decision_id`, `checkpoint_id`, `stage`, `artifact_ref`,
-`action` (`approve`/`reject`), and nonempty `rationale`. Code approval additionally
-requires independently supplied `expected_test_ids`. The handler retains the
-checked test artifact from the reviewed result; model-suggested IDs never become
-execution authority automatically. Decisions are payload-bound and replayable;
-expired/stale/cross-policy/wrong-artifact decisions conflict. Expired checkpoints
-can be cancelled, not silently approved.
+`expected_revision`, `checkpoint_id`, `stage` (`analysis`, `plan`, or `code`),
+`artifact_ref`, and a stage-appropriate decision. `approve`/`reject` require a
+`decision_id` and rationale; Code approval also requires independently supplied
+`expected_test_ids`. `return_to_plan` instead requires a feedback ID, Plan
+revision, and reason. Its request body limit is 256 KiB. It is accepted only for
+the exact current approved Plan and checkpoint. It appends feedback to the run
+journal, supersedes pending Code review, and creates a new Plan operation and
+checkpoint; old artifacts and decisions remain immutable. The successor Plan
+must be approved before Code can run again. Decisions are payload-bound and
+replayable; expired/stale/cross-policy/wrong-artifact decisions conflict.
+Expired checkpoints can be cancelled, not silently approved.
 
 Rejection and explicit model `blocked`/`inconclusive` outcomes stop later work.
-Repair attempts have fresh phase keys/reviews and bounded prior-candidate and
-verified failure-log context. Go alone authorizes retries. Cancellation and final
-cleanup reconcile both worker roles; a missing ambiguous job cannot trigger a
-replacement model call. Historical failed observations remain retained.
+When focused execution records a failure and the attempt budget allows it, Go
+can start a fresh Analyze, Plan, and Code attempt with new phase keys and reviews.
+Repair uses the retained prior candidate and bounded failure feedback, including
+command-log excerpts from both subjects in a differential run when available.
+Oversized optional logs are omitted. The original failure stays in the run
+history and the verifier checks it separately from the accepted attempt.
+
+This is distinct from a bounded retry within a generation phase. Go alone
+authorizes new generation attempts; `outcome_unknown` does not authorize repair.
+Cancellation and final cleanup reconcile both worker roles without starting
+replacement work based on a missing or ambiguous observation.
 
 Pydantic AI 2.68.0 is installed from the Python 3.12 hash lock in the local
 generation image. SDK imports, network-disabled mock requests, `pip check`, and

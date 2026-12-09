@@ -27,8 +27,6 @@ once the upstream ownership and format are confirmed.
 
 - `contracts/`: canonical versioned JSON Schemas, fixtures, compatibility data,
   and development override profiles.
-- `src/atg/`: Python reference implementation, ports, adapters, and development
-  components; not an implicit selection of the production runtime.
 - `services/<component>/`: reserved for production runtime modules with explicit
   interfaces and independent dependency manifests, builds, and tests.
 - `workers/<profile>/`: reserved for workload images and execution profiles;
@@ -39,7 +37,8 @@ once the upstream ownership and format are confirmed.
 - `deploy/`: development-hosted test-generation integration guidance.
 - `docs/`: architecture and lifecycle decisions.
 
-Keep the reference and production components in this repository for now. The
+Keep production components in this repository for now. The Python controller
+reference is archived in `ai-test-generation-research` at `be9d866`. The
 `services/` and `workers/` paths are component conventions; add modules only with
 concrete implementation work. Existing control/generation modules and workload
 recipes keep their own build and interface boundaries. Follow
@@ -49,7 +48,7 @@ and dependency artifacts, clean-component builds, and no private sibling imports
 or database coupling. A later repository move must not change public contract
 identities or create multiple lifecycle authorities.
 
-The reference implementation is Python. ATG runtime languages remain open;
+The controller is Go and the generation worker is Python. ATG runtime languages remain open;
 Go, Java/Quarkus, or Python may be selected based on service, platform, and
 integration requirements for each component. A runtime change or service split must
 preserve the observable contract, revision, replay, checkpoint, and error
@@ -64,18 +63,18 @@ model generation, and canonical quality validation. A pass in one lane is not
 evidence for another. Do not substitute fixture/artifact-input execution for a
 requested live-model differential test.
 
-For the Python reference and shared contracts, install the test extras and run:
+For shared contracts and standalone verification clients, run:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'
+.venv/bin/pip install -r requirements-contracts.txt
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python scripts/validate_contracts.py
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 Pull requests run the same checks through
 `.github/workflows/atg-contracts-and-components.yml`.
-These commands validate the Python reference and shared contracts, not the Go
+These commands validate shared contracts and repository tooling, not the Go
 control service or generation-worker SDK. From the repository root, model-free
 Go checks use `make -C services/control check race` (unset database/OCI test
 variables when those lanes are not intended). PostgreSQL integration requires
@@ -95,9 +94,40 @@ policy/image bindings, and database state before cleanup; remove credentials
 separately. Do not invent operator approvals, relabel a fallback model's run, or
 claim a canonical quality pass from differential execution alone.
 
+### Investigating Local Runs
+
+- Locate the bundle using the terminal's `Results:` path or search `run.json`
+  and `summary.json` under Git-ignored `results/<scenario>/` for the exact
+  run ID. The wrapper uses start-epoch milliseconds for directory names;
+  older and manually retained bundles may use the run ID instead. Start with
+  `run.json` if there is no success summary.
+- For generated test source, follow `result_artifact_ref` to the final manifest
+  and read its `patch_digest` or `test_artifact_digest`. For a run that did not
+  finalize, look for the retained Code operation and follow its `artifact_ref`
+  and then `result_ref` for the proposed output, if available. Distinguish
+  proposed code from approved or executed code. Local patch-only runs do not
+  write the generated test into the target checkout.
+- For a failure, read `run.json` for the terminal state, stage, revision, and
+  `last_error`, then check `operations.json` for the phase and diagnostic.
+  An operation marked `completed` may have returned a failed result: check
+  `result.status` or `result.Succeeded`. Preserve `outcome_unknown` when the
+  evidence cannot establish what the worker did; do not rerun to answer a
+  question about an existing run.
+- For logs, start with `verifier.log` and `controller.log` when present.
+  Check `worker-diagnostics.json` for failure snapshots and
+  `postgres-startup.log` for disposable database startup failures. Follow
+  operation evidence references for worker command logs and test reports;
+  raw container logs are not collected by default. A `sha256:<hex>` reference
+  maps to `artifacts/sha256/<first-two-hex>/<remaining-hex>` within the bundle.
+  Cite the run ID and evidence paths, note missing evidence, and avoid
+  exposing credentials or unreviewed provider payloads.
+
+See the [evidence retention runbook](deploy/development-harness/README.md#evidence-retention-and-troubleshooting)
+for collection and cleanup.
+
 Every new buildable component must add its native build,
 test, packaging, and CI checks; shared-contract changes must exercise affected
-consumers. Do not require unrelated toolchains to build the reference.
+consumers. Do not require unrelated toolchains for standalone contract checks.
 Commits to `main` publish the current schemas through
 `.github/workflows/publish-schemas.yml`.
 

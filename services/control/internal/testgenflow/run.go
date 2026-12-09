@@ -1,6 +1,7 @@
 package testgenflow
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -95,8 +97,10 @@ const (
 	EventGenerationStarted             EventType = "generation_started"
 	EventGenerationCompleted           EventType = "generation_completed"
 	EventGenerationCheckpointRequested EventType = "generation_checkpoint_requested"
+	EventGenerationCheckpointExpired   EventType = "generation_checkpoint_expired"
 	EventGenerationRecovered           EventType = "generation_recovered"
 	EventGenerationReviewDecided       EventType = "generation_review_decided"
+	EventGenerationPlanFeedback        EventType = "generation_plan_feedback"
 	EventGenerationStopped             EventType = "generation_stopped"
 	EventArtifactInputCompleted        EventType = "artifact_input_completed"
 	EventFocusedTestCompleted          EventType = "focused_test_completed"
@@ -123,6 +127,7 @@ type Request struct {
 	InputArtifactDigest string             `json:"input_artifact_digest,omitempty"`
 	CompletionMode      string             `json:"completion_mode,omitempty"`
 	Generation          *GenerationRequest `json:"generation,omitempty"`
+	Admission           *AdmissionBinding  `json:"admission,omitempty"`
 }
 
 type GenerationAttempt struct {
@@ -146,55 +151,74 @@ type Candidate struct {
 }
 
 type Run struct {
-	RunID              string                `json:"run_id"`
-	IdempotencyKey     string                `json:"idempotency_key"`
-	RequestDigest      string                `json:"request_digest"`
-	Request            Request               `json:"request"`
-	Status             Status                `json:"status"`
-	Stage              Stage                 `json:"stage"`
-	Revision           int64                 `json:"revision"`
-	MaxAttempts        int                   `json:"max_attempts"`
-	ResolvedCommit     string                `json:"resolved_commit,omitempty"`
-	Attempts           []GenerationAttempt   `json:"generation_attempts"`
-	TestsAdded         int                   `json:"tests_added"`
-	ChangedTestPaths   []string              `json:"changed_test_paths"`
-	PatchDigest        string                `json:"patch_digest,omitempty"`
-	Candidate          *Candidate            `json:"candidate,omitempty"`
-	TestArtifactDigest string                `json:"test_artifact_digest,omitempty"`
-	ResultArtifactRef  string                `json:"result_artifact_ref,omitempty"`
-	PRURL              string                `json:"pr_url"`
-	EvidenceRef        string                `json:"evidence_ref,omitempty"`
-	LastError          string                `json:"last_error,omitempty"`
-	CreatedAt          time.Time             `json:"created_at"`
-	UpdatedAt          time.Time             `json:"updated_at"`
-	CancelRequestedAt  *time.Time            `json:"cancel_requested_at,omitempty"`
-	Checkpoint         *GenerationCheckpoint `json:"checkpoint,omitempty"`
-	Reviews            []GenerationReview    `json:"reviews,omitempty"`
-	GenerationOutcome  string                `json:"generation_outcome,omitempty"`
+	RunID                   string                   `json:"run_id"`
+	IdempotencyKey          string                   `json:"idempotency_key"`
+	RequestDigest           string                   `json:"request_digest"`
+	Request                 Request                  `json:"request"`
+	Status                  Status                   `json:"status"`
+	Stage                   Stage                    `json:"stage"`
+	Revision                int64                    `json:"revision"`
+	MaxAttempts             int                      `json:"max_attempts"`
+	ResolvedCommit          string                   `json:"resolved_commit,omitempty"`
+	Attempts                []GenerationAttempt      `json:"generation_attempts"`
+	TestsAdded              int                      `json:"tests_added"`
+	ChangedTestPaths        []string                 `json:"changed_test_paths"`
+	PatchDigest             string                   `json:"patch_digest,omitempty"`
+	Candidate               *Candidate               `json:"candidate,omitempty"`
+	TestArtifactDigest      string                   `json:"test_artifact_digest,omitempty"`
+	ResultArtifactRef       string                   `json:"result_artifact_ref,omitempty"`
+	PRURL                   string                   `json:"pr_url"`
+	EvidenceRef             string                   `json:"evidence_ref,omitempty"`
+	LastError               string                   `json:"last_error,omitempty"`
+	CreatedAt               time.Time                `json:"created_at"`
+	UpdatedAt               time.Time                `json:"updated_at"`
+	CancelRequestedAt       *time.Time               `json:"cancel_requested_at,omitempty"`
+	Checkpoint              *GenerationCheckpoint    `json:"checkpoint,omitempty"`
+	PlanRevision            int64                    `json:"plan_revision,omitempty"`
+	PlanArtifactRef         string                   `json:"plan_artifact_ref,omitempty"`
+	ExpiredCheckpointIDs    []string                 `json:"expired_checkpoint_ids,omitempty"`
+	SupersededCheckpointIDs []string                 `json:"superseded_checkpoint_ids,omitempty"`
+	Reviews                 []GenerationReview       `json:"reviews,omitempty"`
+	PlanFeedback            []GenerationPlanFeedback `json:"plan_feedback,omitempty"`
+	GenerationOutcome       string                   `json:"generation_outcome,omitempty"`
+	Admission               json.RawMessage          `json:"admission,omitempty"`
 }
 
 type Event struct {
-	ID                   string                `json:"event_id"`
-	ExpectedRevision     int64                 `json:"expected_revision"`
-	Type                 EventType             `json:"event_type"`
-	OccurredAt           time.Time             `json:"occurred_at"`
-	ResolvedCommit       string                `json:"resolved_commit,omitempty"`
-	Succeeded            bool                  `json:"succeeded,omitempty"`
-	ChangedTestPaths     []string              `json:"changed_test_paths,omitempty"`
-	PatchDigest          string                `json:"patch_digest,omitempty"`
-	TestArtifactDigest   string                `json:"test_artifact_digest,omitempty"`
-	ResultArtifactRef    string                `json:"result_artifact_ref,omitempty"`
-	Diagnostic           string                `json:"diagnostic,omitempty"`
-	PRURL                string                `json:"pr_url,omitempty"`
-	EvidenceRef          string                `json:"evidence_ref,omitempty"`
-	TerminationConfirmed bool                  `json:"termination_confirmed,omitempty"`
-	Checkpoint           *GenerationCheckpoint `json:"checkpoint,omitempty"`
-	Recovery             *GenerationRecovery   `json:"recovery,omitempty"`
-	Review               *GenerationReview     `json:"review,omitempty"`
-	Outcome              string                `json:"outcome,omitempty"`
+	ID                   string                  `json:"event_id"`
+	ExpectedRevision     int64                   `json:"expected_revision"`
+	Type                 EventType               `json:"event_type"`
+	OccurredAt           time.Time               `json:"occurred_at"`
+	ResolvedCommit       string                  `json:"resolved_commit,omitempty"`
+	Succeeded            bool                    `json:"succeeded,omitempty"`
+	ChangedTestPaths     []string                `json:"changed_test_paths,omitempty"`
+	PatchDigest          string                  `json:"patch_digest,omitempty"`
+	TestArtifactDigest   string                  `json:"test_artifact_digest,omitempty"`
+	ResultArtifactRef    string                  `json:"result_artifact_ref,omitempty"`
+	Diagnostic           string                  `json:"diagnostic,omitempty"`
+	PRURL                string                  `json:"pr_url,omitempty"`
+	EvidenceRef          string                  `json:"evidence_ref,omitempty"`
+	TerminationConfirmed bool                    `json:"termination_confirmed,omitempty"`
+	Checkpoint           *GenerationCheckpoint   `json:"checkpoint,omitempty"`
+	CheckpointID         string                  `json:"checkpoint_id,omitempty"`
+	Recovery             *GenerationRecovery     `json:"recovery,omitempty"`
+	Review               *GenerationReview       `json:"review,omitempty"`
+	PlanFeedback         *GenerationPlanFeedback `json:"plan_feedback,omitempty"`
+	Outcome              string                  `json:"outcome,omitempty"`
 }
 
 func NewRun(runID, idempotencyKey string, request Request, maxAttempts int, now time.Time) (Run, error) {
+	run, err := newRunSeed(runID, idempotencyKey, request, maxAttempts, now)
+	if err != nil {
+		return Run{}, err
+	}
+	if err := run.Validate(); err != nil {
+		return Run{}, err
+	}
+	return run, nil
+}
+
+func newRunSeed(runID, idempotencyKey string, request Request, maxAttempts int, now time.Time) (Run, error) {
 	request.Revision = strings.ToLower(request.Revision)
 	if err := request.Validate(); err != nil {
 		return Run{}, err
@@ -228,11 +252,16 @@ func NewRun(runID, idempotencyKey string, request Request, maxAttempts int, now 
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
-	run = cloneRun(run)
-	if err := run.Validate(); err != nil {
-		return Run{}, err
+	if request.Admission != nil && request.Admission.blocked() {
+		run.Status, run.LastError = StatusBlocked, request.Admission.blockedReason()
 	}
-	return run, nil
+	if request.Admission != nil {
+		run.Admission, err = run.encodeAdmissionDocuments()
+		if err != nil {
+			return Run{}, fmt.Errorf("%w: encode admission documents: %v", ErrInvalidRequest, err)
+		}
+	}
+	return cloneRun(run), nil
 }
 
 func (r Request) Validate() error {
@@ -273,6 +302,12 @@ func (r Request) Validate() error {
 		}
 	} else if r.Generation != nil {
 		return fmt.Errorf("%w: generation input requires explicit model generation mode", ErrInvalidRequest)
+	}
+	if r.Admission != nil {
+		if !contractIDPattern.MatchString(r.ProfileID) {
+			return fmt.Errorf("%w: invalid admission profile identity", ErrInvalidRequest)
+		}
+		return r.Admission.validate(r)
 	}
 	return nil
 }
@@ -382,7 +417,7 @@ func (r Run) Apply(event Event) (Run, error) {
 		attempt.PatchDigest = strings.ToLower(event.PatchDigest)
 		attempt.TestArtifactDigest = strings.ToLower(event.TestArtifactDigest)
 		next.Stage = StageFocusedTest
-	case EventGenerationCheckpointRequested, EventGenerationRecovered, EventGenerationReviewDecided, EventGenerationStopped:
+	case EventGenerationCheckpointRequested, EventGenerationCheckpointExpired, EventGenerationRecovered, EventGenerationReviewDecided, EventGenerationPlanFeedback, EventGenerationStopped:
 		if err := next.applyGenerationEvent(r, event); err != nil {
 			return Run{}, err
 		}
@@ -572,6 +607,24 @@ func (r Run) Validate() error {
 	if r.CreatedAt.IsZero() || r.UpdatedAt.Before(r.CreatedAt) || r.Attempts == nil || r.ChangedTestPaths == nil {
 		return fmt.Errorf("%w: timestamps and collections are invalid", ErrInvalidRun)
 	}
+	if r.Request.Admission != nil {
+		if !contractIDPattern.MatchString("admission-" + r.RunID) {
+			return fmt.Errorf("%w: canonical admission ID is invalid", ErrInvalidRun)
+		}
+		expected, err := r.encodeAdmissionDocuments()
+		if err != nil || !bytes.Equal(expected, r.Admission) {
+			return fmt.Errorf("%w: canonical admission record differs from its inputs", ErrInvalidRun)
+		}
+		if r.Request.Admission.blocked() {
+			seed, err := newRunSeed(r.RunID, r.IdempotencyKey, r.Request, r.MaxAttempts, r.CreatedAt)
+			if err != nil || !reflect.DeepEqual(seed, r) {
+				return fmt.Errorf("%w: blocked admission cannot dispatch or attach evidence", ErrInvalidRun)
+			}
+			return nil
+		}
+	} else if len(r.Admission) != 0 {
+		return fmt.Errorf("%w: admission record lacks a request binding", ErrInvalidRun)
+	}
 	if r.ResolvedCommit != "" && (!commitPattern.MatchString(r.ResolvedCommit) || !strings.EqualFold(r.ResolvedCommit, r.Request.Revision)) {
 		return fmt.Errorf("%w: resolved commit differs from immutable request revision", ErrInvalidRun)
 	}
@@ -712,16 +765,33 @@ func (r Run) Validate() error {
 func (r Run) AttemptCount() int { return len(r.Attempts) }
 
 func cloneRun(r Run) Run {
+	r.Admission = slices.Clone(r.Admission)
 	if r.Request.Generation != nil {
 		generation := *r.Request.Generation
 		generation.ContextPaths = slices.Clone(generation.ContextPaths)
+		generation.ContextInput = slices.Clone(generation.ContextInput)
 		r.Request.Generation = &generation
+	}
+	if r.Request.Admission != nil {
+		admission := *r.Request.Admission
+		admission.Objective.Acceptance = slices.Clone(admission.Objective.Acceptance)
+		admission.Objective.EvidenceRefs = slices.Clone(admission.Objective.EvidenceRefs)
+		admission.Capabilities = slices.Clone(admission.Capabilities)
+		if admission.Readiness != nil {
+			readiness := *admission.Readiness
+			readiness.Checks = slices.Clone(readiness.Checks)
+			admission.Readiness = &readiness
+		}
+		r.Request.Admission = &admission
 	}
 	if r.Checkpoint != nil {
 		checkpoint := *r.Checkpoint
 		r.Checkpoint = &checkpoint
 	}
+	r.ExpiredCheckpointIDs = slices.Clone(r.ExpiredCheckpointIDs)
+	r.SupersededCheckpointIDs = slices.Clone(r.SupersededCheckpointIDs)
 	r.Reviews = slices.Clone(r.Reviews)
+	r.PlanFeedback = slices.Clone(r.PlanFeedback)
 	for i := range r.Reviews {
 		r.Reviews[i].ExpectedTestIDs = slices.Clone(r.Reviews[i].ExpectedTestIDs)
 	}
@@ -910,6 +980,12 @@ func digest(value []byte) string {
 }
 
 func requestDigest(request Request, maxAttempts int) (string, error) {
+	if request.Admission != nil && request.Admission.Readiness != nil {
+		// An observation belongs to the decision, not the caller's replay identity.
+		binding := *request.Admission
+		binding.Readiness = nil
+		request.Admission = &binding
+	}
 	data, err := json.Marshal(struct {
 		Request     Request `json:"request"`
 		MaxAttempts int     `json:"max_attempts"`

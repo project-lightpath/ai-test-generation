@@ -346,6 +346,13 @@ func (r *memoryTestGenerationRepository) CreateRun(_ context.Context, run testge
 	return cloneTestGenerationRun(run), true, nil
 }
 
+func (r *memoryTestGenerationRepository) GetRunByIdempotencyKey(ctx context.Context, key string) (testgenflow.Run, error) {
+	r.mu.Lock()
+	runID := r.keys[key]
+	r.mu.Unlock()
+	return r.GetRun(ctx, runID)
+}
+
 func (r *memoryTestGenerationRepository) GetRun(_ context.Context, runID string) (testgenflow.Run, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

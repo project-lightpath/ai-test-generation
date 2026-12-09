@@ -135,7 +135,16 @@ func (c *Coordinator) Advance(ctx context.Context, runID string) (Run, error) {
 	if err := run.Validate(); err != nil {
 		return Run{}, err
 	}
-	if run.Status == StatusCompleted || run.Status == StatusFailed || run.Status == StatusCancelled || run.Status == StatusOutcomeUnknown || run.Status == StatusRejected || run.Status == StatusBlocked || run.Status == StatusWaitingReview {
+	if run.Status == StatusWaitingReview {
+		if run.Checkpoint == nil {
+			return Run{}, fmt.Errorf("%w: waiting review has no checkpoint", ErrInvalidRun)
+		}
+		if !c.Now().Before(run.Checkpoint.ExpiresAt) {
+			return c.record(ctx, run, Event{Type: EventGenerationCheckpointExpired, CheckpointID: run.Checkpoint.ID}, true)
+		}
+		return run, nil
+	}
+	if run.Status == StatusCompleted || run.Status == StatusFailed || run.Status == StatusCancelled || run.Status == StatusOutcomeUnknown || run.Status == StatusRejected || run.Status == StatusBlocked {
 		return run, nil
 	}
 	if run.Status == StatusCancelRequested {
@@ -353,6 +362,9 @@ func (c *Coordinator) record(ctx context.Context, run Run, event Event, workerRe
 	event.ID = eventID
 	event.ExpectedRevision = run.Revision
 	event.OccurredAt = c.Now().UTC().Truncate(time.Microsecond)
+	if event.Type == EventGenerationCheckpointExpired && run.Checkpoint != nil && event.OccurredAt.Before(run.Checkpoint.ExpiresAt) {
+		event.OccurredAt = run.Checkpoint.ExpiresAt
+	}
 	if event.OccurredAt.Before(run.UpdatedAt) {
 		event.OccurredAt = run.UpdatedAt
 	}

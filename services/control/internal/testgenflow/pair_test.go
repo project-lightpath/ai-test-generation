@@ -68,6 +68,84 @@ func TestDifferentialOracleMismatchFailsNonDiscriminatingPair(t *testing.T) {
 	}
 }
 
+func TestDifferentialOracleChecksExactAssertionFailures(t *testing.T) {
+	store, err := artifact.NewFileStore(t.TempDir(), maxOracleArtifactBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const regression, supporting = "example.RegressionTest#checksValue", "example.SupportingTest#checksFormat"
+	const plan = `{"output":{"scenarios":[
+		{"test_path":"regression.java","test_ids":["example.RegressionTest#checksValue"],"expected_outcomes":{"base":"fail","candidate":"pass"}},
+		{"test_path":"supporting.java","test_ids":["example.SupportingTest#checksFormat"],"expected_outcomes":{"base":"pass","candidate":"pass"}},
+		{"test_path":"unimplemented.java","test_ids":["example.OtherTest#checksInput"],"expected_outcomes":{"base":"any","candidate":"pass"}},
+		{"test_path":"unmapped.java","expected_outcomes":{"base":"fail","candidate":"pass"}}
+	]}}`
+	stageRef := putPairArtifact(t, store, mustPairJSON(t, map[string]string{"result_ref": putPairArtifact(t, store, []byte(plan))}))
+	ids := []string{regression, supporting}
+	profile, tests := digest([]byte("profile")), digest([]byte("tests"))
+	run := Run{RunID: "run-1", Request: Request{ProfileDigest: profile}, ChangedTestPaths: []string{"regression.java", "supporting.java"}, Reviews: []GenerationReview{
+		{Stage: "plan", Action: "approve", Attempt: 1, ArtifactRef: stageRef},
+		{Stage: "code", Action: "approve", Attempt: 1, ExpectedTestIDs: ids},
+	}}
+	work := ExecutionRequest{WorkRequest: WorkRequest{Attempt: 1, TestArtifactDigest: tests}, Phase: ExecutionPhaseFocusedTests}
+	for _, tc := range []struct {
+		name               string
+		failed, assertions []string
+		baseExit           any
+		candidateExit      int
+		wantDiagnostic     string
+	}{
+		{"expected regression fails", []string{regression}, []string{regression}, 1, 0, ""},
+		{"nonzero exit need not be one", []string{regression}, []string{regression}, 2, 0, ""},
+		{"wrong test fails", []string{supporting}, []string{supporting}, 1, 0, "per-test assertion outcomes"},
+		{"runtime error is not an assertion failure", []string{regression}, nil, 1, 0, "per-test assertion outcomes"},
+		{"zero exit with failed tests", []string{regression}, []string{regression}, 0, 0, "worker exit does not match"},
+		{"nonzero exit without failed tests", []string{regression}, []string{regression}, 1, 2, "worker exit does not match"},
+		{"missing exit", []string{regression}, []string{regression}, nil, 0, "worker exit does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pair := PairEvidence{RunID: run.RunID, Phase: "focused_tests", ProfileDigest: profile, TestArtifactDigest: tests, Succeeded: true}
+			for _, role := range []string{"base", "candidate"} {
+				subject := SubjectOutcome{Subject: role, Commit: digest([]byte(role)), Succeeded: role == "candidate"}
+				summary := map[string]any{"evidence_complete": true, "executed_test_ids": ids}
+				if role == "base" {
+					summary["failed_test_ids"], summary["assertion_failed_test_ids"] = tc.failed, tc.assertions
+				}
+				receipt := map[string]any{
+					"subject": role, "source_commit": subject.Commit, "phase": pair.Phase, "profile_digest": profile,
+					"test_artifact_digest": tests, "succeeded": subject.Succeeded, "summary": summary,
+				}
+				if role == "candidate" {
+					receipt["exit_code"] = tc.candidateExit
+				} else if tc.baseExit != nil {
+					receipt["exit_code"] = tc.baseExit
+				}
+				subject.EvidenceRef = putPairArtifact(t, store, mustPairJSON(t, receipt))
+				pair.Subjects = append(pair.Subjects, subject)
+			}
+			result := ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, mustPairJSON(t, pair))}
+			diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, result)
+			if err != nil || mismatch != (tc.wantDiagnostic != "") || !strings.Contains(diagnostic, tc.wantDiagnostic) {
+				t.Fatalf("mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
+			}
+		})
+	}
+	result := passingPairResult(t, store, run.RunID, profile, tests)
+	run.ChangedTestPaths = []string{"supporting.java", "unmapped.java"}
+	if diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, result); err != nil || !mismatch || !strings.Contains(diagnostic, "mixes subject-level and per-test") {
+		t.Fatalf("mixed selected Plan was not rejected: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
+	}
+	run.ChangedTestPaths = []string{"unimplemented.java"}
+	if diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, result); err != nil || !mismatch || !strings.Contains(diagnostic, "concrete pass or fail") {
+		t.Fatalf("selected mapped any did not fail differential Plan validation: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
+	}
+	single := ExecutionResult{Succeeded: true, EvidenceRef: putPairArtifact(t, store, []byte(`{"subject":"base","phase":"focused_tests"}`))}
+	if diagnostic, mismatch, err := DifferentialOracleMismatch(t.Context(), store, run, work, single); err != nil || mismatch || diagnostic != "" {
+		t.Fatalf("single-subject run was checked against a differential oracle: mismatch=%t diagnostic=%q err=%v", mismatch, diagnostic, err)
+	}
+}
+
 func TestDifferentialOracleFailsClosedOnUnusableEvidence(t *testing.T) {
 	store, err := artifact.NewFileStore(t.TempDir(), maxOracleArtifactBytes)
 	if err != nil {
@@ -161,8 +239,9 @@ func TestCoordinatorFailsNonDiscriminatingFocusedPairAgainstDeclaredOracle(t *te
 	planOut := fmt.Sprintf(`{"output":{"scenarios":[{"test_path":%q,"expected_outcomes":{"base":"fail","candidate":"pass"}}]}}`, testPath)
 	planRef := putPairArtifact(t, store, []byte(planOut))
 	stageRef := putPairArtifact(t, store, []byte(`{"result_ref":"`+planRef+`"}`))
-	for _, stage := range []string{"plan", "code"} {
-		checkpoint := &GenerationCheckpoint{ID: GenerationCheckpointID(run.RunID, run.RequestDigest, 1, stage, stageRef), Stage: stage, ArtifactRef: stageRef, Attempt: 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+	for _, stage := range []string{"analysis", "plan", "code"} {
+		checkpoint := &GenerationCheckpoint{Stage: stage, ArtifactRef: stageRef, Attempt: 1, IssuedRevision: run.Revision + 1, ExpiresAt: run.UpdatedAt.Add(time.Hour)}
+		checkpoint.ID = GenerationCheckpointID(run.RunID, run.RequestDigest, 1, stage, stageRef, checkpoint.IssuedRevision)
 		run = apply(t, run, Event{Type: EventGenerationCheckpointRequested, Checkpoint: checkpoint}, run.UpdatedAt.Add(time.Second))
 		review := modelReview(run, "approve")
 		run = apply(t, run, Event{Type: EventGenerationReviewDecided, Review: &review}, review.DecidedAt)

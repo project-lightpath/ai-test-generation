@@ -35,7 +35,7 @@ reviews:
         validity, references, required fields, discriminators, explicit failure
         outcomes, and compatibility. Validate examples and cross-document
         integrity where the change affects them.
-    - path: "src/atg/**/*.py"
+    - path: "scripts/**/*.py"
       instructions: |
         Check changed code and directly affected call paths for input validation,
         state/revision/idempotency semantics, persistence/replay correctness,

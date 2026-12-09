@@ -38,10 +38,12 @@ type TestGenerationConfig struct {
 	ReviewerRole           string
 	ReviewAuthorizationRef string
 	ReviewGateMode         string
+	AdmissionPrincipal     testgenflow.AdmissionPrincipal
 	Now                    func() time.Time
 }
 
 type TestGenerationAPI struct {
+	PlatformReadiness    func(context.Context) (testgenflow.PlatformReadiness, error)
 	ProjectQualityPair   func(context.Context, testgenflow.Run) (execution.PairRecord, error)
 	Authenticator        Authenticator
 	Authorizer           Authorizer
@@ -57,13 +59,16 @@ type TestGenerationAPI struct {
 }
 
 type StartTestGenerationRequest struct {
-	BaseBranch          string          `json:"base_branch,omitempty"`
-	IssueIID            string          `json:"issue_iid,omitempty"`
-	Subdirectory        string          `json:"subdirectory,omitempty"`
-	VerifyCommit        bool            `json:"verify_commit,omitempty"`
-	InputArtifactDigest string          `json:"input_artifact_digest,omitempty"`
-	Objective           string          `json:"objective,omitempty"`
-	ContextInput        json.RawMessage `json:"context_input,omitempty"`
+	BaseBranch            string                          `json:"base_branch,omitempty"`
+	IssueIID              string                          `json:"issue_iid,omitempty"`
+	Subdirectory          string                          `json:"subdirectory,omitempty"`
+	VerifyCommit          bool                            `json:"verify_commit,omitempty"`
+	InputArtifactDigest   string                          `json:"input_artifact_digest,omitempty"`
+	Objective             string                          `json:"objective,omitempty"`
+	ContextInput          json.RawMessage                 `json:"context_input,omitempty"`
+	CanonicalObjective    *testgenflow.AdmissionObjective `json:"canonical_objective,omitempty"`
+	RequestedCapabilities []string                        `json:"requested_capabilities,omitempty"`
+	RequiredReviewMode    string                          `json:"required_review_mode,omitempty"`
 }
 
 type TestGenerationResponse struct {
@@ -148,6 +153,9 @@ func (a *TestGenerationAPI) Ready() bool {
 	if a.ProjectQualityPair != nil && (a.Authenticator == nil || a.Authorizer == nil || a.Audit == nil) {
 		return false
 	}
+	if p := a.Config.AdmissionPrincipal; p != (testgenflow.AdmissionPrincipal{}) && (!p.Valid() || a.Config.InputMode != testgenflow.InputModeModelGeneration) {
+		return false
+	}
 	request := testgenflow.Request{
 		RepositoryURL:  a.Config.RepositoryURL,
 		Revision:       a.Config.PinnedRevision,
@@ -192,6 +200,16 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	if input.RequiredReviewMode != "" {
+		if input.RequiredReviewMode != "manual" && input.RequiredReviewMode != "automatic" {
+			writeTestGenerationError(w, http.StatusBadRequest, "invalid_required_review_mode")
+			return
+		}
+		if a.Config.InputMode != testgenflow.InputModeModelGeneration || input.RequiredReviewMode != a.Config.ReviewGateMode {
+			writeTestGenerationError(w, http.StatusConflict, "required_review_mode_mismatch")
+			return
+		}
+	}
 	idempotencyKey, err := requiredIdempotencyKey(r)
 	if err != nil {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_idempotency_key")
@@ -224,7 +242,22 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 			writeTestGenerationError(w, http.StatusBadRequest, "unsupported_model_generation_options")
 			return
 		}
-		request.Generation = &testgenflow.GenerationRequest{Objective: input.Objective, ContextMode: a.Config.GenerationContextMode, ContextPaths: append([]string(nil), a.Config.GenerationContextPaths...), ContextInput: bytes.Clone(input.ContextInput), PolicyDigest: a.Config.GenerationPolicyDigest}
+		objective := input.Objective
+		if principal := a.Config.AdmissionPrincipal; principal.Valid() {
+			if input.CanonicalObjective == nil || input.Objective != "" || input.IssueIID != "" {
+				writeTestGenerationError(w, http.StatusBadRequest, "canonical_objective_required")
+				return
+			}
+			objective = input.CanonicalObjective.Statement
+			request.Admission = &testgenflow.AdmissionBinding{Principal: principal, Objective: *input.CanonicalObjective, Capabilities: input.RequestedCapabilities}
+		} else if input.CanonicalObjective != nil || input.RequestedCapabilities != nil {
+			writeTestGenerationError(w, http.StatusBadRequest, "canonical_admission_unconfigured")
+			return
+		}
+		request.Generation = &testgenflow.GenerationRequest{Objective: objective, ContextMode: a.Config.GenerationContextMode, ContextPaths: append([]string(nil), a.Config.GenerationContextPaths...), ContextInput: bytes.Clone(input.ContextInput), PolicyDigest: a.Config.GenerationPolicyDigest}
+	} else if input.CanonicalObjective != nil || input.RequestedCapabilities != nil {
+		writeTestGenerationError(w, http.StatusBadRequest, "canonical_admission_unconfigured")
+		return
 	} else if input.Objective != "" || len(input.ContextInput) != 0 {
 		writeTestGenerationError(w, http.StatusBadRequest, "objective_requires_model_generation_mode")
 		return
@@ -245,11 +278,43 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 		writeTestGenerationError(w, http.StatusServiceUnavailable, "run_id_unavailable")
 		return
 	}
-	createdAt := a.now()
-	run, err := testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, createdAt)
+	run, err := testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, a.now())
 	if err != nil {
 		writeTestGenerationError(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if request.Admission != nil && a.PlatformReadiness != nil {
+		lookup, ok := a.Repository.(interface {
+			GetRunByIdempotencyKey(context.Context, string) (testgenflow.Run, error)
+		})
+		if !ok {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			return
+		}
+		prior, err := lookup.GetRunByIdempotencyKey(r.Context(), idempotencyKey)
+		if err == nil {
+			if prior.RequestDigest != run.RequestDigest {
+				writeTestGenerationError(w, http.StatusConflict, "idempotency_conflict")
+				return
+			}
+			writeTestGenerationResponse(w, http.StatusOK, prior)
+			return
+		}
+		if !errors.Is(err, testgenflow.ErrRunNotFound) {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "run_store_unavailable")
+			return
+		}
+		readiness, err := a.PlatformReadiness(r.Context())
+		if err != nil {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "readiness_unavailable")
+			return
+		}
+		request.Admission.Readiness = &readiness
+		run, err = testgenflow.NewRun(runID, idempotencyKey, request, a.Config.MaxAttempts, a.now())
+		if err != nil {
+			writeTestGenerationError(w, http.StatusServiceUnavailable, "readiness_unavailable")
+			return
+		}
 	}
 	stored, created, err := a.Repository.CreateRun(r.Context(), run)
 	if err != nil {

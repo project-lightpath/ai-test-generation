@@ -54,6 +54,8 @@ func (s *Service) now() time.Time {
 	return time.Now().UTC().Truncate(time.Microsecond)
 }
 
+// reconcileUnknownPlan recovers retained generation output, including Analyze
+// before Plan review and Code after Plan approval.
 func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expectedRevision int64) (testgenflow.Run, error) {
 	if s.config.Generation == nil || !s.config.AllowModelCalls {
 		return testgenflow.Run{}, agentworker.ErrExternalOperationsDisabled
@@ -83,91 +85,110 @@ func (s *Service) reconcileUnknownPlan(ctx context.Context, runID string, expect
 	if err != nil {
 		return testgenflow.Run{}, err
 	}
-	if run.Status != testgenflow.StatusOutcomeUnknown || run.Stage != testgenflow.StageGenerate || run.Revision != expectedRevision || run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.Generation.PolicyDigest != s.config.API.GenerationPolicyDigest || len(run.Attempts) != 1 || run.Attempts[0].Status != testgenflow.AttemptRunning || run.Checkpoint != nil || len(run.Reviews) != 0 || run.LastError != "generation evidence retained but completion acknowledgement unknown" {
+	attempt := len(run.Attempts)
+	const sealUnknown = "generation evidence retained but completion acknowledgement unknown"
+	if run.Status != testgenflow.StatusOutcomeUnknown || run.Stage != testgenflow.StageGenerate || run.Revision != expectedRevision || run.Request.InputMode != testgenflow.InputModeModelGeneration || run.Request.Generation == nil || run.Request.Generation.PolicyDigest != s.config.API.GenerationPolicyDigest || attempt == 0 || run.Attempts[attempt-1].Status != testgenflow.AttemptRunning || run.Checkpoint != nil || run.LastError != sealUnknown {
 		return testgenflow.Run{}, testgenflow.ErrInvalidTransition
 	}
+	if run.GenerationApproval(attempt, "code") != nil {
+		return testgenflow.Run{}, testgenflow.ErrInvalidTransition
+	}
+	var analysisRef, planRef string
+	phase := "analyze"
+	if analysis := run.GenerationApproval(attempt, "analysis"); analysis != nil {
+		phase, analysisRef = "plan", analysis.ArtifactRef
+		if plan := run.CurrentPlanApproval(attempt); plan != nil {
+			phase, planRef = "code", plan.ArtifactRef
+		}
+	}
+	for _, ref := range []string{analysisRef, planRef} {
+		if ref != "" {
+			if _, err := s.config.Artifacts.Get(ctx, ref, httpapi.MaxArtifactBytes); err != nil {
+				return testgenflow.Run{}, fmt.Errorf("retained approval evidence unavailable: %w", err)
+			}
+		}
+	}
 
+	work := testgenflow.WorkRequest{
+		RunID: run.RunID, IdempotencyKey: testgenflow.WorkKey(run.RunID, "generate", attempt),
+		Request: run.Request, ResolvedCommit: run.ResolvedCommit, Attempt: attempt, RequestDigest: run.RequestDigest,
+		ChangedTestPaths: append([]string(nil), run.ChangedTestPaths...), PatchDigest: run.PatchDigest, TestArtifactDigest: run.TestArtifactDigest,
+	}
+	o := operations{service: s}
+	previous, err := o.previousCode(ctx, work)
+	if err != nil {
+		return testgenflow.Run{}, err
+	}
+	work.RepairFeedback, err = o.repairFeedback(ctx, run, work)
+	if err != nil {
+		return testgenflow.Run{}, err
+	}
 	ops, err := s.config.Repository.ListTestGenerationOperations(ctx, runID)
 	if err != nil {
 		return testgenflow.Run{}, err
 	}
-	key := testgenflow.WorkKey(run.RunID, "generate", 1) + ":plan"
-	var planOp, analyzeOp *testgenflow.Operation
-	for i := range ops {
-		switch {
-		case ops[i].Key == key && ops[i].Kind == "generation:plan":
-			planOp = &ops[i]
-		case ops[i].Key == testgenflow.WorkKey(run.RunID, "generate", 1)+":analyze" && ops[i].Kind == "generation:analyze":
-			analyzeOp = &ops[i]
-		}
-	}
-	if planOp == nil || analyzeOp == nil || analyzeOp.State != "completed" {
-		return testgenflow.Run{}, testgenflow.ErrInvalidTransition
-	}
-	var analysis agentworker.StageResult
-	if json.Unmarshal(analyzeOp.Result, &analysis) != nil || analysis.Status != "completed" || analysis.ArtifactRef == "" {
-		return testgenflow.Run{}, testgenflow.ErrInvalidTransition
-	}
-	work := testgenflow.WorkRequest{
-		RunID: run.RunID, IdempotencyKey: testgenflow.WorkKey(run.RunID, "generate", 1),
-		Request: run.Request, ResolvedCommit: run.ResolvedCommit, Attempt: 1, RequestDigest: run.RequestDigest,
-	}
-	stageWork := work
-	stageWork.IdempotencyKey += ":plan"
-	request := agentworker.StageRequest{Work: stageWork, Phase: "plan", AnalysisRef: analysis.ArtifactRef}
-	requestBytes, err := json.Marshal(request)
-	if err != nil {
-		return testgenflow.Run{}, err
-	}
-	inputDigest := artifact.Digest(requestBytes)
-	if planOp.InputDigest != inputDigest || (planOp.State != "unknown" && planOp.State != "prepared" && planOp.State != "completed") || planOp.State == "unknown" && planOp.Diagnostic != "generation evidence retained but completion acknowledgement unknown" {
-		return testgenflow.Run{}, testgenflow.ErrOperationConflict
-	}
-	if _, err := s.config.Artifacts.Get(ctx, analysis.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
-		return testgenflow.Run{}, fmt.Errorf("retained Analyze evidence unavailable: %w", err)
-	}
-	if _, _, err := s.config.Repository.BeginTestGenerationOperation(ctx, *claim, key, "generation:plan", inputDigest); err != nil {
-		return testgenflow.Run{}, err
-	}
-
+	base := generationStageRequest(run, work, phase, analysisRef, planRef, previous)
+	var key, inputDigest, validationFeedback string
 	var result agentworker.StageResult
-	if planOp.State == "completed" {
-		if json.Unmarshal(planOp.Result, &result) != nil {
+	for retry := 0; ; retry++ {
+		request := generationProtocolRequest(base, retry, validationFeedback)
+		key = request.Work.IdempotencyKey
+		kind := "generation:" + phase
+		i := slices.IndexFunc(ops, func(op testgenflow.Operation) bool { return op.Key == key })
+		if i < 0 {
+			return testgenflow.Run{}, testgenflow.ErrInvalidTransition
+		}
+		requestBytes, err := json.Marshal(request)
+		if err != nil {
+			return testgenflow.Run{}, err
+		}
+		inputDigest = artifact.Digest(requestBytes)
+		op := ops[i]
+		if op.Kind != kind || op.InputDigest != inputDigest || op.State != "completed" && op.State != "prepared" && (op.State != "unknown" || op.Diagnostic != sealUnknown) {
 			return testgenflow.Run{}, testgenflow.ErrOperationConflict
 		}
-	} else {
-		request.Work.ReconcileOnly = true
-		request.RecoveryOnly = true
-		result, err = s.config.Generation.RunStage(ctx, request)
-		if err != nil {
-			return testgenflow.Run{}, err
+		// Recovery observes only an existing operation. Finishing it and applying
+		// the recovery event are both fenced by the recovery claim.
+		result = agentworker.StageResult{}
+		if op.State == "completed" {
+			if json.Unmarshal(op.Result, &result) != nil {
+				return testgenflow.Run{}, testgenflow.ErrOperationConflict
+			}
+			if result.Status == "inconclusive" && result.Retryable && retry < maxProtocolValidationRetries {
+				validationFeedback = formatProtocolValidationFeedback(phase, result)
+				continue
+			}
+		} else {
+			request.Work.ReconcileOnly = true
+			request.RecoveryOnly = true
+			result, err = s.config.Generation.RunStage(ctx, request)
+			if err != nil {
+				return testgenflow.Run{}, err
+			}
 		}
-		if result.Status != "completed" || result.ArtifactRef == "" {
-			return testgenflow.Run{}, errors.New("retained Plan is not a completed generation result")
+		if result.Status != "completed" || result.ArtifactRef == "" || result.Retryable {
+			return testgenflow.Run{}, testgenflow.ErrOperationConflict
 		}
-		resultBytes, err := json.Marshal(result)
-		if err != nil {
-			return testgenflow.Run{}, err
+		if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
+			return testgenflow.Run{}, fmt.Errorf("retained generation evidence unavailable: %w", err)
 		}
-		if err := s.config.Repository.FinishTestGenerationOperation(ctx, *claim, key, "completed", resultBytes, ""); err != nil {
-			return testgenflow.Run{}, err
+		if op.State != "completed" {
+			resultBytes, err := json.Marshal(result)
+			if err != nil {
+				return testgenflow.Run{}, err
+			}
+			if err := s.config.Repository.FinishTestGenerationOperation(ctx, *claim, key, "completed", resultBytes, ""); err != nil {
+				return testgenflow.Run{}, err
+			}
 		}
-	}
-	if result.Status != "completed" || result.ArtifactRef == "" {
-		return testgenflow.Run{}, testgenflow.ErrOperationConflict
-	}
-	if _, err := s.config.Artifacts.Get(ctx, result.ArtifactRef, httpapi.MaxArtifactBytes); err != nil {
-		return testgenflow.Run{}, fmt.Errorf("retained Plan evidence unavailable: %w", err)
+		break
 	}
 
 	at := s.now()
 	if at.Before(run.UpdatedAt) {
 		at = run.UpdatedAt
 	}
-	checkpoint := &testgenflow.GenerationCheckpoint{
-		ID:    testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, 1, "plan", result.ArtifactRef),
-		Stage: "plan", ArtifactRef: result.ArtifactRef, Attempt: 1, ExpiresAt: at.Add(s.config.ReviewTTL),
-	}
+	checkpoint := s.generationCheckpoint(run, phase, result.ArtifactRef, attempt, at)
 	eventDigest := artifact.Digest([]byte(key + "\x00" + inputDigest + "\x00" + result.ArtifactRef))
 	event := testgenflow.Event{
 		ID: "generation-recovered:" + strings.TrimPrefix(eventDigest, "sha256:"), ExpectedRevision: run.Revision,
@@ -256,22 +277,27 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 		return testgenflow.GenerationResult{}, err
 	}
 	for _, phase := range []string{"analyze", "plan", "code"} {
-		baseStageWork := work
-		baseStageWork.IdempotencyKey = work.IdempotencyKey + ":" + phase
-		// Reviews authorize later dispatch in the controller. They are not
-		// mutable inputs to already-completed model phases or model context.
-		baseStageWork.Reviews = nil
+		if phase == "code" {
+			currentPlanApproval := run.CurrentPlanApproval(work.Attempt)
+			if currentPlanApproval == nil {
+				return testgenflow.GenerationResult{}, errors.New("Code dispatch requires the current approved Plan")
+			}
+			latest, err := s.config.Repository.GetRun(ctx, work.RunID)
+			if err != nil || latest.Status != testgenflow.StatusRunning || latest.Checkpoint != nil {
+				return testgenflow.GenerationResult{}, testgenflow.ErrWorkPending
+			}
+			latestPlan := latest.CurrentPlanApproval(work.Attempt)
+			if latestPlan == nil || latestPlan.CheckpointID != currentPlanApproval.CheckpointID {
+				return testgenflow.GenerationResult{}, testgenflow.ErrWorkPending
+			}
+		}
+		base := generationStageRequest(run, work, phase, analysisRef, planRef, previous)
 		var result agentworker.StageResult
 		var validationFeedback string
 		for validationRetry := 0; ; validationRetry++ {
 			result = agentworker.StageResult{}
-			stageWork := baseStageWork
-			if validationRetry > 0 {
-				stageWork.IdempotencyKey = fmt.Sprintf("%s:protocol-retry:%d", baseStageWork.IdempotencyKey, validationRetry)
-				stageWork.RepairFeedback = appendProtocolFeedback(work.RepairFeedback, validationFeedback)
-			}
-			request := agentworker.StageRequest{Work: stageWork, Phase: phase, AnalysisRef: analysisRef, PlanRef: planRef, PreviousCandidateRef: previous}
-			err := o.execute(ctx, stageWork.IdempotencyKey, "generation:"+phase, request, func(reconcile bool) (any, error) {
+			request := generationProtocolRequest(base, validationRetry, validationFeedback)
+			err := o.execute(ctx, request.Work.IdempotencyKey, "generation:"+phase, request, func(reconcile bool) (any, error) {
 				// An authorized generation attempt is not itself a submitted phase.
 				// Only this phase's write-ahead intent controls reconciliation-only mode.
 				request.Work.ReconcileOnly = reconcile
@@ -317,33 +343,31 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 		default:
 			return testgenflow.GenerationResult{}, &retainedFailure{ref: result.ArtifactRef, failure: &testgenflow.WorkerFailure{Diagnostic: "generation phase failed; inspect retained evidence"}}
 		}
+		var approval *testgenflow.GenerationReview
 		if phase == "analyze" {
-			analysisRef = result.ArtifactRef
-			continue
+			approval = run.GenerationApproval(work.Attempt, "analysis")
+		} else if phase == "plan" {
+			approval = run.CurrentPlanApproval(work.Attempt)
+		} else {
+			approval = run.GenerationApproval(work.Attempt, "code")
 		}
-		approved := false
-		for _, review := range run.Reviews {
-			if review.Attempt != work.Attempt || review.Stage != phase || review.Action != "approve" {
-				continue
-			}
-			if review.ArtifactRef != result.ArtifactRef {
-				return testgenflow.GenerationResult{}, &testgenflow.WorkerFailure{Diagnostic: "reviewed generation artifact changed", OutcomeUnknown: true}
-			}
-			approved = true
-			if phase == "code" {
-				approvedArtifact = review.ApprovedTestArtifactDigest
-			}
+		approved := approval != nil
+		if approval != nil && approval.ArtifactRef != result.ArtifactRef {
+			return testgenflow.GenerationResult{}, &testgenflow.WorkerFailure{Diagnostic: "reviewed generation artifact changed", OutcomeUnknown: true}
+		}
+		if phase == "code" && approval != nil {
+			approvedArtifact = approval.ApprovedTestArtifactDigest
 		}
 		if !approved {
 			at := s.now()
 			if at.Before(run.UpdatedAt) {
 				at = run.UpdatedAt
 			}
-			checkpoint := &testgenflow.GenerationCheckpoint{
-				ID:    testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, work.Attempt, phase, result.ArtifactRef),
-				Stage: phase, ArtifactRef: result.ArtifactRef, Attempt: work.Attempt, ExpiresAt: at.Add(s.config.ReviewTTL),
-			}
-			return testgenflow.GenerationResult{Checkpoint: checkpoint}, nil
+			return testgenflow.GenerationResult{Checkpoint: s.generationCheckpoint(run, phase, result.ArtifactRef, work.Attempt, at)}, nil
+		}
+		if phase == "analyze" {
+			analysisRef = result.ArtifactRef
+			continue
 		}
 		if phase == "plan" {
 			planRef = result.ArtifactRef
@@ -366,13 +390,55 @@ func (o *operations) GenerateTests(ctx context.Context, work testgenflow.WorkReq
 	return result, err
 }
 
+func generationStageRequest(run testgenflow.Run, work testgenflow.WorkRequest, phase, analysisRef, planRef, previous string) agentworker.StageRequest {
+	// Reviews authorize dispatch; they are not inputs to model phases.
+	work.Reviews = nil
+	work.IdempotencyKey = run.GenerationOperationKey(work.Attempt, phase)
+	if phase == "plan" && len(run.PlanFeedback) > 0 {
+		feedback := run.PlanFeedback[len(run.PlanFeedback)-1]
+		work.RepairFeedback = fmt.Sprintf("Plan feedback %s (payload %s): %s", feedback.FeedbackID, feedback.PayloadDigest, feedback.Reason)
+		planRef = feedback.ArtifactRef
+	}
+	return agentworker.StageRequest{Work: work, Phase: phase, AnalysisRef: analysisRef, PlanRef: planRef, PreviousCandidateRef: previous}
+}
+
+func generationProtocolRequest(base agentworker.StageRequest, retry int, feedback string) agentworker.StageRequest {
+	if retry > 0 {
+		base.Work.IdempotencyKey = testgenflow.GenerationProtocolRetryKey(base.Work.IdempotencyKey, retry)
+		base.Work.RepairFeedback = appendProtocolFeedback(base.Work.RepairFeedback, feedback)
+	}
+	return base
+}
+
+func (s *Service) generationCheckpoint(run testgenflow.Run, phase, ref string, attempt int, at time.Time) *testgenflow.GenerationCheckpoint {
+	checkpoint := &testgenflow.GenerationCheckpoint{
+		Stage: phase, ArtifactRef: ref, Attempt: attempt,
+		IssuedRevision: run.Revision + 1, ExpiresAt: at.Add(s.config.ReviewTTL).UTC().Truncate(time.Microsecond),
+	}
+	switch phase {
+	case "analyze":
+		checkpoint.Stage = "analysis"
+	case "plan":
+		checkpoint.PlanRevision = run.NextPlanRevision(ref)
+		if len(run.PlanFeedback) > 0 {
+			checkpoint.SupersedesCheckpointID = run.PlanFeedback[len(run.PlanFeedback)-1].PlanCheckpointID
+		}
+	case "code":
+		plan := run.CurrentPlanApproval(attempt)
+		checkpoint.PlanCheckpointID = plan.CheckpointID
+		checkpoint.PlanRevision = plan.PlanRevision
+	}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, attempt, checkpoint.Stage, ref, checkpoint.IssuedRevision)
+	return checkpoint
+}
+
 func formatProtocolValidationFeedback(phase string, result agentworker.StageResult) string {
 	details, err := json.Marshal(result.DiagnosticDetails)
 	if err != nil {
 		details = []byte(`{}`)
 	}
 	if len(details) > 12*1024 {
-		details = details[:12*1024]
+		details = []byte(`{"omitted":"diagnostic details exceed the feedback limit; see retained evidence"}`)
 	}
 	return fmt.Sprintf("Previous %s output failed independent protocol validation (%s). Retry the phase once, correcting only the invalid output fields. For invalid citations, use exact paths and line ranges from available_source_paths and do not invent repository paths. Diagnostic details: %s. Retained evidence: %s", phase, result.Diagnostic, details, result.ArtifactRef)
 }
@@ -385,7 +451,7 @@ func appendProtocolFeedback(existing, validation string) string {
 }
 
 // Repair context is retained data, not permission to change commands or reuse a
-// previous approval. Every new candidate still needs both reviews.
+// previous approval. Every new candidate still needs its own reviews.
 func (o *operations) repairFeedback(ctx context.Context, run testgenflow.Run, work testgenflow.WorkRequest) (string, error) {
 	if work.Attempt <= 1 {
 		return work.RepairFeedback, nil

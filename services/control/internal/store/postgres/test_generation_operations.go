@@ -87,13 +87,14 @@ func (s *Store) claimNextGenerationRun(ctx context.Context, holder, profileDiges
 	}
 	defer tx.Rollback()
 	run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+`
-		WHERE status IN ('queued', 'running', 'cancel_requested')
-		  AND (next_action_at <= clock_timestamp() OR status = 'cancel_requested')
+		WHERE ((status IN ('queued', 'running', 'cancel_requested')
+		        AND (next_action_at <= clock_timestamp() OR status = 'cancel_requested'))
+		       OR (status = 'waiting_review' AND review_expires_at <= clock_timestamp()))
 		  AND (claim_lease_until IS NULL OR claim_lease_until <= clock_timestamp())
 		  AND convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'input_mode' = $2
 		  AND ($1 = '' OR convert_from(state_bytes, 'UTF8')::jsonb -> 'request' ->> 'profile_digest' = $1)
 		  AND ($3 = '' OR convert_from(state_bytes, 'UTF8')::jsonb -> 'request' -> 'generation' ->> 'policy_digest' = $3)
-		ORDER BY next_action_at, created_at, run_id
+		ORDER BY CASE WHEN status = 'waiting_review' THEN review_expires_at ELSE next_action_at END, created_at, run_id
 		LIMIT 1 FOR UPDATE SKIP LOCKED`, profileDigest, inputMode, policyDigest))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -179,6 +180,44 @@ func (s *Store) BeginTestGenerationOperation(ctx context.Context, claim testgenf
 		return testgenflow.Operation{}, false, err
 	}
 	defer tx.Rollback()
+	if kind == "generation:code" {
+		run, err := scanTestGenerationRun(tx.QueryRowContext(ctx, testGenerationRunSelect+` WHERE run_id = $1`, claim.RunID))
+		if err != nil {
+			return testgenflow.Operation{}, false, fmt.Errorf("read Code operation run state: %w", err)
+		}
+		if run.Status != testgenflow.StatusRunning || run.Checkpoint != nil {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		plan := run.CurrentPlanApproval(len(run.Attempts))
+		if plan == nil {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		base := testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0)
+		if key != base {
+			previous := base
+			authorized := false
+			for retry := 1; retry <= testgenflow.MaxProtocolValidationRetries; retry++ {
+				retryKey := testgenflow.GenerationProtocolRetryKey(base, retry)
+				if key == retryKey {
+					prior, err := scanTestGenerationOperation(tx.QueryRowContext(ctx, testGenerationOperationSelect+` WHERE run_id = $1 AND operation_key = $2`, claim.RunID, previous))
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return testgenflow.Operation{}, false, err
+					}
+					var result struct {
+						Status    string `json:"status"`
+						Retryable bool   `json:"retryable"`
+					}
+					authorized = err == nil && prior.Kind == kind && prior.State == "completed" &&
+						json.Unmarshal(prior.Result, &result) == nil && result.Status == "inconclusive" && result.Retryable
+					break
+				}
+				previous = retryKey
+			}
+			if !authorized {
+				return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+			}
+		}
+	}
 	op, err := scanTestGenerationOperation(tx.QueryRowContext(ctx, testGenerationOperationSelect+` WHERE run_id = $1 AND operation_key = $2`, claim.RunID, key))
 	created := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !created {

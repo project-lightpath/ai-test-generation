@@ -3,7 +3,6 @@
 # workstream once additional maintainers are assigned.
 
 /contracts/ @testetson22
-/src/atg/ @testetson22
 /services/control/ @testetson22
 /services/generation-worker/ @testetson22
 /workers/ @testetson22

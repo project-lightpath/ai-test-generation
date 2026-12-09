@@ -27,6 +27,9 @@ DIGEST = r"sha256:[A-Fa-f0-9]{64}"
 COMMIT = r"(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
 USAGE_KEYS = {"input_tokens", "output_tokens", "requests"}
+PROVIDER_ERROR_CODES = {"flex_unavailable", "rate_limit_exceeded", "insufficient_quota", "server_error", "service_unavailable", "gateway_timeout"}
+PROVIDER_TIERS = {"auto", "default", "flex", "priority", "scale"}
+PROVIDER_ID_HEADERS = ("x-request-id", "x-correlation-id", "traceparent", "x-amzn-requestid", "cf-ray")
 TASK_KEYS = {
     "schema_version", "job_id", "run_id", "attempt", "phase", "objective",
     "profile_digest", "policy_digest", "harness", "model", "source", "prior", "limits",
@@ -211,11 +214,14 @@ def validate_task(raw: bytes, expected_digest: str | None = None) -> tuple[dict,
     _text(task["objective"])
     if "context_input" in task and len(encode(task["context_input"])) > 65536:
         raise ProtocolError("context_input_size")
-    model = _object(task["model"], {"provider", "endpoint", "name"})
+    model = _object(task["model"], {"provider", "endpoint", "name"}, {"service_tier", "reasoning_effort"})
     if model["provider"] != "openai_compatible":
         raise ProtocolError("unknown_provider")
     _url(model["endpoint"])
     _text(model["name"], 256, ID)
+    for setting, supported in (("service_tier", "flex"), ("reasoning_effort", "none")):
+        if setting in model and (task["harness"] != "pydantic_ai" or model[setting] != supported):
+            raise ProtocolError("unsupported_model_settings")
     limits = _object(task["limits"], set(LIMITS))
     for name, bounds in LIMITS.items():
         _integer(limits[name], *bounds)
@@ -306,7 +312,7 @@ def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
 
 
 def validate_result(raw: bytes, task: dict, request_digest: str, adapter: OutputAdapter) -> dict:
-    result = _object(decode(raw, task["limits"]["max_output_bytes"]), RESULT_KEYS)
+    result = _object(decode(raw, task["limits"]["max_output_bytes"]), RESULT_KEYS, {"provider_requests"})
     for key in ("schema_version", "job_id", "run_id", "attempt", "phase", "profile_digest", "policy_digest", "harness", "model"):
         if type(result[key]) is not type(task[key]) or result[key] != task[key]:
             raise ProtocolError("result_binding_mismatch")
@@ -339,6 +345,28 @@ def validate_result(raw: bytes, task: dict, request_digest: str, adapter: Output
     if ((usage["requests"] is not None and usage["requests"] > task["limits"]["max_requests"])
             or (usage["output_tokens"] is not None and usage["output_tokens"] > task["limits"]["max_output_tokens"])):
         raise ProtocolError("usage_budget_exceeded")
+    for observation in _array(result.get("provider_requests", []), maximum=task["limits"]["max_requests"]):
+        http_fields = {"http_status", "request_id", "request_id_header", "provider_error_code", "retry_after_seconds", "returned_service_tier"}
+        entry = _object(observation, {"started_at", "elapsed_ms", "request_bytes", "outcome"}, http_fields)
+        if not isinstance(entry["started_at"], str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\+00:00", entry["started_at"]):
+            raise ProtocolError("provider_request_time")
+        _integer(entry["elapsed_ms"], 0, 2**31 - 1)
+        _integer(entry["request_bytes"], 0, 2**31 - 1)
+        if entry["outcome"] == "http_response":
+            _integer(entry.get("http_status"), 100, 599)
+            if "request_id" in entry:
+                _text(entry["request_id"], 128, re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}"))
+            if "request_id_header" in entry and ("request_id" not in entry or entry["request_id_header"] not in PROVIDER_ID_HEADERS):
+                raise ProtocolError("provider_request_header")
+            if "provider_error_code" in entry and (entry["http_status"] < 400 or entry["provider_error_code"] not in tuple(PROVIDER_ERROR_CODES)):
+                raise ProtocolError("provider_error_code")
+            if "retry_after_seconds" in entry:
+                _integer(entry["retry_after_seconds"], 0, 86400)
+            if "returned_service_tier" in entry and entry["returned_service_tier"] not in tuple(PROVIDER_TIERS):
+                raise ProtocolError("provider_service_tier")
+        elif entry["outcome"] not in ("no_response", "transport_timeout", "connect_error") or http_fields & entry.keys():
+            raise ProtocolError("provider_request_outcome")
     versions = result["versions"]
     if type(versions) is not dict or not 1 <= len(versions) <= 16:
         raise ProtocolError("versions_bounds")

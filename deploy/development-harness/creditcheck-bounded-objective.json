@@ -1,0 +1,13 @@
+{
+  "contract": "atg.objective",
+  "version": "1.0",
+  "objective_id": "demo-credit-check-bounded-regression",
+  "statement": "Verify that the credit bureau receives the original customer name and email after query decoding. The email's at sign must be percent-encoded; accept equivalent valid encodings of spaces, including plus and percent-20. Generate one to three deterministic tests using only capabilities available on both pinned revisions. Choose the test names and technique from repository evidence. Do not change production code, dependencies, build settings, or existing tests. Declare the expected base and candidate outcomes for every planned test ID. Group only tests with the same outcomes in a planned test file.",
+  "kind": "regression",
+  "priority": "medium",
+  "acceptance": [
+    "At least one accepted test fails by assertion on the pinned base and passes on the candidate.",
+    "Any supporting tests pass on both revisions. A runtime error, skipped test, or missing report is not evidence of the regression."
+  ],
+  "evidence_refs": []
+}

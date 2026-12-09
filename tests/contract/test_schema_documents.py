@@ -2,22 +2,26 @@ import json
 import pathlib
 import copy
 import hashlib
-import sys
 import unittest
 
-from jsonschema import Draft202012Validator, FormatChecker, RefResolver, ValidationError
-from referencing import Registry, Resource
+from jsonschema import Draft202012Validator, RefResolver, ValidationError
 
-sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
-from atg.domain.run_state import RunEvent, RunState  # noqa: E402
-from atg.domain.schema_validation import (  # noqa: E402
-    ContractValidationError,
-    validate_contract_document,
-    validate_contract_fragment,
-)
+from scripts.validate_contracts import load_schema_documents, validator_for
 
 
 CONTRACTS = pathlib.Path(__file__).parents[2] / "contracts" / "v1"
+SCHEMAS = load_schema_documents(CONTRACTS)
+
+
+def validate_contract_document(document, schema_name):
+    validator_for(schema_name, SCHEMAS).validate(document)
+
+
+def validate_contract_fragment(document, schema_name, location):
+    schema = SCHEMAS[schema_name]
+    ref = schema["$id"] + "#/" + "/".join(location)
+    validator_for(schema_name, SCHEMAS).evolve(schema={"$ref": ref}).validate(document)
+
 EXPECTED = {
     "request",
     "analysis",
@@ -88,6 +92,69 @@ class ContractSchemaTests(unittest.TestCase):
         for name in original["limits"]:
             with self.subTest(limit=name), self.assertRaises(ValidationError):
                 validator.validate({**original, "limits": {**original["limits"], name: 0}})
+
+    def test_generation_stage_model_settings_are_optional_and_harness_bound(self):
+        for schema in sorted(STAGE_PROTOCOLS):
+            original = self._load("examples", f"{schema}.json")
+            validator = self._validator(schema)
+            validator.validate({**original, "harness": "aider"})
+            for settings in ({"service_tier": "flex"}, {"reasoning_effort": "none"},
+                             {"service_tier": "flex", "reasoning_effort": "none"}):
+                with self.subTest(schema=schema, settings=settings):
+                    document = {**original, "model": {**original["model"], **settings}}
+                    validator.validate(document)
+                    with self.assertRaises(ValidationError):
+                        validator.validate({**document, "harness": "aider"})
+            for field, value in (("service_tier", "default"), ("service_tier", None),
+                                 ("reasoning_effort", "low"), ("reasoning_effort", "")):
+                with self.subTest(schema=schema, field=field, value=value), self.assertRaises(ValidationError):
+                    validator.validate({**original, "model": {**original["model"], field: value}})
+
+    def test_generation_stage_result_validates_bounded_provider_requests(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        base = {"started_at": "2026-12-08T12:34:56.789+00:00", "elapsed_ms": 0, "request_bytes": 2147483647}
+        transport = [{**base, "outcome": outcome} for outcome in ("no_response", "transport_timeout", "connect_error")]
+        success = {**base, "outcome": "http_response", "http_status": 200, "returned_service_tier": "flex"}
+        throttled = {**base, "outcome": "http_response", "http_status": 429, "request_id": "req_fixture:1",
+                     "request_id_header": "x-request-id", "provider_error_code": "flex_unavailable",
+                     "retry_after_seconds": 86400}
+        for observations in ([], [success, throttled, *transport], [success] * 8):
+            with self.subTest(count=len(observations)):
+                validator.validate({**original, "provider_requests": observations})
+        validator.validate({**original, "status": "inconclusive", "output": {}, "provider_requests": [throttled]})
+        for observations in (None, success, [success] * 9):
+            with self.subTest(observations=observations), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": observations})
+
+    def test_generation_stage_result_rejects_invalid_provider_request_metadata(self):
+        original = self._load("examples", "generation-stage-result.json")
+        validator = self._validator("generation-stage-result")
+        base = {"started_at": "2026-12-08T12:34:56.789+00:00", "elapsed_ms": 0, "request_bytes": 10}
+        http = {**base, "outcome": "http_response", "http_status": 429, "request_id": "req_fixture"}
+        transport = {**base, "outcome": "transport_timeout"}
+        for field, value in (
+            ("started_at", "2026-12-08T12:34:56.789+01:00"), ("started_at", base["started_at"] + "\n"),
+            ("elapsed_ms", -1), ("elapsed_ms", 2147483648), ("request_bytes", 2147483648),
+            ("outcome", "unknown"), ("http_status", 99), ("http_status", 600), ("request_id", "req_fixture\n"),
+            ("request_id", "x" * 129), ("request_id_header", "authorization"),
+            ("provider_error_code", "raw_provider_error"), ("retry_after_seconds", 86401),
+            ("returned_service_tier", "unknown"), ("response_body", "not retained"),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [{**http, field: value}]})
+        for missing in (*base, "outcome", "http_status"):
+            with self.subTest(missing=missing), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [{k: v for k, v in http.items() if k != missing}]})
+        for observation in (
+            {**base, "outcome": "http_response", "http_status": 429, "request_id_header": "x-request-id"},
+            {**http, "http_status": 200, "provider_error_code": "flex_unavailable"},
+            {**transport, "http_status": 429},
+            {**transport, "request_id": "req_fixture"},
+            {**transport, "retry_after_seconds": 0},
+        ):
+            with self.subTest(observation=observation), self.assertRaises(ValidationError):
+                validator.validate({**original, "provider_requests": [observation]})
 
     def test_generation_stage_result_schema_enforces_phase_shapes_and_nonpass_outcomes(self):
         original = self._load("examples", "generation-stage-result.json")
@@ -261,7 +328,7 @@ class ContractSchemaTests(unittest.TestCase):
         observation = self._load("examples", "provider-observation.json")
         observation["status"] = "cancelled"
         observation.pop("termination_confirmed", None)
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_document(observation, "provider-observation")
         observation["termination_confirmed"] = True
         validate_contract_document(observation, "provider-observation")
@@ -271,9 +338,9 @@ class ContractSchemaTests(unittest.TestCase):
         validate_contract_document(pair, "execution-pair-view")
         validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
         pair["base_task"]["attempt_count"] = -1
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_document(pair, "execution-pair-view")
-        with self.assertRaises(ContractValidationError):
+        with self.assertRaises(ValidationError):
             validate_contract_fragment(pair["base_task"], "execution-pair-view", ("properties", "base_task"))
 
     def test_execution_profile_requires_pinned_image_and_bounded_commands(self):
@@ -531,38 +598,6 @@ class ContractSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             self._validator("request").validate(request)
 
-    def test_serialized_run_states_validate_for_initial_active_and_blocked_states(self):
-        initial = RunState(run_id="run-1", updated_at="2026-11-03T17:00:00Z")
-        self._validator("run-state").validate(initial.to_document())
-
-        active = RunState(
-            run_id="run-1", status="planning", revision=1, updated_at="2026-11-03T17:00:01Z",
-            active_plan_id="plan-fixture", active_plan_revision=1,
-            active_plan_artifact_id="artifact-plan-fixture", active_plan_artifact_digest="sha256:" + "a" * 64,
-        )
-        active = active.apply(
-            RunEvent(
-                event_id="event-checkpoint",
-                run_id="run-1",
-                event_type="checkpoint_created",
-                expected_revision=1,
-                occurred_at="2026-11-03T17:00:02Z",
-                checkpoint_id="checkpoint-1",
-                checkpoint_kind="plan_review",
-                expires_at="2026-11-04T17:00:02Z",
-            )
-        ).state
-        self._validator("run-state").validate(active.to_document())
-
-        blocked = RunState(
-            run_id="run-1",
-            status="blocked",
-            revision=1,
-            updated_at="2026-11-03T17:00:03Z",
-            terminal_reason="dependency unavailable",
-        )
-        self._validator("run-state").validate(blocked.to_document())
-
     def test_all_non_common_schemas_are_self_consistent(self):
         for name in EXPECTED:
             with self.subTest(name=name):
@@ -585,15 +620,7 @@ class ContractSchemaTests(unittest.TestCase):
 
     @staticmethod
     def _validator(name):
-        schemas = {
-            path.stem.removesuffix(".schema"): json.loads(path.read_text())
-            for path in CONTRACTS.glob("*.schema.json")
-        }
-        schema = schemas[name]
-        registry = Registry()
-        for document in schemas.values():
-            registry = registry.with_resource(document["$id"], Resource.from_contents(document))
-        return Draft202012Validator(schema, registry=registry, format_checker=FormatChecker())
+        return validator_for(name, SCHEMAS)
 
 
 def _references(value):

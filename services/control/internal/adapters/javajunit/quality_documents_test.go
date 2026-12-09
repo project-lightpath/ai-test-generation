@@ -37,7 +37,7 @@ func TestQualityDocumentsProjectSelectedMaterialization(t *testing.T) {
 	if got := qualityRequiredFields(t, "plan", planJSON); len(got) != 0 {
 		t.Fatalf("Plan omits fields required by the canonical schema: %v", got)
 	}
-	if plan.PlanID != f.reviews[0].CheckpointID || plan.PlanRevision != int64(f.work.Attempt) || plan.ApprovedBy != f.reviews[0].ReviewerID || plan.AnalysisArtifact.Digest != f.analysisRef ||
+	if plan.PlanID != f.reviews[0].CheckpointID || plan.PlanRevision != f.reviews[0].PlanRevision || plan.PlanRevision == int64(f.work.Attempt) || plan.ApprovedBy != f.reviews[0].ReviewerID || plan.AnalysisArtifact.Digest != f.analysisRef ||
 		plan.AnalysisID != f.analysisRef || plan.AnalysisRevision != f.work.Attempt || plan.ProvenanceRef != f.materialization.PlanRef || plan.Subject != f.base || !plan.CreatedAt.Equal(f.planOp.UpdatedAt) {
 		t.Fatalf("Plan evidence links = %+v", plan)
 	}
@@ -295,17 +295,20 @@ func newQualityDocumentFixture(t *testing.T) qualityDocumentFixture {
 			Kind: "generation:" + phase, State: "completed", InputDigest: digest(phase + " input"), UpdatedAt: at.Add(seconds * time.Second), Result: mustMarshal(t, result)}
 	}
 	review := func(phase, ref string, seconds time.Duration) testgenflow.GenerationReview {
-		return testgenflow.GenerationReview{Stage: phase, Attempt: work.Attempt, Action: "approve", DecisionID: phase + "-decision",
-			CheckpointID: testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref), ArtifactRef: ref,
+		return testgenflow.GenerationReview{Stage: phase, Attempt: work.Attempt, Action: "approve", DecisionID: phase + "-decision", CheckpointRevision: 1,
+			CheckpointID: testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref, 1), ArtifactRef: ref,
 			ReviewerID: phase + "-reviewer", ReviewerRole: "reviewer", AuthorizationRef: "local-review-policy", DecidedAt: at.Add(seconds * time.Second)}
 	}
 	analysisRef, codeRef := digest("analysis receipt"), digest("code receipt")
+	planReview := review("plan", m.PlanRef, 3)
+	planReview.PlanRevision = 7
 	code := review("code", codeRef, 5)
+	code.PlanRevision, code.PlanCheckpointID = planReview.PlanRevision, planReview.CheckpointID
 	code.ApprovedTestArtifactDigest, code.ExpectedTestIDs = work.TestArtifactDigest, []string{testID}
 	codeOp := op("code", 4, agentworker.StageResult{Status: "completed", ArtifactRef: codeRef})
 	codeOp.Key += ":protocol-retry:1"
 	return qualityDocumentFixture{
-		work: work, materialization: m, reviews: []testgenflow.GenerationReview{review("plan", m.PlanRef, 3), code},
+		work: work, materialization: m, reviews: []testgenflow.GenerationReview{planReview, code},
 		approvedPlan: Plan{Summary: "review item count scenarios", Limitations: []string{"No concurrent counts"}, Scenarios: []Scenario{
 			{Name: "count", TestPath: testPath, Behavior: "Count stored items", Oracle: "Count is equal to the number of items", TestLevel: "unit",
 				TestIDs: []string{testID}, TargetSymbols: []string{symbol}, ExpectedOutcomes: map[string]string{"base": "fail", "candidate": "pass"}},

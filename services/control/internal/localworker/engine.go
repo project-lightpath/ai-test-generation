@@ -16,8 +16,9 @@ import (
 )
 
 type engineError struct {
-	code  int
-	cause error
+	code        int
+	cause       error
+	stdoutBytes int
 }
 
 func (e *engineError) Error() string {
@@ -77,7 +78,7 @@ func engineRunner(engine string) runner {
 			if len(diagnostic) > 4096 {
 				diagnostic = diagnostic[:4096]
 			}
-			return nil, &engineError{code: code, cause: fmt.Errorf("%w: %s", err, diagnostic)}
+			return nil, &engineError{code: code, cause: fmt.Errorf("%w: %s", err, diagnostic), stdoutBytes: out.Len()}
 		}
 		return out.Bytes(), nil
 	}

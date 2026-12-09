@@ -91,19 +91,283 @@ func TestAutomaticReviewGateApprovesCheckpointsWithAttribution(t *testing.T) {
 	if completed.Status != testgenflow.StatusCompleted || completed.Stage != testgenflow.StageDone || completed.TestsAdded != 1 || completed.ResultArtifactRef == "" {
 		t.Fatalf("automatic gate did not complete the run: %#v", completed)
 	}
-	if len(completed.Reviews) != 2 {
-		t.Fatalf("automatic gate must record both checkpoint decisions: %#v", completed.Reviews)
+	if len(completed.Reviews) != 3 {
+		t.Fatalf("automatic gate must record all checkpoint decisions: %#v", completed.Reviews)
 	}
 	for _, review := range completed.Reviews {
 		if review.DecisionMode != "automatic" || review.Action != "approve" || review.ReviewerID != h.config.API.ReviewerID || review.ReviewerRole != h.config.API.ReviewerRole || review.AuthorizationRef != h.config.API.ReviewAuthorizationRef || review.Rationale == "" {
 			t.Fatalf("automatic decision lost attribution or mode marker: %#v", review)
 		}
 	}
-	if !slices.Equal(completed.Reviews[1].ExpectedTestIDs, []string{"test:generated/model-suggested"}) || completed.Reviews[1].ApprovedTestArtifactDigest == "" {
-		t.Fatalf("automatic code approval lost the model-suggested inventory or approved artifact: %#v", completed.Reviews[1])
+	if !slices.Equal(completed.Reviews[2].ExpectedTestIDs, []string{"test:generated/model-suggested"}) || completed.Reviews[2].ApprovedTestArtifactDigest == "" {
+		t.Fatalf("automatic code approval lost the model-suggested inventory or approved artifact: %#v", completed.Reviews[2])
 	}
 	if !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code"}) || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("automatic gate changed the staged phase order: model=%v worker=%v", h.model.phases(), h.worker.phases())
+	}
+}
+
+func TestAnalysisReviewBindsRetainedOperationAndResumesWithoutResubmission(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.create(t)
+	analysis := h.checkpoint(t, "analysis")
+	if analysis.Status != testgenflow.StatusWaitingReview || analysis.Checkpoint == nil || analysis.Checkpoint.Stage != "analysis" || analysis.Checkpoint.IssuedRevision != analysis.Revision || analysis.Checkpoint.Attempt != 1 {
+		t.Fatalf("Analyze checkpoint did not bind the current attempt and revision: %#v", analysis)
+	}
+	if !slices.Equal(h.model.phases(), []string{"analyze"}) || len(h.worker.executions) != 1 {
+		t.Fatalf("Plan or later work started before Analyze approval: model=%v execution=%v", h.model.phases(), h.worker.phases())
+	}
+	analyzeOp := h.operation(t, testgenflow.WorkKey(analysis.RunID, "generate", 1)+":analyze")
+	var result agentworker.StageResult
+	if analyzeOp.State != "completed" || json.Unmarshal(analyzeOp.Result, &result) != nil || result.Status != "completed" || result.ArtifactRef != analysis.Checkpoint.ArtifactRef {
+		t.Fatalf("checkpoint did not bind the immutable Analyze operation result: %#v %#v", analyzeOp, result)
+	}
+	h.get(t, result.ArtifactRef)
+
+	for name, mutate := range map[string]func(map[string]any){
+		"stale revision":   func(body map[string]any) { body["expected_revision"] = analysis.Revision - 1 },
+		"wrong checkpoint": func(body map[string]any) { body["checkpoint_id"] = "sha256:" + strings.Repeat("f", 64) },
+		"wrong artifact":   func(body map[string]any) { body["artifact_ref"] = "sha256:" + strings.Repeat("e", 64) },
+	} {
+		body := h.reviewBody(analysis, "approve", nil)
+		mutate(body)
+		response := h.request(http.MethodPost, h.reviewPath(analysis), body)
+		if response.Code != http.StatusConflict || h.run(t).Revision != analysis.Revision || !slices.Equal(h.model.phases(), []string{"analyze"}) {
+			t.Fatalf("%s approval changed the checkpoint: %d %s", name, response.Code, response.Body.String())
+		}
+	}
+	approved := h.review(t, analysis, "approve", nil)
+	if len(approved.Reviews) != 1 || approved.Reviews[0].Stage != "analysis" || approved.Reviews[0].CheckpointID != analysis.Checkpoint.ID || approved.Reviews[0].CheckpointRevision != analysis.Checkpoint.IssuedRevision || approved.Reviews[0].ArtifactRef != result.ArtifactRef || approved.Reviews[0].Attempt != analysis.Checkpoint.Attempt {
+		t.Fatalf("Analyze approval did not preserve exact attribution and scope: %#v", approved.Reviews)
+	}
+	h.service = h.restart(t)
+	plan := h.checkpoint(t, "plan")
+	if plan.Checkpoint.Stage != "plan" || !slices.Equal(h.model.phases(), []string{"analyze", "plan"}) {
+		t.Fatalf("restart did not reuse Analyze and continue to Plan: run=%#v phases=%v", plan, h.model.phases())
+	}
+}
+
+func TestApprovedPlanFeedbackSupersedesPlanAndRequiresFreshReview(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.create(t)
+	first := h.checkpoint(t, "plan")
+	firstArtifact := h.get(t, first.Checkpoint.ArtifactRef)
+	approved := h.review(t, first, "approve", nil)
+	firstApproval := approved.Reviews[len(approved.Reviews)-1]
+	if firstApproval.PlanRevision != 1 || firstApproval.CheckpointRevision == firstApproval.PlanRevision || approved.Revision <= firstApproval.PlanRevision {
+		t.Fatalf("Plan and run revisions were conflated despite intervening run events: plan=%d checkpoint_run=%d current_run=%d", firstApproval.PlanRevision, firstApproval.CheckpointRevision, approved.Revision)
+	}
+	feedbackBody := map[string]any{
+		"expected_revision": approved.Revision, "feedback_id": "feedback-revise-plan-1",
+		"checkpoint_id": firstApproval.CheckpointID, "plan_revision": firstApproval.PlanRevision,
+		"stage": "plan", "artifact_ref": firstApproval.ArtifactRef, "action": "return_to_plan",
+		"reason": "Add an explicit negative-path assertion to the Plan.",
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"stale run revision": func(body map[string]any) { body["expected_revision"] = approved.Revision - 1 },
+		"wrong checkpoint":   func(body map[string]any) { body["checkpoint_id"] = "sha256:" + strings.Repeat("f", 64) },
+		"wrong artifact":     func(body map[string]any) { body["artifact_ref"] = "sha256:" + strings.Repeat("e", 64) },
+		"wrong plan revision": func(body map[string]any) {
+			body["plan_revision"] = firstApproval.PlanRevision + 1
+		},
+		"run revision used as Plan revision": func(body map[string]any) {
+			body["plan_revision"] = firstApproval.CheckpointRevision
+		},
+		"caller actor": func(body map[string]any) { body["actor_id"] = "forged-reviewer" },
+	} {
+		body := mapsClone(feedbackBody)
+		mutate(body)
+		response := h.request(http.MethodPost, h.reviewPath(approved), body)
+		if response.Code != http.StatusConflict && response.Code != http.StatusBadRequest || h.run(t).Revision != approved.Revision {
+			t.Fatalf("%s Plan feedback changed run: %d %s", name, response.Code, response.Body.String())
+		}
+	}
+	feedbackResponse := h.request(http.MethodPost, h.reviewPath(approved), feedbackBody)
+	if feedbackResponse.Code != http.StatusAccepted {
+		t.Fatalf("submit Plan feedback: %d %s", feedbackResponse.Code, feedbackResponse.Body.String())
+	}
+	returned := h.run(t)
+	if returned.Status != testgenflow.StatusRunning || returned.Checkpoint != nil || len(returned.Reviews) != len(approved.Reviews) || len(returned.PlanFeedback) != 1 || returned.PlanFeedback[0].FeedbackID != feedbackBody["feedback_id"] || returned.PlanFeedback[0].RunID != returned.RunID || returned.PlanFeedback[0].PlanCheckpointID != firstApproval.CheckpointID || returned.PlanFeedback[0].PlanRevision != firstApproval.PlanRevision || returned.PlanFeedback[0].ActorID != h.config.API.ReviewerID || returned.PlanFeedback[0].ActorRole != h.config.API.ReviewerRole || returned.PlanFeedback[0].AuthorizationRef != h.config.API.ReviewAuthorizationRef || returned.PlanFeedback[0].PayloadDigest != returned.PlanFeedback[0].Digest() || !slices.Contains(returned.SupersededCheckpointIDs, firstApproval.CheckpointID) {
+		t.Fatalf("Plan feedback did not append attribution and supersede the approved checkpoint: %#v", returned)
+	}
+	if !bytes.Equal(h.get(t, first.Checkpoint.ArtifactRef), firstArtifact) {
+		t.Fatal("Plan feedback mutated or replaced the original immutable Plan artifact")
+	}
+	eventsBeforeReplay := len(h.repository.events[returned.RunID])
+	feedbackReplay := h.request(http.MethodPost, h.reviewPath(approved), feedbackBody)
+	if feedbackReplay.Code != http.StatusAccepted || h.run(t).Revision != returned.Revision || len(h.repository.events[returned.RunID]) != eventsBeforeReplay {
+		t.Fatalf("exact feedback replay was not a no-op: %d %s", feedbackReplay.Code, feedbackReplay.Body.String())
+	}
+	changedRevisionReplay := mapsClone(feedbackBody)
+	changedRevisionReplay["expected_revision"] = returned.Revision
+	if response := h.request(http.MethodPost, h.reviewPath(returned), changedRevisionReplay); response.Code != http.StatusConflict || h.run(t).Revision != returned.Revision {
+		t.Fatalf("changed expected revision replayed as the original event: %d %s", response.Code, response.Body.String())
+	}
+	changedReplay := mapsClone(feedbackBody)
+	changedReplay["reason"] = "Changed payload under the same feedback identity."
+	if response := h.request(http.MethodPost, h.reviewPath(returned), changedReplay); response.Code != http.StatusConflict || h.run(t).Revision != returned.Revision {
+		t.Fatalf("changed feedback payload reused identity: %d %s", response.Code, response.Body.String())
+	}
+
+	h.model.unknownAfterComplete = "plan"
+	h.service = h.restart(t)
+	h.drive(t)
+	unknown := h.run(t)
+	if unknown.Status != testgenflow.StatusOutcomeUnknown {
+		t.Fatalf("feedback Plan lost unknown completion instead of retaining recovery state: %#v", unknown)
+	}
+	recovery := h.request(http.MethodPost, "/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision})
+	if recovery.Code != http.StatusAccepted {
+		t.Fatalf("recover feedback Plan: %d %s", recovery.Code, recovery.Body.String())
+	}
+	successor := h.run(t)
+	if successor.Checkpoint.ID == firstApproval.CheckpointID || successor.Checkpoint.ArtifactRef == firstApproval.ArtifactRef || successor.Checkpoint.SupersedesCheckpointID != firstApproval.CheckpointID {
+		t.Fatalf("Plan rework did not create a fresh immutable successor checkpoint: %#v", successor.Checkpoint)
+	}
+	if successor.Checkpoint.PlanRevision != 2 || successor.Checkpoint.IssuedRevision == successor.Checkpoint.PlanRevision {
+		t.Fatalf("successor Plan did not increment its artifact revision independently of the run revision: %#v", successor.Checkpoint)
+	}
+	if !bytes.Equal(h.get(t, firstApproval.ArtifactRef), firstArtifact) || !slices.Equal(h.model.phases(), []string{"analyze", "plan", "plan", "plan"}) {
+		t.Fatalf("restart reran Analyze, changed old evidence, or omitted feedback Plan: phases=%v", h.model.phases())
+	}
+	planOperationKey := testgenflow.GenerationPlanFeedbackOperationKey(returned.RunID, 1, returned.PlanFeedback[0])
+	planOperation := h.operation(t, planOperationKey)
+	if planOperation.State != "completed" || len(h.worker.executions) != 1 {
+		t.Fatalf("Plan feedback did not use one durable operation or Code dispatched before approval: %#v executions=%v", planOperation, h.worker.phases())
+	}
+	var feedbackPlanCall *agentworker.StageRequest
+	for i := range h.model.calls {
+		if h.model.calls[i].Phase == "plan" && h.model.calls[i].Work.IdempotencyKey == planOperationKey {
+			feedbackPlanCall = &h.model.calls[i]
+		}
+	}
+	if feedbackPlanCall == nil || feedbackPlanCall.AnalysisRef != approved.Reviews[0].ArtifactRef || feedbackPlanCall.PlanRef != firstApproval.ArtifactRef || !strings.Contains(feedbackPlanCall.Work.RepairFeedback, returned.PlanFeedback[0].FeedbackID) || !strings.Contains(feedbackPlanCall.Work.RepairFeedback, returned.PlanFeedback[0].PayloadDigest) || !strings.Contains(feedbackPlanCall.Work.RepairFeedback, returned.PlanFeedback[0].Reason) {
+		t.Fatalf("Plan operation did not receive identity-bound feedback: %#v", feedbackPlanCall)
+	}
+	approvedSuccessor := h.review(t, successor, "approve", nil)
+	h.model.unknownAfterComplete = "code"
+	h.drive(t)
+	unknown = h.run(t)
+	codeKey := testgenflow.GenerationCodeOperationKey(unknown.RunID, 1, successor.Checkpoint.ID, true)
+	if unknown.Status != testgenflow.StatusOutcomeUnknown || h.operation(t, codeKey).State != "unknown" {
+		t.Fatalf("Code operation was not left unknown under the successor Plan: %#v", unknown)
+	}
+	recovery = h.request(http.MethodPost, "/test-generation-runs/"+unknown.RunID+"/reconcile", map[string]any{"expected_revision": unknown.Revision})
+	if recovery.Code != http.StatusAccepted {
+		t.Fatalf("recover Code after Plan feedback: %d %s", recovery.Code, recovery.Body.String())
+	}
+	code := h.run(t)
+	if code.Checkpoint.PlanCheckpointID != successor.Checkpoint.ID || code.Checkpoint.PlanRevision != successor.Checkpoint.PlanRevision || approvedSuccessor.Reviews[len(approvedSuccessor.Reviews)-1].PlanRevision != 2 || approvedSuccessor.Checkpoint != nil || len(h.worker.executions) != 1 {
+		t.Fatalf("Code checkpoint did not require the successor Plan approval: code=%#v approved=%#v executions=%v", code.Checkpoint, approvedSuccessor, h.worker.phases())
+	}
+}
+
+func TestApprovedPlanFeedbackRejectsExpiredCheckpoint(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.create(t)
+	plan := h.checkpoint(t, "plan")
+	approved := h.review(t, plan, "approve", nil)
+	approval := approved.Reviews[len(approved.Reviews)-1]
+	*h.clock = plan.Checkpoint.ExpiresAt
+	body := map[string]any{
+		"expected_revision": approved.Revision, "feedback_id": "feedback-expired-plan",
+		"checkpoint_id": approval.CheckpointID, "plan_revision": approval.PlanRevision,
+		"stage": "plan", "artifact_ref": approval.ArtifactRef, "action": "return_to_plan", "reason": "Expired review checkpoint must fail closed.",
+	}
+	response := h.request(http.MethodPost, h.reviewPath(approved), body)
+	if response.Code != http.StatusConflict || h.run(t).Revision != approved.Revision || len(h.run(t).PlanFeedback) != 0 {
+		t.Fatalf("expired Plan checkpoint accepted feedback: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestPlanFeedbackSupersedesPendingCodeCheckpoint(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.create(t)
+	plan := h.checkpoint(t, "plan")
+	approvedPlan := h.review(t, plan, "approve", nil)
+	planApproval := approvedPlan.Reviews[len(approvedPlan.Reviews)-1]
+	oldCode := h.checkpoint(t, "code")
+	oldCodeArtifact := h.get(t, oldCode.Checkpoint.ArtifactRef)
+	if len(h.model.phases()) != 3 || h.model.phases()[2] != "code" {
+		t.Fatalf("expected one Code operation under the original approval: %v", h.model.phases())
+	}
+	body := map[string]any{
+		"expected_revision": oldCode.Revision, "feedback_id": "feedback-supersede-code-1",
+		"checkpoint_id": planApproval.CheckpointID, "plan_revision": planApproval.PlanRevision,
+		"stage": "plan", "artifact_ref": planApproval.ArtifactRef, "action": "return_to_plan",
+		"reason": "Revise the plan before accepting generated code.",
+	}
+	response := h.request(http.MethodPost, h.reviewPath(oldCode), body)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("return Plan from Code checkpoint: %d %s", response.Code, response.Body.String())
+	}
+	returned := h.run(t)
+	if returned.Checkpoint != nil || !slices.Contains(returned.SupersededCheckpointIDs, planApproval.CheckpointID) || !slices.Contains(returned.SupersededCheckpointIDs, oldCode.Checkpoint.ID) {
+		t.Fatalf("feedback mutated rather than superseded active checkpoints: %#v", returned)
+	}
+	staleCodeReview := h.request(http.MethodPost, h.reviewPath(oldCode), h.reviewBody(oldCode, "approve", []string{"test:stale"}))
+	if staleCodeReview.Code != http.StatusConflict {
+		t.Fatalf("superseded Code checkpoint remained reviewable: %d %s", staleCodeReview.Code, staleCodeReview.Body.String())
+	}
+	successor := h.checkpoint(t, "plan")
+	if len(h.model.phases()) != 4 || h.model.phases()[3] != "plan" {
+		t.Fatalf("feedback dispatched Code before successor Plan approval: %v", h.model.phases())
+	}
+	if !bytes.Equal(h.get(t, oldCode.Checkpoint.ArtifactRef), oldCodeArtifact) {
+		t.Fatal("superseding the Code checkpoint mutated its retained artifact")
+	}
+	approvedSuccessor := h.review(t, successor, "approve", nil)
+	newCode := h.checkpoint(t, "code")
+	if len(h.model.phases()) != 5 || h.model.phases()[4] != "code" || newCode.Checkpoint.PlanCheckpointID != successor.Checkpoint.ID || approvedSuccessor.Checkpoint != nil {
+		t.Fatalf("Code did not wait for or bind to the successor approval: phases=%v checkpoint=%#v", h.model.phases(), newCode.Checkpoint)
+	}
+}
+
+func TestPlanFeedbackSerializesAgainstPreparedCodeOperation(t *testing.T) {
+	h := newGenerationServiceFixture(t, true)
+	h.create(t)
+	plan := h.checkpoint(t, "plan")
+	approved := h.review(t, plan, "approve", nil)
+	planApproval := approved.Reviews[len(approved.Reviews)-1]
+	claim, err := h.repository.ClaimNextModelGenerationRun(t.Context(), "prepared-code", approved.Request.ProfileDigest, approved.Request.Generation.PolicyDigest, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("claim before prepared Code: %#v %v", claim, err)
+	}
+	codeKey := testgenflow.GenerationCodeOperationKey(approved.RunID, 1, planApproval.CheckpointID, false)
+	if _, created, err := h.repository.BeginTestGenerationOperation(t.Context(), *claim, codeKey, "generation:code", artifact.Digest([]byte("prepared Code input"))); err != nil || !created {
+		t.Fatalf("prepare Code operation created=%t err=%v", created, err)
+	}
+	if err := h.repository.ReleaseTestGenerationClaim(t.Context(), *claim); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{
+		"expected_revision": approved.Revision, "feedback_id": "feedback-code-race-1",
+		"checkpoint_id": planApproval.CheckpointID, "plan_revision": planApproval.PlanRevision,
+		"stage": "plan", "artifact_ref": planApproval.ArtifactRef, "action": "return_to_plan", "reason": "Do not race a prepared Code operation.",
+	}
+	if response := h.request(http.MethodPost, h.reviewPath(approved), body); response.Code != http.StatusConflict || h.run(t).Revision != approved.Revision {
+		t.Fatalf("feedback raced a prepared Code operation: %d %s", response.Code, response.Body.String())
+	}
+	claim, err = h.repository.ClaimNextModelGenerationRun(t.Context(), "finish-prepared-code", approved.Request.ProfileDigest, approved.Request.Generation.PolicyDigest, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("reclaim prepared Code operation: %#v %v", claim, err)
+	}
+	if err := h.repository.FinishTestGenerationOperation(t.Context(), *claim, codeKey, "completed", json.RawMessage(`{"artifact_ref":"sha256:`+strings.Repeat("a", 64)+`"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repository.ReleaseTestGenerationClaim(t.Context(), *claim); err != nil {
+		t.Fatal(err)
+	}
+	feedbackResponse := h.request(http.MethodPost, h.reviewPath(approved), body)
+	if feedbackResponse.Code != http.StatusAccepted {
+		t.Fatalf("feedback after Code completion: %d %s", feedbackResponse.Code, feedbackResponse.Body.String())
+	}
+	claim, err = h.repository.ClaimNextModelGenerationRun(t.Context(), "stale-code", approved.Request.ProfileDigest, approved.Request.Generation.PolicyDigest, time.Minute)
+	if err != nil || claim == nil {
+		t.Fatalf("claim rework after feedback: %#v %v", claim, err)
+	}
+	if _, _, err := h.repository.BeginTestGenerationOperation(t.Context(), *claim, codeKey, "generation:code", artifact.Digest([]byte("stale Code input"))); !errors.Is(err, testgenflow.ErrOperationConflict) {
+		t.Fatalf("stale Plan approval authorized Code after feedback: %v", err)
 	}
 }
 
@@ -148,23 +412,23 @@ func TestGenerationServiceReviewsResumeAcrossRestartAndPublishRetainedPatch(t *t
 	}
 	ids := []string{"test:generated/human-selected"}
 	approved := h.review(t, code, "approve", ids)
-	if len(approved.Reviews) != 2 || !slices.Equal(approved.Reviews[1].ExpectedTestIDs, ids) || approved.Reviews[1].ApprovedTestArtifactDigest == "" {
+	if len(approved.Reviews) != 3 || !slices.Equal(approved.Reviews[2].ExpectedTestIDs, ids) || approved.Reviews[2].ApprovedTestArtifactDigest == "" {
 		t.Fatalf("code review lacks independent retained inventory: %#v", approved.Reviews)
 	}
-	raw := h.get(t, approved.Reviews[1].ApprovedTestArtifactDigest)
+	raw := h.get(t, approved.Reviews[2].ApprovedTestArtifactDigest)
 	candidate, err := decodeGenerationTestArtifact(raw)
 	if err != nil || !slices.Equal(candidate.TestIDs, ids) || len(candidate.Files) != 1 || candidate.Files[0].Path != generationFixturePath {
 		t.Fatalf("review did not retain canonical human-approved artifact: %#v %v", candidate, err)
 	}
 	h.service = h.restart(t)
 	completed := h.terminal(t)
-	if completed.RunID != initial.RunID || completed.Status != testgenflow.StatusCompleted || completed.Stage != testgenflow.StageDone || completed.TestsAdded != 1 || completed.PRURL != "" || completed.ResultArtifactRef == "" || completed.TestArtifactDigest != approved.Reviews[1].ApprovedTestArtifactDigest {
+	if completed.RunID != initial.RunID || completed.Status != testgenflow.StatusCompleted || completed.Stage != testgenflow.StageDone || completed.TestsAdded != 1 || completed.PRURL != "" || completed.ResultArtifactRef == "" || completed.TestArtifactDigest != approved.Reviews[2].ApprovedTestArtifactDigest {
 		t.Fatalf("reviewed patch-only result = %#v", completed)
 	}
 	if !bytes.Equal(h.get(t, completed.PatchDigest), candidate.PatchContent()) || len(h.worker.materialized) != 1 || h.worker.sourceCalls != 1 || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("candidate, source, or execution bindings changed: worker=%#v", h.worker)
 	}
-	h.assertManifest(t, completed, 2, 1)
+	h.assertManifest(t, completed, 3, 1)
 }
 
 func TestGenerationServiceRejectsWithoutGeneratingOrExecutingLaterStages(t *testing.T) {
@@ -348,6 +612,9 @@ func TestGenerationServiceLostPhaseFinishAcknowledgementReplaysWithoutNewModelJo
 				for range 3 {
 					h.drive(t)
 				}
+				if phase == "plan" {
+					h.review(t, h.checkpoint(t, "analysis"), "approve", nil)
+				}
 			}
 			h.repository.loseFinishKind = "generation:" + phase
 			if worked, err := h.service.DriveOnce(t.Context()); worked || err != nil {
@@ -386,6 +653,19 @@ func TestGenerationServiceLostPhaseFinishAcknowledgementReplaysWithoutNewModelJo
 	}
 }
 
+func TestOversizedProtocolValidationDetailsRemainValidJSON(t *testing.T) {
+	result := agentworker.StageResult{DiagnosticDetails: agentworker.DiagnosticDetails{
+		AvailableSourcePaths: []string{strings.Repeat("\u754c", 5000)},
+	}}
+	feedback := formatProtocolValidationFeedback("plan", result)
+	_, details, found := strings.Cut(feedback, "Diagnostic details: ")
+	details, _, _ = strings.Cut(details, ". Retained evidence:")
+	var value map[string]string
+	if !found || json.Unmarshal([]byte(details), &value) != nil || value["omitted"] == "" {
+		t.Fatal("oversized diagnostic details must be replaced with a valid omission record")
+	}
+}
+
 func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
 	h.model.unknownAfterComplete = "plan"
@@ -394,6 +674,10 @@ func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission
 		run := h.run(t)
 		if run.Status == testgenflow.StatusOutcomeUnknown {
 			break
+		}
+		if run.Status == testgenflow.StatusWaitingReview && run.Checkpoint != nil && run.Checkpoint.Stage == "analysis" {
+			h.review(t, run, "approve", nil)
+			continue
 		}
 		worked, err := h.service.DriveOnce(t.Context())
 		if err != nil || !worked {
@@ -440,14 +724,104 @@ func TestGenerationServiceReconcilesUnknownCompletedPlanWithoutModelResubmission
 		t.Fatalf("recovery resubmitted generation or launched later execution: calls=%#v execution=%v", h.model.calls, h.worker.phases())
 	}
 	approved := h.review(t, checkpoint, "approve", nil)
-	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 1 {
+	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || len(approved.Reviews) != 2 {
 		t.Fatalf("recovered Plan did not enter normal human review flow: %#v", approved)
+	}
+}
+
+func TestGenerationServiceReconcilesUnknownAnalyzeAndCodeWithoutModelResubmission(t *testing.T) {
+	for _, tt := range []struct {
+		name, phase, stage string
+		retry, repair      bool
+	}{
+		{name: "Analyze", phase: "analyze", stage: "analysis"},
+		{name: "Code", phase: "code", stage: "code"},
+		{name: "Code protocol retry", phase: "code", stage: "code", retry: true},
+		{name: "Code on repair attempt", phase: "code", stage: "code", repair: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newGenerationServiceFixture(t, true)
+			h.create(t)
+			if tt.repair {
+				h.worker.focusedFailures = 1
+				h.review(t, h.checkpoint(t, "plan"), "approve", nil)
+				h.review(t, h.checkpoint(t, "code"), "approve", []string{"test:generated/human-selected"})
+			}
+			if tt.retry {
+				h.model.retryableOnce = map[string]bool{tt.phase: true}
+			}
+			h.model.unknownAfterComplete = tt.phase
+			var plan *testgenflow.GenerationCheckpoint
+			if tt.phase == "code" {
+				waiting := h.checkpoint(t, "plan")
+				plan = waiting.Checkpoint
+				h.review(t, waiting, "approve", nil)
+				h.drive(t)
+			} else {
+				for range 5 {
+					if h.run(t).Status == testgenflow.StatusOutcomeUnknown {
+						break
+					}
+					h.drive(t)
+				}
+			}
+			unknown := h.run(t)
+			if unknown.Status != testgenflow.StatusOutcomeUnknown {
+				t.Fatalf("did not reach unknown %s: %#v", tt.phase, unknown)
+			}
+			key := testgenflow.WorkKey(unknown.RunID, "generate", unknown.AttemptCount()) + ":" + tt.phase
+			if tt.retry {
+				key = testgenflow.GenerationProtocolRetryKey(key, 1)
+			}
+			op := h.operation(t, key)
+			if op.State != "unknown" {
+				t.Fatalf("operation was not left unknown: %#v", op)
+			}
+			calls := len(h.model.calls)
+			executions := h.worker.phases()
+			path := "/test-generation-runs/" + unknown.RunID + "/reconcile"
+			body := map[string]any{"expected_revision": unknown.Revision}
+			h.service = h.restart(t)
+			if tt.name == "Code" {
+				altered := op
+				altered.InputDigest = artifact.Digest([]byte("not the approved Code input"))
+				h.repository.operations[unknown.RunID][key] = altered
+				conflict := h.request(http.MethodPost, path, body)
+				if conflict.Code != http.StatusConflict || !strings.Contains(conflict.Body.String(), "generation_reconciliation_operation_conflict") || len(h.model.calls) != calls || !reflect.DeepEqual(h.run(t), unknown) {
+					t.Fatalf("mismatched input reached the worker or changed the run: %d %s", conflict.Code, conflict.Body.String())
+				}
+				h.repository.operations[unknown.RunID][key] = op
+			}
+			response := h.request(http.MethodPost, path, body)
+			if response.Code != http.StatusAccepted {
+				t.Fatalf("reconcile: %d %s", response.Code, response.Body.String())
+			}
+			got := h.run(t)
+			checkpoint := got.Checkpoint
+			if got.Status != testgenflow.StatusWaitingReview || got.Revision != unknown.Revision+1 || got.LastError != "" || !reflect.DeepEqual(got.Reviews, unknown.Reviews) || !reflect.DeepEqual(got.Attempts, unknown.Attempts) || checkpoint == nil || checkpoint.Stage != tt.stage || checkpoint.ArtifactRef != h.model.jobs[key].ArtifactRef || checkpoint.IssuedRevision != got.Revision {
+				t.Fatalf("reconciliation changed prior state or did not bind the exact review: %#v", got)
+			}
+			if plan != nil && (checkpoint.PlanCheckpointID != plan.ID || checkpoint.PlanRevision != plan.PlanRevision) {
+				t.Fatalf("recovered Code was not bound to the approved Plan: %#v", checkpoint)
+			}
+			if len(h.model.calls) != calls+1 {
+				t.Fatalf("expected only one recovery observation, got %#v", h.model.calls)
+			}
+			if call := h.model.calls[calls]; !call.RecoveryOnly || !call.Work.ReconcileOnly || call.Work.IdempotencyKey != key || call.Phase != tt.phase || h.operation(t, key).State != "completed" || !slices.Equal(h.worker.phases(), executions) {
+				t.Fatalf("recovery redispatched generation, did not finish the operation, or bypassed review: %#v", call)
+			}
+			if replay := h.request(http.MethodPost, path, body); replay.Code != http.StatusConflict || len(h.model.calls) != calls+1 || h.run(t).Revision != got.Revision {
+				t.Fatalf("reused recovery revision changed state: %d %s", replay.Code, replay.Body.String())
+			}
+		})
 	}
 }
 
 func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *testing.T) {
 	h := newGenerationServiceFixture(t, true)
 	h.worker.focusedFailures = 1
+	const compilerDiagnostic = "[ERROR] GeneratedTest.java:[14,9] cannot find symbol: class InetSocketAddress"
+	h.worker.focusedFailureLog = compilerDiagnostic
 	h.create(t)
 	firstPlan := h.checkpoint(t, "plan")
 	h.review(t, firstPlan, "approve", nil)
@@ -457,11 +831,6 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	if secondPlan.Checkpoint.Attempt != 2 || secondPlan.Checkpoint.ID == firstPlan.Checkpoint.ID || secondPlan.Attempts[0].Status != testgenflow.AttemptFailed || len(h.worker.executions) != 2 || !slices.Equal(h.model.phases(), []string{"analyze", "plan", "code", "analyze", "plan"}) {
 		t.Fatalf("repair bypassed fresh plan review or reran baseline: %#v phases=%v execution=%v", secondPlan, h.model.phases(), h.worker.phases())
 	}
-	for _, call := range h.model.calls {
-		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, secondPlan.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, "synthetic execution diagnostic") || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
-			t.Fatalf("repair lost prior candidate or retained failure feedback: %#v", call)
-		}
-	}
 	h.review(t, secondPlan, "approve", nil)
 	secondCode := h.checkpoint(t, "code")
 	if secondCode.Checkpoint.Attempt != 2 || secondCode.Checkpoint.ID == firstCode.Checkpoint.ID || len(h.worker.executions) != 2 {
@@ -469,11 +838,14 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	}
 	h.review(t, secondCode, "approve", []string{"test:generated/human-selected"})
 	completed := h.terminal(t)
-	if completed.Status != testgenflow.StatusCompleted || completed.AttemptCount() != 2 || len(completed.Reviews) != 4 || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
+	if completed.Status != testgenflow.StatusCompleted || completed.AttemptCount() != 2 || len(completed.Reviews) != 6 || !slices.Equal(h.worker.phases(), []testgenflow.ExecutionPhase{testgenflow.ExecutionPhasePackage, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFocusedTests, testgenflow.ExecutionPhaseFinalVerify}) {
 		t.Fatalf("repair failed to complete reviewed attempt: %#v phases=%v", completed, h.worker.phases())
 	}
 	keys := map[string]bool{}
 	for _, call := range h.model.calls {
+		if call.Work.Attempt == 2 && (!strings.Contains(call.Work.RepairFeedback, completed.Attempts[0].TestArtifactDigest) || !strings.Contains(call.Work.RepairFeedback, completed.Attempts[0].FocusedTestEvidenceRef) || !strings.Contains(call.Work.RepairFeedback, generationFixturePath) || !strings.Contains(call.Work.RepairFeedback, compilerDiagnostic) || call.PreviousCandidateRef != firstCode.Checkpoint.ArtifactRef) {
+			t.Fatalf("repair lost prior candidate or retained compiler feedback: %#v", call)
+		}
 		if keys[call.Work.IdempotencyKey] {
 			t.Fatalf("phase identity reused: %s", call.Work.IdempotencyKey)
 		}
@@ -482,7 +854,7 @@ func TestGenerationServiceRepairRequiresFreshReviewsAndDistinctPhaseKeys(t *test
 	if len(keys) != 6 {
 		t.Fatalf("expected six independent attempt/phase identities, got %v", keys)
 	}
-	h.assertManifest(t, completed, 4, 2)
+	h.assertManifest(t, completed, 6, 2)
 }
 
 func TestGenerationServiceMissingPreparedModelJobMakesCancellationUnknown(t *testing.T) {
@@ -664,6 +1036,7 @@ type generationServiceFixture struct {
 	config     Config
 	service    *Service
 	runID      string
+	clock      *time.Time
 }
 
 func newGenerationServiceFixture(t *testing.T, allow bool) *generationServiceFixture {
@@ -682,7 +1055,7 @@ func newGenerationServiceFixture(t *testing.T, allow bool) *generationServiceFix
 		LeaseDuration: time.Minute, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		ValidateTestArtifact: validateGenerationTestArtifact,
 		API:                  httpapi.TestGenerationConfig{BearerToken: strings.Repeat("synthetic-test-token", 2), RepositoryURL: "https://git.example.invalid/synthetic.git", PinnedRevision: strings.Repeat("a", 40), DefaultBaseBranch: "main", Subdirectory: "fixture", ProfileID: "fixture-profile", ProfileVersion: "1.0.0", ProfileDigest: artifact.Digest([]byte("synthetic execution profile")), MaxAttempts: 2, InputMode: testgenflow.InputModeModelGeneration, CompletionMode: testgenflow.CompletionModePatchOnly, GenerationPolicyDigest: model.policy, GenerationContextPaths: []string{"project.config"}, ReviewerID: "human-fixture-reviewer", ReviewerRole: "reviewer", ReviewAuthorizationRef: "authz:synthetic-test", Now: func() time.Time { return now }}}
-	h := &generationServiceFixture{repository: repo, files: files, worker: worker, model: model, config: config}
+	h := &generationServiceFixture{repository: repo, files: files, worker: worker, model: model, config: config, clock: &now}
 	if allow {
 		h.service = h.restart(t)
 	}
@@ -730,8 +1103,24 @@ func (h *generationServiceFixture) run(t *testing.T) testgenflow.Run {
 }
 func (h *generationServiceFixture) drive(t *testing.T) {
 	t.Helper()
-	if worked, err := h.service.DriveOnce(t.Context()); !worked || err != nil {
+	worked, err := h.service.DriveOnce(t.Context())
+	if err != nil {
 		t.Fatalf("drive worked=%t err=%v run=%#v", worked, err, h.run(t))
+	}
+	if !worked {
+		run := h.run(t)
+		if run.Status == testgenflow.StatusWaitingReview && run.Checkpoint != nil && run.Checkpoint.Stage == "analysis" {
+			h.review(t, run, "approve", nil)
+			return
+		}
+		t.Fatalf("drive worked=%t err=%v run=%#v", worked, err, h.run(t))
+	}
+}
+
+func (h *generationServiceFixture) driveRaw(t *testing.T) {
+	t.Helper()
+	if worked, err := h.service.DriveOnce(t.Context()); !worked || err != nil {
+		t.Fatalf("raw drive worked=%t err=%v run=%#v", worked, err, h.run(t))
 	}
 }
 func (h *generationServiceFixture) checkpoint(t *testing.T, stage string) testgenflow.Run {
@@ -739,12 +1128,23 @@ func (h *generationServiceFixture) checkpoint(t *testing.T, stage string) testge
 	for range 20 {
 		run := h.run(t)
 		if run.Status == testgenflow.StatusWaitingReview {
-			if run.Checkpoint == nil || run.Checkpoint.Stage != stage {
+			if run.Checkpoint == nil {
+				t.Fatalf("waiting generation review has no checkpoint: %#v", run)
+			}
+			if run.Checkpoint.Stage != stage && (stage == "plan" && run.Checkpoint.Stage == "analysis" || stage == "code" && (run.Checkpoint.Stage == "analysis" || run.Checkpoint.Stage == "plan")) {
+				h.review(t, run, "approve", nil)
+				continue
+			}
+			if run.Checkpoint.Stage != stage {
 				t.Fatalf("wanted %s review, got %#v", stage, run)
 			}
 			return run
 		}
-		h.drive(t)
+		if stage == "analysis" {
+			h.driveRaw(t)
+		} else {
+			h.drive(t)
+		}
 	}
 	t.Fatalf("%s checkpoint not reached: %#v", stage, h.run(t))
 	return testgenflow.Run{}
@@ -754,6 +1154,10 @@ func (h *generationServiceFixture) terminal(t *testing.T) testgenflow.Run {
 	for range 20 {
 		run := h.run(t)
 		if run.Status != testgenflow.StatusQueued && run.Status != testgenflow.StatusRunning && run.Status != testgenflow.StatusCancelRequested {
+			if run.Status == testgenflow.StatusWaitingReview && run.Checkpoint != nil && run.Checkpoint.Stage == "analysis" {
+				h.review(t, run, "approve", nil)
+				continue
+			}
 			return run
 		}
 		h.drive(t)
@@ -765,8 +1169,18 @@ func (h *generationServiceFixture) reviewPath(run testgenflow.Run) string {
 	return "/test-generation-runs/" + run.RunID + "/reviews"
 }
 func (h *generationServiceFixture) reviewBody(run testgenflow.Run, action string, ids []string) map[string]any {
-	return map[string]any{"expected_revision": run.Revision, "decision_id": fmt.Sprintf("human-%s-%d", run.Checkpoint.Stage, run.Checkpoint.Attempt), "checkpoint_id": run.Checkpoint.ID, "stage": run.Checkpoint.Stage, "artifact_ref": run.Checkpoint.ArtifactRef, "action": action, "rationale": "Independent synthetic human review, not a model authorization.", "expected_test_ids": ids}
+	checkpointSuffix := strings.TrimPrefix(run.Checkpoint.ID, "sha256:")
+	return map[string]any{"expected_revision": run.Revision, "decision_id": fmt.Sprintf("human-%s-%d-%s", run.Checkpoint.Stage, run.Checkpoint.Attempt, checkpointSuffix[:8]), "checkpoint_id": run.Checkpoint.ID, "stage": run.Checkpoint.Stage, "artifact_ref": run.Checkpoint.ArtifactRef, "action": action, "rationale": "Independent synthetic human review, not a model authorization.", "expected_test_ids": ids}
 }
+
+func mapsClone(input map[string]any) map[string]any {
+	clone := make(map[string]any, len(input))
+	for key, value := range input {
+		clone[key] = value
+	}
+	return clone
+}
+
 func (h *generationServiceFixture) review(t *testing.T, run testgenflow.Run, action string, ids []string) testgenflow.Run {
 	t.Helper()
 	response := h.request(http.MethodPost, h.reviewPath(run), h.reviewBody(run, action, ids))
@@ -942,6 +1356,13 @@ func (r *generationMemoryRepository) apply(id string, event testgenflow.Event) (
 		}
 		return generationClone(run), nil
 	}
+	if event.Type == testgenflow.EventGenerationPlanFeedback {
+		for _, operation := range r.operations[id] {
+			if operation.Kind == "generation:code" && (operation.State == "prepared" || operation.State == "unknown") {
+				return testgenflow.Run{}, testgenflow.ErrInvalidTransition
+			}
+		}
+	}
 	next, err := run.Apply(event)
 	if err != nil {
 		return testgenflow.Run{}, err
@@ -1046,6 +1467,24 @@ func (r *generationMemoryRepository) BeginTestGenerationOperation(_ context.Cont
 	if err := r.fenced(claim); err != nil {
 		return testgenflow.Operation{}, false, err
 	}
+	if kind == "generation:code" {
+		run, exists := r.runs[claim.RunID]
+		if !exists || run.Status != testgenflow.StatusRunning || run.Checkpoint != nil {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		plan := run.CurrentPlanApproval(len(run.Attempts))
+		if plan == nil {
+			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+		}
+		base := testgenflow.GenerationCodeOperationKey(run.RunID, len(run.Attempts), plan.CheckpointID, len(run.PlanFeedback) > 0)
+		if key != base {
+			prior := r.operations[claim.RunID][base]
+			var result agentworker.StageResult
+			if key != testgenflow.GenerationProtocolRetryKey(base, 1) || prior.Kind != kind || prior.State != "completed" || json.Unmarshal(prior.Result, &result) != nil || result.Status != "inconclusive" || !result.Retryable {
+				return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
+			}
+		}
+	}
 	if op, exists := r.operations[claim.RunID][key]; exists {
 		if op.Kind != kind || op.InputDigest != input {
 			return testgenflow.Operation{}, false, testgenflow.ErrOperationConflict
@@ -1121,6 +1560,7 @@ func generationPut(ctx context.Context, store artifact.Store, value any) (string
 type generationFakeExecution struct {
 	files                                    artifact.Store
 	readyCalls, sourceCalls, focusedFailures int
+	focusedFailureLog                        string
 	sourceRunIDs                             []string
 	sourceEvidence                           string
 	executions                               []testgenflow.ExecutionRequest
@@ -1168,7 +1608,11 @@ func (w *generationFakeExecution) RunExecution(ctx context.Context, work testgen
 		succeeded = false
 		w.focusedFailures--
 	}
-	log, err := w.files.Put(ctx, []byte("synthetic execution diagnostic for an explicit in-memory fixture\n"))
+	logText := "synthetic execution diagnostic for an explicit in-memory fixture\n"
+	if !succeeded && w.focusedFailureLog != "" {
+		logText = w.focusedFailureLog
+	}
+	log, err := w.files.Put(ctx, []byte(logText))
 	if err != nil {
 		return testgenflow.ExecutionResult{}, err
 	}
@@ -1281,7 +1725,7 @@ func (w *generationFakeModel) RunStage(ctx context.Context, request agentworker.
 	if diagnostic == "" {
 		diagnostic = "synthetic generation fixture; not live model evidence"
 	}
-	content := map[string]any{"synthetic": true, "component": "fake_generation_phase", "run_id": request.Work.RunID, "attempt": request.Work.Attempt, "phase": request.Phase, "status": status, "diagnostic": diagnostic, "suggested_test_ids": []string{"test:generated/model-suggested"}}
+	content := map[string]any{"synthetic": true, "component": "fake_generation_phase", "run_id": request.Work.RunID, "attempt": request.Work.Attempt, "phase": request.Phase, "operation_key": request.Work.IdempotencyKey, "status": status, "diagnostic": diagnostic, "suggested_test_ids": []string{"test:generated/model-suggested"}}
 	if request.Phase == "code" {
 		outputRef, err := generationPut(ctx, w.files, map[string]any{"output": map[string]any{"suggested_test_ids": []string{"test:generated/model-suggested"}}})
 		if err != nil {
@@ -1308,12 +1752,26 @@ func (w *generationFakeModel) ReadPhaseOutput(context.Context, string) (agentwor
 func (w *generationFakeModel) SuggestedTestIDs(context.Context, agentworker.PhaseOutputReader, string) ([]string, error) {
 	return []string{"test:generated/model-suggested"}, nil
 }
-func (w *generationFakeModel) BuildRepairFeedback(_ context.Context, run testgenflow.Run, work testgenflow.WorkRequest, _ artifact.Store, _ int64) (string, error) {
+func (w *generationFakeModel) BuildRepairFeedback(ctx context.Context, run testgenflow.Run, work testgenflow.WorkRequest, store artifact.Store, _ int64) (string, error) {
 	if work.Attempt <= 1 || work.Attempt-2 >= len(run.Attempts) {
 		return "", errors.New("missing synthetic repair attempt")
 	}
 	previous := run.Attempts[work.Attempt-2]
-	return fmt.Sprintf("focused evidence %s candidate %s path %s synthetic execution diagnostic", previous.FocusedTestEvidenceRef, previous.TestArtifactDigest, generationFixturePath), nil
+	raw, err := store.Get(ctx, previous.FocusedTestEvidenceRef, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	var evidence struct {
+		Artifacts map[string]string `json:"artifacts"`
+	}
+	if err := json.Unmarshal(raw, &evidence); err != nil {
+		return "", err
+	}
+	log, err := store.Get(ctx, evidence.Artifacts["command.log"], 4096)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("focused evidence %s candidate %s path %s: %s", previous.FocusedTestEvidenceRef, previous.TestArtifactDigest, generationFixturePath, log), nil
 }
 func (w *generationFakeModel) ReadCodeArtifact(ctx context.Context, _ agentworker.PhaseOutputReader, ref string, ids []string) ([]byte, error) {
 	if _, err := w.files.Get(ctx, ref, 32<<20); err != nil {

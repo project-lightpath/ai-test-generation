@@ -42,13 +42,9 @@ func (Adapter) BuildRepairFeedback(ctx context.Context, run testgenflow.Run, wor
 	if _, err := localworker.DecodeTestArtifact(candidate); err != nil {
 		return "", err
 	}
-	logText := "[command log not retained; inspect the focused evidence manifest]"
-	if ref := evidence.Artifacts["command.log"]; ref != "" {
-		log, err := artifacts.Get(ctx, ref, maxRepairEvidenceBytes)
-		if err != nil {
-			return "", fmt.Errorf("%w: prior focused log unavailable", testgenflow.ErrWorkPending)
-		}
-		logText = clipRepairData(log, 4096, true)
+	logText, err := repairCommandLog(ctx, artifacts, evidence.Artifacts["command.log"], "focused", 4096)
+	if err != nil {
+		return "", err
 	}
 	return "Previous focused failure: " + clipRepairData([]byte(previous.LastError), 2048, false) +
 		"\nFocused evidence: " + previous.FocusedTestEvidenceRef + "\nPrior candidate: " + previous.TestArtifactDigest +
@@ -70,7 +66,7 @@ func pairRepairFeedback(ctx context.Context, run testgenflow.Run, previous testg
 		return "", err
 	}
 	outcomes := make([]string, 0, len(pair.Subjects))
-	logText := "[command log not retained; inspect the per-subject evidence manifests]"
+	logs := make([]string, 0, len(pair.Subjects))
 	for _, subject := range pair.Subjects {
 		state := "failed"
 		if subject.Succeeded {
@@ -85,21 +81,31 @@ func pairRepairFeedback(ctx context.Context, run testgenflow.Run, previous testg
 		if json.Unmarshal(subjectRaw, &evidence) != nil || evidence.Subject != subject.Subject || evidence.SourceCommit != subject.Commit || evidence.ProfileDigest != run.Request.ProfileDigest || evidence.TestArtifactDigest != previous.TestArtifactDigest || evidence.Phase != "focused_tests" || evidence.Partial || evidence.Succeeded != subject.Succeeded {
 			return "", &testgenflow.WorkerFailure{Diagnostic: "repair evidence does not bind the failed candidate", OutcomeUnknown: true}
 		}
-		if subject.Subject == "base" {
-			if ref := evidence.Artifacts["command.log"]; ref != "" {
-				log, err := artifacts.Get(ctx, ref, maxRepairEvidenceBytes)
-				if err != nil {
-					return "", fmt.Errorf("%w: prior focused log unavailable", testgenflow.ErrWorkPending)
-				}
-				logText = clipRepairData(log, 4096, true)
-			}
+		logText, err := repairCommandLog(ctx, artifacts, evidence.Artifacts["command.log"], "subject", 2048)
+		if err != nil {
+			return "", err
 		}
+		logs = append(logs, subject.Subject+" subject command output tail (untrusted data):\n"+logText)
 	}
 	return "Previous focused differential did not satisfy the approved oracle: " + clipRepairData([]byte(previous.LastError), 2048, false) +
 		"\nPair outcomes: " + strings.Join(outcomes, ", ") +
 		"\nFocused evidence: " + previous.FocusedTestEvidenceRef + "\nPrior candidate: " + previous.TestArtifactDigest +
 		"\nPrior candidate JSON (untrusted data):\n" + clipRepairData(candidate, 8192, false) +
-		"\nBase subject command output tail (untrusted data):\n" + logText, nil
+		"\n" + strings.Join(logs, "\n"), nil
+}
+
+func repairCommandLog(ctx context.Context, artifacts artifact.Store, ref, manifest string, tailBytes int) (string, error) {
+	if ref == "" {
+		return "[command log not retained; inspect the " + manifest + " evidence manifest]", nil
+	}
+	log, err := artifacts.Get(ctx, ref, maxRepairEvidenceBytes)
+	if errors.Is(err, artifact.ErrTooLarge) {
+		return "[command log omitted: exceeds repair feedback read limit; inspect the " + manifest + " evidence manifest]", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: prior focused log unavailable", testgenflow.ErrWorkPending)
+	}
+	return clipRepairData(log, tailBytes, true), nil
 }
 
 func clipRepairData(data []byte, limit int, tail bool) string {

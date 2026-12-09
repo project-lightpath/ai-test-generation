@@ -1,6 +1,8 @@
 # Contracts
 
-Own versioned schemas and compatibility rules for requests, VPE/VEX input, policy decisions, objectives, plans, checkpoints, generation, execution, quality, provenance, and signed evidence.
+Own versioned schemas and compatibility rules for ATG requests, policy decisions,
+objectives, plans, checkpoints, generation, execution, quality, provenance, and
+signed evidence.
 
 ## Version 1
 
@@ -26,7 +28,8 @@ negative fixtures in `invalid/` are validated with the optional JSON Schema
 test dependency.
 
 Individual schema validation is supplemented by cross-document integrity
-checks in `src/atg/domain/contract_integrity.py`. These checks ensure that
+checks in `scripts/contract_integrity.py`, run by `scripts/validate_contracts.py`
+with dependencies from `requirements-contracts.txt`. These checks ensure that
 plans, generations, executions, quality results, provenance, and signed
 differentials belong to the same run and resolve their referenced IDs.
 
@@ -43,8 +46,10 @@ documented in `docs/architecture/contract-distribution-and-api.md`.
 
 VEX and VPE policy inputs remain intentionally deferred until their upstream
 formats, ownership, and authentication/delivery contracts are confirmed. The
-request contract currently carries generic source and policy references without
-inventing those upstream schemas.
+request contract requires a generic source reference and makes the policy
+decision reference optional. A non-VPE source does not need a placeholder VPE
+request or policy decision. This does not waive admission's authorization checks
+or any policy required for the selected input and environment.
 
 ## Rules
 
@@ -60,4 +65,5 @@ inventing those upstream schemas.
 
 ## Integration
 
-Service domain and adapter code consume contracts through `src/atg/ports/`. Contract changes require review from every affected workstream.
+Service components consume the versioned contracts at their boundaries. Contract
+changes require review from every affected workstream.

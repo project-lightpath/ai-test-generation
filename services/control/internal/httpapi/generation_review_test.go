@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -33,6 +35,34 @@ func TestValidReviewerBindsReviewGateMode(t *testing.T) {
 	artifact.ReviewGateMode = "automatic"
 	if ValidReviewer(artifact) {
 		t.Fatal("automatic gate accepted outside model generation mode")
+	}
+}
+
+func TestGenerationReconciliationMapsApplyConflicts(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	for _, tt := range []struct {
+		err  error
+		want int
+		code string
+	}{
+		{testgenflow.ErrInvalidEvent, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrInvalidRun, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrEventConflict, http.StatusConflict, "generation_reconciliation_conflict"},
+		{testgenflow.ErrInvalidTransition, http.StatusConflict, "generation_reconciliation_not_applicable"},
+		{errors.New("backend unavailable"), http.StatusServiceUnavailable, "generation_reconciliation_unavailable"},
+	} {
+		t.Run(tt.err.Error(), func(t *testing.T) {
+			f.api.ReconcileGeneration = func(_ context.Context, runID string, revision int64) (testgenflow.Run, error) {
+				if runID != "test-run" || revision != 4 {
+					t.Fatalf("reconcile got %q at revision %d", runID, revision)
+				}
+				return testgenflow.Run{}, fmt.Errorf("apply recovery: %w", tt.err)
+			}
+			response := testGenerationRequest(NewTestGenerationHandler(f.api), http.MethodPost, "/test-generation-runs/test-run/reconcile", `{"expected_revision":4}`, "", f.api.Config.BearerToken)
+			if response.Code != tt.want || !strings.Contains(response.Body.String(), `"`+tt.code+`"`) {
+				t.Fatalf("reconcile = %d %s; want %d %s", response.Code, response.Body.String(), tt.want, tt.code)
+			}
+		})
 	}
 }
 
@@ -65,6 +95,21 @@ func TestGenerationReviewCreateUsesServerPolicyAndRequiresAuthentication(t *test
 	}
 }
 
+func TestGenerationCreateEnforcesRequiredReviewModeBeforeAdmission(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.ReviewGateMode = "automatic"
+	const body = `{"objective":"Verify the specified behavior","required_review_mode":"manual"}`
+	response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "require-manual", f.api.Config.BearerToken)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "required_review_mode_mismatch") || len(f.repository.runs) != 0 {
+		t.Fatalf("review mismatch did not stop admission: %d %s", response.Code, response.Body.String())
+	}
+	f.api.Config.ReviewGateMode = "manual"
+	response = testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "require-manual", f.api.Config.BearerToken)
+	if response.Code != http.StatusCreated || len(f.repository.runs) != 1 {
+		t.Fatalf("matching review mode did not admit request: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	f.api.Config.GenerationContextMode = testgenflow.ContextModeProfileDiscovery
@@ -77,6 +122,165 @@ func TestGenerationCreateUsesProfileDiscoveryWithoutClientSourcePaths(t *testing
 	generation := body.Run.Request.Generation
 	if generation == nil || generation.ContextMode != testgenflow.ContextModeProfileDiscovery || len(generation.ContextPaths) != 0 || string(generation.ContextInput) != `{"references":[{"path":"src/example/Service.java"}],"origin":"user"}` || generation.PolicyDigest != f.api.Config.GenerationPolicyDigest {
 		t.Fatalf("generation request did not preserve opaque context alongside discovery: %#v", generation)
+	}
+}
+
+func TestCanonicalAdmissionRetainsReadinessDecisionAcrossReplay(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
+	repoReady := false
+	probes := 0
+	handler := NewHandler(Dependencies{Postgres: true, ArtifactStore: true, Provider: true, ExecutionOptional: true,
+		TestGeneration: f.api, ApplicationReady: func(context.Context) error {
+			probes++
+			if !repoReady {
+				return errors.New("worker readiness failed")
+			}
+			return nil
+		}})
+	payload := `{"canonical_objective":{"contract":"atg.objective","version":"1.0","objective_id":"objective-display","statement":"Verify display formatting","kind":"behavior","priority":"medium","acceptance":["Display matches expected format"],"evidence_refs":[]},"requested_capabilities":["local-test-generation"]}`
+	create := func(key string, want int) testgenflow.Run {
+		t.Helper()
+		response := testGenerationRequest(handler, http.MethodPost, "/test-generation-runs", payload, key, f.api.Config.BearerToken)
+		var body TestGenerationResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != want {
+			t.Fatalf("create = %d %s, decode: %v", response.Code, response.Body.String(), err)
+		}
+		return body.Run
+	}
+	response := testGenerationRequest(handler, http.MethodGet, "/readiness", "", "", "")
+	var platform testgenflow.PlatformReadiness
+	if err := json.Unmarshal(response.Body.Bytes(), &platform); err != nil || response.Code != http.StatusOK || platform.Status != "blocked" {
+		t.Fatalf("platform readiness = %d %s, decode: %v", response.Code, response.Body.String(), err)
+	}
+	blocked := create("readiness-blocked", http.StatusCreated)
+	var docs struct {
+		Readiness testgenflow.PlatformReadiness `json:"readiness"`
+		Result    struct {
+			ReadinessID string `json:"platform_readiness_id"`
+			Status      string `json:"status"`
+		} `json:"result"`
+		Terminal struct {
+			Status string `json:"status"`
+		} `json:"terminal"`
+	}
+	if err := json.Unmarshal(blocked.Admission, &docs); err != nil || blocked.Status != testgenflow.StatusBlocked ||
+		blocked.Revision != 1 || docs.Readiness.Status != "blocked" || docs.Readiness.ID != docs.Result.ReadinessID ||
+		docs.Result.Status != "blocked" || docs.Terminal.Status != "blocked" || blocked.AttemptCount() != 0 {
+		t.Fatalf("readiness did not block admission before dispatch: %s (%v)", blocked.Admission, err)
+	}
+	repoReady = true
+	if replay := create("readiness-blocked", http.StatusOK); replay.RunID != blocked.RunID || !bytes.Equal(replay.Admission, blocked.Admission) {
+		t.Fatal("recovery rewrote the retained blocked admission")
+	}
+	admitted := create("readiness-ready", http.StatusCreated)
+	if admitted.Status != testgenflow.StatusQueued {
+		t.Fatalf("healthy request status = %s", admitted.Status)
+	}
+	repoReady = false
+	if replay := create("readiness-ready", http.StatusOK); replay.RunID != admitted.RunID || !bytes.Equal(replay.Admission, admitted.Admission) {
+		t.Fatal("outage rewrote the retained admitted decision")
+	}
+	if probes != 3 {
+		t.Fatalf("expected one status and two fresh admission probes, got %d", probes)
+	}
+}
+
+func TestCanonicalAdmissionRejectsMalformedObjectiveBeforeAdmission(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "operator", TenantID: "local", AuthorizationRef: "local-auth"}
+	const valid = `{"contract":"atg.objective","version":"1.0","objective_id":"test-objective","statement":"Verify routine behavior","kind":"behavior","priority":"medium","acceptance":["The expected result is returned"],"evidence_refs":[]}`
+	for name, objective := range map[string]string{
+		"wrong type":       `[]`,
+		"unknown field":    strings.TrimSuffix(valid, "}") + `,"surprise":true}`,
+		"wrong version":    strings.Replace(valid, `"1.0"`, `"2.0"`, 1),
+		"blank criterion":  strings.Replace(valid, `"The expected result is returned"`, `" "`, 1),
+		"missing evidence": strings.Replace(valid, `,"evidence_refs":[]`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"canonical_objective":` + objective + `,"requested_capabilities":["local-test-generation"]}`
+			response := testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, "reject-objective", f.api.Config.BearerToken)
+			if response.Code != http.StatusBadRequest || len(f.repository.runs) != 0 {
+				t.Fatalf("malformed objective reached admission: %d %s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestCanonicalAdmissionUsesAuthenticatedPrincipalAndPinnedSource(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
+	create := func(body, key, token string) *httptest.ResponseRecorder {
+		return testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, key, token)
+	}
+	payload := `{"canonical_objective":{"contract":"atg.objective","version":"1.0","objective_id":"objective-display","statement":"Verify the account display format","kind":"behavior","priority":"medium","acceptance":["The display uses the expected format"],"evidence_refs":[]},"context_input":{"scenario_label":"demo-display"},"requested_capabilities":["local-test-generation"]}`
+	token := f.api.Config.BearerToken
+	if response := create(payload, "unauthorized", "wrong-token"); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admission status = %d", response.Code)
+	}
+	for _, invalid := range []string{`{"objective":"bypass canonical admission"}`, strings.TrimSuffix(payload, "}") + `,"requested_by":"spoofed"}`} {
+		if response := create(invalid, "malformed", token); response.Code != http.StatusBadRequest {
+			t.Fatalf("invalid admission status = %d: %s", response.Code, response.Body.String())
+		}
+	}
+	if len(f.repository.runs) != 0 {
+		t.Fatal("invalid or unauthenticated input created a run")
+	}
+	decode := func(response *httptest.ResponseRecorder, expected int) testgenflow.Run {
+		t.Helper()
+		var body TestGenerationResponse
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != expected {
+			t.Fatalf("admission response = %d %s, decode error = %v", response.Code, response.Body.String(), err)
+		}
+		return body.Run
+	}
+	admitted := decode(create(payload, "non-vpe", token), http.StatusCreated)
+	var docs struct {
+		Request struct {
+			RunID         string   `json:"run_id"`
+			RequestedBy   string   `json:"requested_by"`
+			TenantID      string   `json:"tenant_id"`
+			Authorization string   `json:"authorization_ref"`
+			ObjectiveIDs  []string `json:"objective_ids"`
+			Repository    struct{ ID, Version string }
+			Source        struct {
+				ContentDigest string `json:"content_digest"`
+				Identity      struct{ Kind, Digest string }
+			}
+		}
+		Result struct{ Status string }
+	}
+	if err := json.Unmarshal(admitted.Admission, &docs); err != nil || admitted.Status != testgenflow.StatusQueued || docs.Result.Status != "admitted" ||
+		docs.Request.RunID != admitted.RunID || docs.Request.RequestedBy != "local-operator" || docs.Request.TenantID != "demo-team" || docs.Request.Authorization != "local-test-policy" ||
+		!slices.Equal(docs.Request.ObjectiveIDs, []string{"objective-display"}) || docs.Request.Repository.ID != f.api.Config.RepositoryURL || docs.Request.Repository.Version != f.api.Config.PinnedRevision ||
+		docs.Request.Source.Identity.Kind != "operator-submission" || docs.Request.Source.ContentDigest != docs.Request.Source.Identity.Digest || !strings.HasPrefix(docs.Request.Source.ContentDigest, "sha256:") {
+		t.Fatalf("canonical request lost its source/objective/repository/principal binding: %s (%v)", admitted.Admission, err)
+	}
+	if replay := decode(create(payload, "non-vpe", token), http.StatusOK); replay.RunID != admitted.RunID || !bytes.Equal(replay.Admission, admitted.Admission) {
+		t.Fatal("exact replay did not return the retained admission")
+	}
+	blockedPayload := strings.Replace(payload, "local-test-generation", "unsupported-capability", 1)
+	if response := create(blockedPayload, "non-vpe", token); response.Code != http.StatusConflict {
+		t.Fatalf("changed request reused idempotency key: %d", response.Code)
+	}
+	blocked := decode(create(blockedPayload, "blocked-non-vpe", token), http.StatusCreated)
+	var denied map[string]json.RawMessage
+	if err := json.Unmarshal(blocked.Admission, &denied); err != nil || blocked.Status != testgenflow.StatusBlocked || !bytes.Contains(denied["terminal"], []byte(`"status":"blocked"`)) || blocked.EvidenceRef != "" || blocked.AttemptCount() != 0 {
+		t.Fatalf("required check did not create an evidence-free terminal outcome: %#v (%v)", blocked, err)
+	}
+	var result, terminal struct {
+		AdmissionID   string `json:"admission_id"`
+		RequestDigest string `json:"request_digest"`
+	}
+	if err := json.Unmarshal(denied["result"], &result); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(denied["terminal"], &terminal); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(denied["request"]))
+	if result.AdmissionID == "" || terminal != result || result.RequestDigest != digest {
+		t.Fatalf("terminal or admission digest does not bind the retained request: admission=%#v terminal=%#v expected=%s", result, terminal, digest)
 	}
 }
 
@@ -99,10 +303,10 @@ func TestGenerationReviewIdentityIsServerOwnedAndPlanApprovalResumesRun(t *testi
 		})
 	}
 	approved := f.review(t, run, body)
-	if approved.Status != testgenflow.StatusRunning || approved.Stage != testgenflow.StageGenerate || approved.Checkpoint != nil || approved.Revision != run.Revision+1 || len(approved.Reviews) != 1 || f.approvalCalls != 0 {
+	if approved.Status != testgenflow.StatusRunning || approved.Stage != testgenflow.StageGenerate || approved.Checkpoint != nil || approved.Revision != run.Revision+1 || len(approved.Reviews) != 2 || f.approvalCalls != 0 {
 		t.Fatalf("plan approval did not resume generation without code retention: %#v", approved)
 	}
-	review := approved.Reviews[0]
+	review := approved.Reviews[len(approved.Reviews)-1]
 	if review.DecisionID != body["decision_id"] || review.CheckpointID != run.Checkpoint.ID || review.ArtifactRef != run.Checkpoint.ArtifactRef || review.Attempt != 1 || review.Stage != "plan" || review.Action != "approve" || review.ReviewerID != "unit-reviewer" || review.ReviewerRole != "reviewer" || review.AuthorizationRef != "authz:test" || review.Rationale != body["rationale"] || len(review.ExpectedTestIDs) != 0 || review.ApprovedTestArtifactDigest != "" || !review.DecidedAt.Equal(f.now.Truncate(time.Microsecond)) {
 		t.Fatalf("plan approval lost scope, attribution, or canonical decision time: %#v", review)
 	}
@@ -200,12 +404,12 @@ func TestGenerationCodeApprovalRetainsCanonicalArtifactWithHumanInventory(t *tes
 	body := generationReviewBody(run, "approve", ids)
 	approved := f.review(t, run, body)
 	wantIDs := []string{"test:generated/alpha", "test:generated/beta"}
-	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || approved.Stage != testgenflow.StageGenerate || len(approved.Reviews) != 2 || f.approvalCalls != 1 || !reflect.DeepEqual(f.receivedIDs, [][]string{wantIDs}) || !slices.Equal(f.receivedRefs, []string{run.Checkpoint.ArtifactRef}) {
+	if approved.Status != testgenflow.StatusRunning || approved.Checkpoint != nil || approved.Stage != testgenflow.StageGenerate || len(approved.Reviews) != 3 || f.approvalCalls != 1 || !reflect.DeepEqual(f.receivedIDs, [][]string{wantIDs}) || !slices.Equal(f.receivedRefs, []string{run.Checkpoint.ArtifactRef}) {
 		t.Fatalf("code approval did not bind independent inventory/current artifact: run=%#v calls=%d ids=%v refs=%v", approved, f.approvalCalls, f.receivedIDs, f.receivedRefs)
 	}
 	wantBytes := generationReviewArtifact(t, wantIDs)
 	wantDigest := artifact.Digest(wantBytes)
-	review := approved.Reviews[1]
+	review := approved.Reviews[len(approved.Reviews)-1]
 	if review.ApprovedTestArtifactDigest != wantDigest || !slices.Equal(review.ExpectedTestIDs, wantIDs) || review.ArtifactRef != run.Checkpoint.ArtifactRef || review.CheckpointID != run.Checkpoint.ID || review.ReviewerID != f.api.Config.ReviewerID || review.AuthorizationRef != f.api.Config.ReviewAuthorizationRef {
 		t.Fatalf("persisted code approval lost content or human scope: %#v", review)
 	}
@@ -285,7 +489,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	run := f.planCheckpoint(t)
 	planBody := generationReviewBody(run, "approve", nil)
 	run = f.review(t, run, planBody)
-	planDecision := run.Reviews[0]
+	planDecision := run.Reviews[len(run.Reviews)-1]
 	if planDecision.DecidedAt.Nanosecond() != 123456000 {
 		t.Fatalf("decision time lost expected microsecond projection: %s", planDecision.DecidedAt)
 	}
@@ -302,7 +506,7 @@ func TestGenerationReviewReplayPreservesFractionalTimeAcrossLaterPhasesAndCancel
 	}
 	codeBody := generationReviewBody(run, "approve", []string{"example.GeneratedTest#alpha"})
 	run = f.review(t, run, codeBody)
-	approvedDigest := run.Reviews[1].ApprovedTestArtifactDigest
+	approvedDigest := run.Reviews[len(run.Reviews)-1].ApprovedTestArtifactDigest
 	// These are synthetic ledger observations, not model or Maven execution.
 	run = f.apply(t, run, testgenflow.Event{Type: testgenflow.EventGenerationCompleted, ChangedTestPaths: []string{"src/test/java/example/GeneratedTest.java"}, PatchDigest: artifact.Digest([]byte("synthetic patch observation")), TestArtifactDigest: approvedDigest})
 	if run.Stage != testgenflow.StageFocusedTest {
@@ -380,7 +584,7 @@ func TestGenerationWaitingReviewCancellationReplaysWithoutGrantingApproval(t *te
 	beforeEvents := len(f.repository.events[run.RunID])
 	response := testGenerationRequest(f.handler, http.MethodPost, path, body, "cancel-waiting-model", f.api.Config.BearerToken)
 	var pending TestGenerationResponse
-	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil || response.Code != http.StatusAccepted || pending.Run.Status != testgenflow.StatusCancelRequested || pending.Run.Checkpoint != nil || pending.Run.CancelRequestedAt == nil || !pending.Run.CancelRequestedAt.Equal(f.now.Truncate(time.Microsecond)) || len(pending.Run.Reviews) != 0 || f.approvalCalls != 0 || len(f.repository.events[run.RunID]) != beforeEvents+1 {
+	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil || response.Code != http.StatusAccepted || pending.Run.Status != testgenflow.StatusCancelRequested || pending.Run.Checkpoint != nil || pending.Run.CancelRequestedAt == nil || !pending.Run.CancelRequestedAt.Equal(f.now.Truncate(time.Microsecond)) || len(pending.Run.Reviews) != 1 || f.approvalCalls != 0 || len(f.repository.events[run.RunID]) != beforeEvents+1 {
 		t.Fatalf("waiting model cancellation fabricated review/termination: %d %s %v", response.Code, response.Body.String(), err)
 	}
 	f.now = f.now.Add(48 * time.Hour)
@@ -502,6 +706,8 @@ func (f *generationReviewTestAPI) planCheckpoint(t *testing.T) testgenflow.Run {
 	} {
 		run = f.apply(t, run, event)
 	}
+	analysis := f.checkpoint(t, run, "analysis")
+	run = f.review(t, analysis, generationReviewBody(analysis, "approve", nil))
 	return f.checkpoint(t, run, "plan")
 }
 
@@ -512,7 +718,8 @@ func (f *generationReviewTestAPI) checkpoint(t *testing.T, run testgenflow.Run, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := testgenflow.GenerationCheckpoint{ID: testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, ref.Digest), Stage: stage, ArtifactRef: ref.Digest, Attempt: run.AttemptCount(), ExpiresAt: f.now.Truncate(time.Microsecond).Add(time.Hour)}
+	checkpoint := testgenflow.GenerationCheckpoint{Stage: stage, ArtifactRef: ref.Digest, Attempt: run.AttemptCount(), IssuedRevision: run.Revision + 1, ExpiresAt: f.now.Truncate(time.Microsecond).Add(time.Hour)}
+	checkpoint.ID = testgenflow.GenerationCheckpointID(run.RunID, run.RequestDigest, run.AttemptCount(), stage, ref.Digest, checkpoint.IssuedRevision)
 	return f.apply(t, run, testgenflow.Event{Type: testgenflow.EventGenerationCheckpointRequested, Checkpoint: &checkpoint})
 }
 

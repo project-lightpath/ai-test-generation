@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -205,6 +206,7 @@ type fakeEngine struct {
 	lostCreate, lostStart, lostAdmit, lostSeal bool
 	resultChange                               func(*Result)
 	statusOverride                             string
+	completionObservations                     []string
 	store                                      *memoryStore
 	removed                                    int
 }
@@ -295,6 +297,11 @@ func (f *fakeEngine) command(_ context.Context, input []byte, _ int64, args ...s
 		action := args[i+3]
 		switch action {
 		case "status":
+			if j.status == "complete" && len(f.completionObservations) > 0 {
+				status := f.completionObservations[0]
+				f.completionObservations = f.completionObservations[1:]
+				return []byte(status), nil
+			}
 			if f.statusOverride != "" {
 				return []byte(f.statusOverride), nil
 			}
@@ -581,6 +588,58 @@ func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	}
 }
 
+func TestStageReobservesInvalidStatusWithoutRedispatch(t *testing.T) {
+	const unexpected = "unexpected payload must not be logged"
+	for _, tc := range []struct {
+		name         string
+		observations []string
+		wantUnknown  bool
+	}{
+		{"transient", []string{"", unexpected}, false},
+		{"persistent", []string{"", "", "", "complete"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(logger) })
+			w, f, r, _ := fixture(t)
+			f.completionObservations = tc.observations
+			result, err := w.RunStage(t.Context(), StageRequest{Work: r, Phase: "analyze"})
+			if tc.wantUnknown {
+				var failure *testgenflow.WorkerFailure
+				if !errors.As(err, &failure) || !failure.OutcomeUnknown || !strings.Contains(err.Error(), "empty response") || len(f.completionObservations) != 1 {
+					t.Fatalf("persistent status must remain unknown after bounded observations: %v", err)
+				}
+			} else if err != nil || result.Status != "completed" || result.ArtifactRef == "" {
+				t.Fatalf("transient status did not recover the same result: %+v %v", result, err)
+			}
+			creates, starts, credentials := 0, 0, 0
+			for _, args := range f.calls {
+				switch args[0] {
+				case "create":
+					creates++
+				case "start":
+					starts++
+				case "exec":
+					if args[len(args)-1] == "credential" {
+						credentials++
+					}
+				}
+			}
+			if creates != 1 || starts != 1 || credentials != 1 {
+				t.Fatalf("status recovery redispatched work: create=%d start=%d credential=%d", creates, starts, credentials)
+			}
+			if !strings.Contains(logs.String(), `"response_class":"empty","stdout_bytes":0,"exec_exit_code":0`) || strings.Contains(logs.String(), unexpected) {
+				t.Fatal("status metadata missing or malformed reply leaked to logs")
+			}
+			if !tc.wantUnknown && !strings.Contains(logs.String(), fmt.Sprintf(`"response_class":"unrecognized","stdout_bytes":%d,"exec_exit_code":0`, len(unexpected))) {
+				t.Fatal("transient malformed reply metadata missing")
+			}
+		})
+	}
+}
+
 func TestReconcileMissingNeverCreates(t *testing.T) {
 	w, f, r, _ := fixture(t)
 	r.ReconcileOnly = true
@@ -627,6 +686,39 @@ func TestResultIndependentValidationAndRedaction(t *testing.T) {
 			}
 			if err := w.CleanupRun(context.Background(), r.RunID); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestResultValidatesProviderRequestObservations(t *testing.T) {
+	w, _, work, _ := fixture(t)
+	task, taskRaw, err := w.task(t.Context(), StageRequest{Work: work, Phase: "analyze"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := fixtureResult(task, taskRaw)
+	elapsed, size, status := int32(303000), int32(42000), 504
+	valid := ProviderRequest{StartedAt: time.Now().UTC(), ElapsedMS: &elapsed, RequestBytes: &size,
+		Outcome: "http_response", HTTPStatus: &status, RequestID: "req-fixture-1"}
+	result.ProviderRequests = []ProviderRequest{valid}
+	raw, _ := json.Marshal(result)
+	decoded, err := validateResult(raw, taskRaw, task, fixturePhaseCodec{})
+	if err != nil || len(decoded.ProviderRequests) != 1 || decoded.ProviderRequests[0].RequestID != valid.RequestID ||
+		*decoded.ProviderRequests[0].HTTPStatus != 504 {
+		t.Fatalf("valid provider observation lost: %+v %v", decoded.ProviderRequests, err)
+	}
+	for name, change := range map[string]func(*ProviderRequest){
+		"raw header text":  func(observation *ProviderRequest) { observation.RequestID = "not a correlation ID" },
+		"missing duration": func(observation *ProviderRequest) { observation.ElapsedMS = nil },
+		"transport status": func(observation *ProviderRequest) { observation.Outcome = "transport_timeout" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			result.ProviderRequests[0] = valid
+			change(&result.ProviderRequests[0])
+			raw, _ := json.Marshal(result)
+			if _, err := validateResult(raw, taskRaw, task, fixturePhaseCodec{}); err == nil {
+				t.Fatal("invalid provider observation accepted")
 			}
 		})
 	}

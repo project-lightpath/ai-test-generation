@@ -85,6 +85,9 @@ func buildQualityPlan(work testgenflow.WorkRequest, materialization qualityMater
 	if err != nil {
 		return qualityPlanDocument{}, err
 	}
+	if approval.PlanRevision < 1 {
+		return qualityPlanDocument{}, fmt.Errorf("approved Plan has no server-owned artifact revision")
+	}
 	if len(approvedPlan.Scenarios) == 0 || strings.TrimSpace(approvedPlan.Summary) == "" {
 		return qualityPlanDocument{}, fmt.Errorf("reviewed Plan lacks scenarios or summary")
 	}
@@ -94,7 +97,7 @@ func buildQualityPlan(work testgenflow.WorkRequest, materialization qualityMater
 	doc := qualityPlanDocument{
 		Contract: "atg.plan", Version: "1.0", PlanID: approval.CheckpointID, RunID: work.RunID,
 		AnalysisID: analysisArtifact.ArtifactID, AnalysisArtifact: analysisArtifact, AnalysisRevision: work.Attempt,
-		Subject: base, PlanRevision: int64(approval.Attempt), Status: "approved", CreatedAt: planOp.UpdatedAt.UTC(),
+		Subject: base, PlanRevision: approval.PlanRevision, Status: "approved", CreatedAt: planOp.UpdatedAt.UTC(),
 		ProvenanceRef: plan.ArtifactRef, ArtifactRefs: []string{analysis.ArtifactRef, plan.ArtifactRef, materialization.SourceRef},
 		AllowedPaths: []string{qualityAllowedPath}, ApprovedBy: approval.ReviewerID, Gaps: slices.Clone(approvedPlan.Limitations),
 	}
@@ -270,7 +273,7 @@ func buildQualityGeneration(work testgenflow.WorkRequest, materialization qualit
 	planBytes, err := json.Marshal(plan)
 	if err != nil || planDigest != artifact.Digest(planBytes) || plan.PlanID != planApproval.CheckpointID || plan.Subject != base ||
 		plan.Status != "approved" || plan.Version != "1.0" || plan.Contract != "atg.plan" || plan.RunID != work.RunID ||
-		plan.PlanRevision != int64(work.Attempt) || plan.ProvenanceRef != materialization.PlanRef || plan.ApprovedBy != planApproval.ReviewerID ||
+		plan.PlanRevision != planApproval.PlanRevision || plan.ProvenanceRef != materialization.PlanRef || plan.ApprovedBy != planApproval.ReviewerID ||
 		!slices.Equal(plan.AllowedPaths, []string{qualityAllowedPath}) {
 		return qualityGenerationDocument{}, fmt.Errorf("canonical Plan does not bind the accepted Plan approval")
 	}
@@ -281,6 +284,9 @@ func buildQualityGeneration(work testgenflow.WorkRequest, materialization qualit
 	codeApproval, err := qualityDocumentApproval(work, reviews, "code", code.ArtifactRef)
 	if err != nil {
 		return qualityGenerationDocument{}, err
+	}
+	if codeApproval.PlanCheckpointID != planApproval.CheckpointID || codeApproval.PlanRevision != planApproval.PlanRevision {
+		return qualityGenerationDocument{}, fmt.Errorf("Code approval does not bind the accepted Plan artifact revision")
 	}
 	if codeApproval.ApprovedTestArtifactDigest != work.TestArtifactDigest || codeApproval.DecidedAt.Before(planApproval.DecidedAt) || !qualityApprovedTests(codeApproval.ExpectedTestIDs, materialization.Objectives) {
 		return qualityGenerationDocument{}, fmt.Errorf("selected Code approval differs from the accepted test inventory")
@@ -407,7 +413,7 @@ func qualityDocumentApproval(work testgenflow.WorkRequest, reviews []testgenflow
 		if r.Attempt != work.Attempt || r.Stage != phase || r.Action != "approve" {
 			continue
 		}
-		if approval.DecisionID != "" || r.ArtifactRef != ref || r.CheckpointID != testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref) ||
+		if approval.DecisionID != "" || r.ArtifactRef != ref || phase == "plan" && r.PlanRevision < 1 || r.CheckpointID != testgenflow.GenerationCheckpointID(work.RunID, work.RequestDigest, work.Attempt, phase, ref, r.CheckpointRevision) ||
 			!qualityDocumentID.MatchString(r.DecisionID) || !qualityDocumentID.MatchString(r.ReviewerID) || !qualityDocumentID.MatchString(r.AuthorizationRef) ||
 			strings.TrimSpace(r.ReviewerRole) == "" || r.DecidedAt.IsZero() {
 			return testgenflow.GenerationReview{}, fmt.Errorf("ambiguous or unbound %s approval", phase)

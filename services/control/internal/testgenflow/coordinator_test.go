@@ -494,6 +494,22 @@ func coordinatorTestRun(t *testing.T, id string) Run {
 	return run
 }
 
+func TestCoordinatorExpiresReviewAndReturnsRunToClaimableStage(t *testing.T) {
+	repository := newMemoryRepository()
+	waiting := waitingModelReview(t, startGeneration(t, modelRun(t)), "plan")
+	if _, created, err := repository.CreateRun(context.Background(), waiting); err != nil || !created {
+		t.Fatalf("create waiting run = created %t, err %v", created, err)
+	}
+	coordinator := Coordinator{
+		Repository: repository,
+		Now:        func() time.Time { return waiting.Checkpoint.ExpiresAt.Add(time.Second) },
+	}
+	updated, err := coordinator.Advance(context.Background(), waiting.RunID)
+	if err != nil || updated.Status != StatusRunning || updated.Checkpoint != nil || len(updated.ExpiredCheckpointIDs) != 1 || updated.ExpiredCheckpointIDs[0] != waiting.Checkpoint.ID {
+		t.Fatalf("expired review transition = %#v, err %v", updated, err)
+	}
+}
+
 type fakeTestGenerationWorkers struct {
 	resolvedCommit    string
 	sourceErr         error

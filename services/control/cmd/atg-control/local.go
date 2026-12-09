@@ -45,6 +45,13 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 	if len(token) < 24 || strings.ContainsAny(token, "\x00\r\n") {
 		return nil, errors.New("development bearer token must contain at least 24 characters and no line breaks")
 	}
+	admissionPrincipal := testgenflow.AdmissionPrincipal{
+		RequesterID: getenv("ATG_LOCAL_ADMISSION_REQUESTER_ID"), TenantID: getenv("ATG_LOCAL_ADMISSION_TENANT_ID"),
+		AuthorizationRef: getenv("ATG_LOCAL_ADMISSION_AUTHORIZATION_REF"),
+	}
+	if admissionPrincipal != (testgenflow.AdmissionPrincipal{}) && (!settings.enabled || !admissionPrincipal.Valid()) {
+		return nil, errors.New("local canonical admission requires model-generation mode and all three valid ATG_LOCAL_ADMISSION identity settings")
+	}
 	profile, err := localworker.LoadProfile(getenv("ATG_LOCAL_PROFILE"))
 	if err != nil {
 		return nil, fmt.Errorf("load local development profile: %w", err)
@@ -89,7 +96,7 @@ func newLocalRuntime(ctx context.Context, getenv func(string) string, logger *sl
 		BearerToken: token, RepositoryURL: profile.RepositoryURL, PinnedRevision: profile.Commit,
 		DefaultBaseBranch: "main", Subdirectory: profile.Subdirectory, ProfileID: profile.ID,
 		ProfileVersion: profile.Version, ProfileDigest: worker.ProfileDigest(), MaxAttempts: settings.attempts,
-		InputMode: settings.mode, CompletionMode: testgenflow.CompletionModePatchOnly,
+		InputMode: settings.mode, CompletionMode: testgenflow.CompletionModePatchOnly, AdmissionPrincipal: admissionPrincipal,
 	}
 	if settings.enabled {
 		phaseAdapter = javajunit.Adapter{}
