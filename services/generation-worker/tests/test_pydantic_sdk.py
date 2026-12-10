@@ -148,6 +148,21 @@ class PydanticSDKTests(unittest.TestCase):
                         PydanticAIHarness().run(task, "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True)
                     self.assertEqual(len(requests), 1)
 
+                    citation_override = "F1"
+                    output.update(finding=None, limitations=["Expected behavior is not established."])
+                    for outcome in ("needs_evidence", "actionable"):
+                        with self.subTest(null_finding_outcome=outcome):
+                            output["outcome"] = outcome
+                            with patch("openai.AsyncOpenAI", OfflineOpenAI):
+                                result = run_task(encode(task), credential="synthetic-only", allow_model_calls=True)
+                            if outcome == "actionable":
+                                self.assertEqual(result["status"], "inconclusive")
+                                self.assertEqual(result["diagnostic"], "missing_analysis_finding")
+                            else:
+                                self.assertEqual(result["status"], "completed")
+                                self.assertEqual(result["output"]["outcome"], outcome)
+                                self.assertNotIn("finding", result["output"])
+
     def test_gateway_retry_respects_request_budget_and_status(self):
         import httpx2
         import openai

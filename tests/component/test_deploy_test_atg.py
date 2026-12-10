@@ -14,7 +14,8 @@ from scripts import deploy_test_atg as demo
 
 class DeployTestATGTests(unittest.TestCase):
     def test_application_test_gap_is_a_manual_single_revision_scenario(self):
-        args = demo.options(["--dry-run", "--scenario", "application-test-gap"])
+        with patch.dict(os.environ, {}, clear=True):
+            args = demo.options(["--dry-run", "--scenario", "application-test-gap"])
         scenario = demo.SCENARIOS[args.scenario]
         objective = json.loads((demo.HARNESS / scenario.objective).read_text())
 

@@ -313,6 +313,8 @@ class PydanticAIHarness:
                 if retried:
                     diagnostic = "; ".join(filter(None, (diagnostic, "provider_gateway_retry_used")))
                 output = result.output.output.model_dump(mode="json", exclude_unset=True)
+                if task["phase"] == "analyze" and output.get("finding") is None:
+                    output.pop("finding", None)
                 for fact in output.get("facts", []) if files else ():
                     for citation in fact["citations"]:
                         citation["path"] = files[citation.pop("file_id")]["path"]
