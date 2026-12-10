@@ -15,6 +15,8 @@ TEST_CLASS = "BalanceResponseGeneratedTest"
 TEST_METHOD = "returnsConstructorBalance"
 TEST_PATH = "src/test/java/" + PACKAGE.replace(".", "/") + f"/{TEST_CLASS}.java"
 TEST_ID = f"{PACKAGE}.{TEST_CLASS}#{TEST_METHOD}"
+FINDING_ID = "constructor-balance"
+EXPECTED_BEHAVIOR = "BalanceResponse.getBalance returns the BigDecimal supplied at construction."
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 
 
@@ -30,38 +32,52 @@ def completion(payload):
     # The worker sends prompt_bytes(task) as one JSON user message, not model instructions.
     prompt = json.loads(user_content)
     source = prompt["source"]
-    if (source["repository_url"], source["commit"]) != (REPOSITORY, COMMIT):
+    if ((source["repository_url"], source["commit"]) != (REPOSITORY, COMMIT)
+            or source.get("comparison_mode") != "single_revision" or source.get("finding_binding") is not True):
         raise ValueError("unexpected fixture source identity")
-    files = {file["path"]: file["content"] for file in source["files"]}
+    phase = prompt["phase"]
+    files = {file["path"]: file for file in source["files"]}
     if "pom.xml" not in files or TEST_PATH in files:
         raise ValueError("unexpected fixture discovery context")
-    lines = [line.strip() for line in files[SOURCE_PATH].splitlines()]
+    file = files[SOURCE_PATH]
+    lines = file["content"].removesuffix("\n").split("\n")
+    if phase == "analyze":
+        if not all(line.startswith(f"{i}|") for i, line in enumerate(lines, 1)):
+            raise ValueError("expected numbered Analyze context")
+        lines = [line.split("|", 1)[1] for line in lines]
+    lines = [line.strip() for line in lines]
     assignment = lines.index("this.balance = balance;") + 1
     getter = lines.index("public BigDecimal getBalance() {") + 1
     if lines[getter:getter + 2] != ["return balance;", "}"]:
         raise ValueError("unexpected fixture getter body")
 
     output = {"limitations": ["Deterministic fixture; no execution or approval is attested."]}
-    phase = prompt["phase"]
     if phase == "analyze":
-        output.update(summary="BalanceResponse exposes the balance supplied at construction.", facts=[{
+        output.update(outcome="actionable", summary=EXPECTED_BEHAVIOR, facts=[{
             "claim": "The constructor stores the balance and getBalance returns it.",
             "citations": [
-                {"path": SOURCE_PATH, "start_line": assignment, "end_line": assignment},
-                {"path": SOURCE_PATH, "start_line": getter, "end_line": getter + 1},
+                {"file_id": file["file_id"], "start_line": assignment, "end_line": assignment},
+                {"file_id": file["file_id"], "start_line": getter, "end_line": getter + 1},
             ],
-        }], gaps=[])
+        }], gaps=[], finding={"id": FINDING_ID, "behavior": EXPECTED_BEHAVIOR, "behavior_fact_refs": [1],
+                              "expected_behavior": EXPECTED_BEHAVIOR, "expected_behavior_basis": "attributable",
+                              "expected_fact_refs": [1]})
     elif phase == "plan":
-        output.update(summary="Plan one plain JUnit balance round-trip test.", scenarios=[{
+        analysis = prompt["prior"]["analysis"]
+        finding = analysis["finding"]
+        if (analysis["outcome"] != "actionable" or finding["id"] != FINDING_ID
+                or finding["expected_behavior"] != EXPECTED_BEHAVIOR):
+            raise ValueError("unexpected prior fixture finding")
+        output.update(finding_id=finding["id"], summary="Plan one plain JUnit balance round-trip test.", scenarios=[{
             "name": "returns the constructor balance",
             "source_paths": [SOURCE_PATH],
             "test_path": TEST_PATH,
             "test_level": "unit",
             "behavior": "BalanceResponse.getBalance returns the supplied BigDecimal.",
-            "oracle": "Assert exact BigDecimal equality with the supplied 12.34.",
+            "oracle": finding["expected_behavior"],
             "test_ids": [TEST_ID],
             "target_symbols": [f"{PACKAGE}.BalanceResponse#getBalance"],
-            "expected_outcomes": {"base": "pass", "candidate": "pass"},
+            "expected_outcomes": {"base": "pass"},
         }])
     elif phase == "code":
         output.update(summary="Add one plain JUnit balance round-trip test.", suggested_test_ids=[TEST_ID], files=[{

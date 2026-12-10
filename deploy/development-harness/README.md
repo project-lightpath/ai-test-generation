@@ -494,6 +494,9 @@ from the repository root. Results are retained under `results/ci-generation/`.
 
 ### Standalone ATG Demo With Admission
 
+Analyze's numbered lines and file IDs count against the rendered context
+budget, so an inventory that fit before numbering may now exceed the limit.
+
 Use this lane as the first FLPATH-5173 end-to-end gate, before integrating
 with SSC/Tekton or another demo host. Reuse the existing demo target profile
 and reviewed scenario. The Go control service, PostgreSQL, artifact store,
@@ -531,14 +534,17 @@ ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
 `--test-only` submits a new run for the selected scenario and keeps the verifier summary,
 logs, and API run/operation records. It doesn't change the running service's
 profile, provider, or review mode and doesn't stop it or export its database.
-Use `--port` to match the existing service. Woodstox submissions require the
-service to be in manual review mode; a mismatch is rejected before dispatch.
+Use `--port` to match the existing service. Woodstox and
+`application-test-gap` submissions require the service to be in manual review
+mode; a mismatch is rejected before dispatch.
 Use the step-by-step instructions below to observe an existing run.
 
 CreditCheck defaults to `automatic` review; these approvals are not human
-sign-off. `--scenario woodstox-inventory` requires `manual` review. For either
-scenario in manual mode, set `ATG_DEVELOPMENT_REVIEWER_ID`,
+sign-off. `--scenario woodstox-inventory` and
+`--scenario application-test-gap` require `manual` review. For either scenario
+in manual mode, set `ATG_DEVELOPMENT_REVIEWER_ID`,
 `ATG_DEVELOPMENT_REVIEWER_ROLE`, and `ATG_DEVELOPMENT_REVIEW_AUTHORIZATION_REF`.
+The accepted reviewer roles are `developer` and `reviewer`.
 The wrapper prints the local URL and temporary token file for your review
 terminal. The verifier timeout includes time spent waiting for reviews and
 checking the final evidence. It does not cancel the run.

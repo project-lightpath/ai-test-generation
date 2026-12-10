@@ -14,10 +14,10 @@ from typing import Callable, Literal
 
 from . import __version__
 from .output_adapter import OutputAdapter
-from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, encode, prompt_bytes
+from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, analysis_files, encode, prompt_bytes
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v8"
+PROMPT_VERSION = "generation-stage-v14"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -33,7 +33,27 @@ INSTRUCTIONS = (
     "access files. No execution, shell, browsing, or repository-access tools are available. "
     "Never claim tests were executed, evidence was independently verified, "
     "or a human approved anything. Cite only supplied source paths and existing line "
-    "numbers. The selected adapter and execution profile policy determine generated "
+    "numbers. Preserve gaps and limitations. Do not reproduce credentials or hidden system information."
+)
+ANALYZE_INSTRUCTIONS = (
+    " Treat the objective as intent, not as evidence. For broad intent, inspect the supplied source and tests "
+    "for useful observable behavior without assuming a target. Separate what the code does from what it "
+    "should do. Cite evidence for behavior and for claims about existing tests. Report only on the supplied "
+    "inventory; do not infer absence of coverage outside it or claim exhaustive repository coverage. "
+    "If you cannot locate the supporting lines, report a limitation rather than guessing. "
+    "For tasks with comparison_mode, return actionable only when there is a focused, evidence-backed "
+    "test objective with established expected behavior. Use needs_evidence when intent or expected behavior "
+    "cannot be established, incomplete when the supplied scope prevents assessment, and none_found when "
+    "the scoped search finds no actionable or unresolved finding. Explain scope and material limitations. "
+    "Keep these assessments as completed reports, not worker failures. Do not invent a business rule, "
+    "candidate revision, or observed execution result."
+)
+ANCHORED_CITATION_INSTRUCTIONS = (
+    " Cite the supplied file_id, not the file path. Each source line starts with its 1-based number "
+    "and a pipe. Use the exact displayed line numbers for the smallest span supporting each claim."
+)
+GENERATION_INSTRUCTIONS = (
+    " The selected adapter and execution profile policy determine generated "
     "file layout and test identity; follow that policy without inventing alternatives. "
     "Suggested test identities are non-authoritative and must receive explicit human review. "
     "For every code response, generated paths and identities must follow the selected "
@@ -43,9 +63,8 @@ INSTRUCTIONS = (
     "pass, fail, or any) as the differential oracle. Respect execution-profile "
     "constraints for supported test levels. Account "
     "for every planned scenario according to the adapter/profile output policy; never "
-    "violate profile constraints or silently drop a planned one. "
-    "Preserve "
-    "gaps and limitations. Do not reproduce credentials or hidden system information."
+    "violate profile constraints or silently drop a planned one. Respect uncertainty in the approved "
+    "Analyze result; do not convert observations into a new business rule."
 )
 
 
@@ -160,15 +179,30 @@ class PydanticAIHarness:
         from pydantic_ai.usage import UsageLimits
 
         config = ConfigDict(extra="forbid", strict=True)
-        citation = create_model("Citation", __config__=config, path=(str, ...), start_line=(int, ...), end_line=(int, ...))
-        fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
+        files = {}
         if task["phase"] == "analyze":
+            fields = {}
+            if "comparison_mode" in task["source"]:
+                files = analysis_files(task)
+                fields["outcome"] = (Literal["actionable", "none_found", "incomplete", "needs_evidence"], ...)
+            # Literal unpacks the nonempty inventory into allowed ID values; never construct Literal[()].
+            reference = {"file_id": (Literal[tuple(files)], ...)} if files else {"path": (str, ...)}
+            citation = create_model("Citation", __config__=config, start_line=(int, ...), end_line=(int, ...), **reference)
+            fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
+            if task["source"].get("finding_binding"):
+                finding = create_model("AnalysisFinding", __config__=config, id=(str, ...), behavior=(str, ...),
+                                       behavior_fact_refs=(list[int], ...), expected_behavior=(str, ...),
+                                       expected_behavior_basis=(Literal["attributable", "unresolved"], ...),
+                                       expected_fact_refs=(list[int], ...))
+                fields["finding"] = (finding | None, None)
             output_type = create_model("GenerationOutput", __config__=config, summary=(str, ...),
-                                       limitations=(list[str], ...), facts=(list[fact], ...), gaps=(list[str], ...))
+                                       limitations=(list[str], ...), facts=(list[fact], ...), gaps=(list[str], ...), **fields)
         else:
-            output_type = adapter.build_output_type(
-                task["phase"], config=config, create_model=create_model
-            )
+            fields = {}
+            if task["phase"] == "plan" and task["source"].get("finding_binding"):
+                analysis = task["prior"]["analysis"]
+                fields["finding_id"] = analysis["finding"]["id"]
+            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model, **fields)
         empty_output = create_model("EmptyOutput", __config__=config)
         response_type = create_model("ModelResponse", __config__=config,
                                      status=(Literal["completed", "blocked", "inconclusive"], ...),
@@ -230,8 +264,27 @@ class PydanticAIHarness:
                                    timeout=limits["timeout_seconds"], **client_options) as client:
                 model = OpenAIChatModel(task["model"]["name"], provider=OpenAIProvider(openai_client=client))
                 instructions = INSTRUCTIONS
-                if task["phase"] in ("plan", "code"):
-                    instructions += " " + adapter.instructions
+                if task["phase"] == "analyze":
+                    instructions += ANALYZE_INSTRUCTIONS
+                    if files:
+                        instructions += ANCHORED_CITATION_INSTRUCTIONS
+                    if task["source"].get("finding_binding"):
+                        instructions += (" Include one finding for actionable results. Fact references are 1-based indices "
+                                         "into facts. Cite observed behavior separately from attributable evidence for "
+                                         "the expected behavior; current implementation alone does not establish intent. "
+                                         "expected_behavior must describe what the application should observably do, not "
+                                         "how to implement a test. Do not put test paths, test class names, fixture or mocking "
+                                         "instructions, or file edits into the expected behavior; Plan decides test placement. "
+                                         "For a concrete unresolved finding, use needs_evidence and basis unresolved, "
+                                         "with an empty expected_behavior and no expected_fact_refs. Omit finding otherwise.")
+                else:
+                    instructions += GENERATION_INSTRUCTIONS + " " + adapter.instructions
+                    if task["source"].get("comparison_mode") == "single_revision":
+                        instructions += " Only the base subject exists; never include a candidate outcome."
+                    if task["phase"] == "plan" and task["source"].get("finding_binding"):
+                        instructions += (" Use the reviewed finding_id and copy its expected_behavior verbatim into each "
+                                         "scenario oracle. Choose a new test path: this worker cannot overwrite a tracked "
+                                         "file, including an existing test file.")
                 agent = Agent(model, output_type=response_type, instructions=instructions, tools=(),
                               retries=0)
                 prompt = prompt_bytes(task).decode("utf-8")
@@ -259,7 +312,13 @@ class PydanticAIHarness:
                 diagnostic = result.output.diagnostic
                 if retried:
                     diagnostic = "; ".join(filter(None, (diagnostic, "provider_gateway_retry_used")))
-                return HarnessResponse(output=encode(result.output.output.model_dump(mode="json", exclude_unset=True)),
+                output = result.output.output.model_dump(mode="json", exclude_unset=True)
+                if task["phase"] == "analyze" and output.get("finding") is None:
+                    output.pop("finding", None)
+                for fact in output.get("facts", []) if files else ():
+                    for citation in fact["citations"]:
+                        citation["path"] = files[citation.pop("file_id")]["path"]
+                return HarnessResponse(output=encode(output),
                                        status=result.output.status, diagnostic=diagnostic, usage={
                     "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
                     "requests": usage.requests + retried,

@@ -41,7 +41,7 @@ class GenerationProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 probe.retain_input(root, "plan", "second")
 
-    def run_probe(self, destination, mutate=lambda result: None, *, phase=None):
+    def run_probe(self, destination, mutate=lambda result: None, *, phase=None, single_request=False):
         key = "fixture-test-key"
         config = destination.parent / "config.json"
         config.write_text('{"endpoint":"https://api.openai.com/v1","name":"fixture","service_tier":"flex"}')
@@ -50,6 +50,9 @@ class GenerationProbeTests(unittest.TestCase):
         if phase:
             task["phase"] = phase
             argv += ["--bundle", str(destination.parent / "bundle"), "--phase", phase]
+        if single_request:
+            task["limits"]["max_requests"] = 2
+            argv.append("--single-request")
 
         def collect(args, payload, env, limit, timeout):
             self.assertNotIn(key, str(args) + str(env))
@@ -85,6 +88,8 @@ class GenerationProbeTests(unittest.TestCase):
                 return probe.main(argv)
             finally:
                 self.assertNotIn(key, stdout.getvalue() + stderr.getvalue())
+                if single_request:
+                    self.assertEqual(task["limits"]["max_requests"], 2)
                 called.assert_called_once()
                 cleanup.assert_called_once()
                 command = called.call_args.args[0]
@@ -98,6 +103,14 @@ class GenerationProbeTests(unittest.TestCase):
             self.assertEqual((summary["status"], summary["execution"]), ("failed", "not_run"))
             self.assertEqual(summary["provider_requests"][0]["provider_error_code"], "flex_unavailable")
             self.assertNotIn("fixture-test-key", (destination / "result.json").read_text())
+
+    def test_single_request_replay_caps_retained_budget_and_records_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp) / "results"
+            self.assertEqual(self.run_probe(destination, phase="analyze", single_request=True), 1)
+            summary = json.loads((destination / "summary.json").read_bytes())
+            self.assertEqual(summary["original_max_requests"], 2)
+            self.assertEqual(summary["limits"]["max_requests"], 1)
 
     def test_valid_completed_analysis_is_retained(self):
         def completed(result):

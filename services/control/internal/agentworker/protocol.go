@@ -14,6 +14,7 @@ import (
 )
 
 var providerRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+var findingID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 type Prior struct {
 	AnalysisRef          string          `json:"analysis_ref,omitempty"`
@@ -91,6 +92,7 @@ type Result struct {
 	Retryable         bool              `json:"retryable"`
 	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details"`
 	generatedPaths    []string
+	analysisOutcome   string
 }
 
 // PhaseOutputCodec validates profile-specific Plan and Code payloads. Returned
@@ -120,10 +122,21 @@ type Fact struct {
 	Citations []Citation `json:"citations"`
 }
 type Analysis struct {
-	Summary     string   `json:"summary"`
-	Facts       []Fact   `json:"facts"`
-	Gaps        []string `json:"gaps"`
-	Limitations []string `json:"limitations"`
+	Finding     *AnalysisFinding `json:"finding,omitempty"`
+	Outcome     string           `json:"outcome,omitempty"`
+	Summary     string           `json:"summary"`
+	Facts       []Fact           `json:"facts"`
+	Gaps        []string         `json:"gaps"`
+	Limitations []string         `json:"limitations"`
+}
+
+type AnalysisFinding struct {
+	ID                    string `json:"id"`
+	Behavior              string `json:"behavior"`
+	BehaviorFactRefs      []int  `json:"behavior_fact_refs"`
+	ExpectedBehavior      string `json:"expected_behavior"`
+	ExpectedBehaviorBasis string `json:"expected_behavior_basis"`
+	ExpectedFactRefs      []int  `json:"expected_fact_refs"`
 }
 
 func text(s string) bool {
@@ -227,9 +240,11 @@ func validateResult(raw, taskRaw []byte, t Task, codec PhaseOutputCodec) (Result
 		return r, nil
 	}
 	if t.Phase == "analyze" {
-		if err := validateAnalysisOutput(t, r.Output); err != nil {
+		outcome, err := validateAnalysisOutput(t, r.Output)
+		if err != nil {
 			return r, err
 		}
+		r.analysisOutcome = outcome
 	} else {
 		paths, err := codec.ValidatePhaseOutput(t, r.Output)
 		if err != nil {
@@ -240,32 +255,83 @@ func validateResult(raw, taskRaw []byte, t Task, codec PhaseOutputCodec) (Result
 	return r, nil
 }
 
-func validateAnalysisOutput(t Task, raw []byte) error {
+func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 	files := map[string]SourceFile{}
 	for _, f := range t.Source.Files {
 		if artifact.Digest([]byte(f.Content)) != f.Digest {
-			return fmt.Errorf("source file digest mismatch")
+			return "", fmt.Errorf("source file digest mismatch")
 		}
 		files[f.Path] = f
 	}
 	var a Analysis
 	if t.Phase != "analyze" || strictJSON(raw, &a) != nil || !text(a.Summary) || a.Facts == nil || len(a.Facts) > 128 || !texts(a.Gaps) || !texts(a.Limitations) {
-		return fmt.Errorf("invalid analysis output")
+		return "", fmt.Errorf("invalid analysis output")
+	}
+	switch a.Outcome {
+	case "":
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		if t.Source.ComparisonMode != "" || fields["outcome"] != nil {
+			return "", fmt.Errorf("analysis outcome required")
+		}
+	case "actionable":
+		if len(a.Facts) == 0 {
+			return "", fmt.Errorf("actionable analysis requires cited facts")
+		}
+	case "none_found", "incomplete", "needs_evidence":
+		if len(a.Limitations) == 0 {
+			return "", fmt.Errorf("non-actionable analysis requires limitations")
+		}
+	default:
+		return "", fmt.Errorf("invalid analysis outcome")
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	if f := a.Finding; f != nil {
+		var findingFields map[string]json.RawMessage
+		_ = json.Unmarshal(fields["finding"], &findingFields)
+		if !t.Source.FindingBinding || !requiredJSON(fields["finding"], "id", "behavior", "behavior_fact_refs", "expected_behavior", "expected_behavior_basis", "expected_fact_refs") ||
+			string(findingFields["expected_behavior"]) == "null" || !findingID.MatchString(f.ID) || !text(f.Behavior) || len(f.BehaviorFactRefs) == 0 ||
+			!validFindingFactRefs(f.BehaviorFactRefs, len(a.Facts)) || !validFindingFactRefs(f.ExpectedFactRefs, len(a.Facts)) {
+			return "", fmt.Errorf("invalid Analyze finding or evidence references")
+		}
+		switch {
+		case a.Outcome == "actionable" && f.ExpectedBehaviorBasis == "attributable" && text(f.ExpectedBehavior) && len(f.ExpectedFactRefs) > 0:
+		case a.Outcome == "needs_evidence" && f.ExpectedBehaviorBasis == "unresolved" && f.ExpectedBehavior == "" && len(f.ExpectedFactRefs) == 0:
+		default:
+			return "", fmt.Errorf("Analyze finding conflicts with its outcome or expected behavior basis")
+		}
+	} else if (t.Source.FindingBinding && a.Outcome == "actionable") || fields["finding"] != nil {
+		return "", fmt.Errorf("Analyze finding is missing or null")
 	}
 	for _, f := range a.Facts {
 		if !text(f.Claim) || len(f.Citations) < 1 || len(f.Citations) > 128 {
-			return fmt.Errorf("analysis facts require bounded citations")
+			return "", fmt.Errorf("analysis facts require bounded citations")
 		}
 		for _, c := range f.Citations {
 			src, ok := files[c.Path]
 			lines := strings.Count(src.Content, "\n")
-			if !strings.HasSuffix(src.Content, "\n") {
+			if src.Content != "" && !strings.HasSuffix(src.Content, "\n") {
 				lines++
 			}
 			if !ok || c.StartLine < 1 || c.EndLine < c.StartLine || c.EndLine > lines {
-				return fmt.Errorf("analysis citation outside supplied context")
+				return "", fmt.Errorf("analysis citation outside supplied context")
 			}
 		}
 	}
-	return nil
+	return a.Outcome, nil
+}
+
+func validFindingFactRefs(refs []int, facts int) bool {
+	if refs == nil || len(refs) > facts {
+		return false
+	}
+	seen := make(map[int]bool, len(refs))
+	for _, ref := range refs {
+		if ref < 1 || ref > facts || seen[ref] {
+			return false
+		}
+		seen[ref] = true
+	}
+	return true
 }

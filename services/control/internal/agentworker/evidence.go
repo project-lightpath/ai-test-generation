@@ -34,6 +34,7 @@ type Evidence struct {
 	Partial           bool              `json:"partial"`
 	InvalidResult     bool              `json:"invalid_result"`
 	Status            string            `json:"status"`
+	AnalysisOutcome   string            `json:"analysis_outcome,omitempty"`
 	Diagnostic        string            `json:"diagnostic,omitempty"`
 	Retryable         bool              `json:"retryable,omitempty"`
 	DiagnosticDetails DiagnosticDetails `json:"diagnostic_details,omitempty"`
@@ -171,6 +172,7 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 			e.Diagnostic = "generation result failed independent validation"
 		} else {
 			e.Status = r.Status
+			e.AnalysisOutcome = r.analysisOutcome
 			e.Diagnostic = string(w.redact([]byte(r.Diagnostic)))
 			e.Retryable = r.Retryable
 			e.DiagnosticDetails = r.DiagnosticDetails
@@ -183,7 +185,7 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 	}
 	content, _ := json.Marshal(e)
 	ref, err := w.put(ctx, content)
-	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, err
+	return StageResult{ArtifactRef: ref, Status: e.Status, AnalysisOutcome: e.AnalysisOutcome, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, err
 }
 
 func (w *Worker) loadEvidence(ctx context.Context, ref string) (Evidence, Task, Result, error) {
@@ -282,7 +284,7 @@ func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (
 		}
 		return e, t, Result{Status: "failed", Diagnostic: e.Diagnostic}, nil
 	}
-	if err != nil || r.Status != e.Status || (e.ExitCode != 0 && e.Status == "completed") {
+	if err != nil || r.Status != e.Status || r.analysisOutcome != e.AnalysisOutcome || (e.ExitCode != 0 && e.Status == "completed") {
 		return e, t, r, fmt.Errorf("retained generation result no longer validates")
 	}
 	if r.Status == "completed" {
@@ -308,7 +310,7 @@ func (w *Worker) validateTaskPriors(ctx context.Context, t Task, depth int) erro
 		if err != nil || e.Partial || r.Status != "completed" || p.Phase != prior.phase || p.RunID != t.RunID || p.Attempt != t.Attempt || p.ProfileDigest != t.ProfileDigest || p.Objective != t.Objective {
 			return fmt.Errorf("retained prior artifact binding mismatch")
 		}
-		if !reflect.DeepEqual(p.Source, t.Source) || !samePriorOutput(prior.phase, prior.output, r.Output) || (prior.phase == "plan" && p.Prior.AnalysisRef != t.Prior.AnalysisRef) {
+		if !reflect.DeepEqual(p.Source, t.Source) || !samePriorOutput(prior.phase, prior.output, r.Output) || (prior.phase == "plan" && p.Prior.AnalysisRef != t.Prior.AnalysisRef) || (prior.phase == "analyze" && r.analysisOutcome != "" && r.analysisOutcome != "actionable") {
 			return fmt.Errorf("retained prior content differs from referenced artifact")
 		}
 	}
@@ -348,7 +350,7 @@ func (w *Worker) validateTaskSource(ctx context.Context, t Task) error {
 		return fmt.Errorf("invalid retained generation task")
 	}
 	p, _, err := w.sourceProfile(ctx, t.ProfileDigest)
-	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || p.Commit != t.Source.Commit {
+	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || p.Commit != t.Source.Commit || (t.Source.ComparisonMode != "" && t.Source.ComparisonMode != profileComparisonMode(p)) || (t.Source.FindingBinding && t.Source.ComparisonMode != "single_revision") {
 		return fmt.Errorf("retained source/profile binding mismatch")
 	}
 	archive, err := w.get(ctx, t.Source.ArtifactRef, maxArchiveBytes)
@@ -396,7 +398,7 @@ func (w *Worker) receiptResult(ctx context.Context, s containerState, input stri
 	if err != nil || e.Partial || e.ExitCode != s.State.ExitCode {
 		return StageResult{}, unknown("completed generation receipt cannot be reconciled")
 	}
-	return StageResult{ArtifactRef: ref, Status: e.Status, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, nil
+	return StageResult{ArtifactRef: ref, Status: e.Status, AnalysisOutcome: e.AnalysisOutcome, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, nil
 }
 
 func (w *Worker) seal(ctx context.Context, s containerState, ref string, cancel bool) error {

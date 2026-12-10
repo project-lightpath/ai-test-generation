@@ -127,6 +127,7 @@ def main(argv=None):
     p.add_argument("--bundle", type=Path, help="retained run; omit for a synthetic compatibility probe")
     p.add_argument("--phase", choices=("analyze", "plan", "code"))
     p.add_argument("--operation-key")
+    p.add_argument("--single-request", action="store_true", help="cap the probe at one provider request, including replay")
     args = p.parse_args(argv)
     if bool(args.bundle) != bool(args.phase) or (args.operation_key and not args.bundle):
         p.error("--bundle and --phase must be supplied together")
@@ -142,6 +143,9 @@ def main(argv=None):
                  "name": model_args.model_id, **model_args.model_settings}
         task, metadata = (retain_input(args.bundle, args.phase, args.operation_key) if args.bundle
                           else (synthetic_input(), {"synthetic": True}))
+        if args.single_request:
+            metadata["original_max_requests"] = task["limits"]["max_requests"]
+            task = {**task, "limits": {**task["limits"], "max_requests": 1}}
         identifier = "phase-probe-" + secrets.token_hex(12)
         policy = {"model": model, "limits": task["limits"], "harness": task["harness"]}
         task.update(job_id=identifier, run_id=identifier, model=model,

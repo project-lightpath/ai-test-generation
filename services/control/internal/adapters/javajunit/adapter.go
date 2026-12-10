@@ -58,6 +58,7 @@ func (s *Scenario) UnmarshalJSON(raw []byte) error {
 }
 
 type Plan struct {
+	FindingID   string     `json:"finding_id,omitempty"`
 	Summary     string     `json:"summary"`
 	Scenarios   []Scenario `json:"scenarios"`
 	Limitations []string   `json:"limitations"`
@@ -113,6 +114,18 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 	if agentworker.DecodeStrictJSON(raw, &plan) != nil || !text(plan.Summary) || len(plan.Scenarios) < 1 || len(plan.Scenarios) > 128 || !texts(plan.Limitations) {
 		return fmt.Errorf("invalid plan output")
 	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	var analysis agentworker.Analysis
+	if task.Source.FindingBinding {
+		if agentworker.DecodeStrictJSON(task.Prior.Analysis, &analysis) != nil || analysis.Outcome != "actionable" ||
+			analysis.Finding == nil || analysis.Finding.ExpectedBehaviorBasis != "attributable" ||
+			plan.FindingID == "" || plan.FindingID != analysis.Finding.ID {
+			return fmt.Errorf("Plan must bind the actionable Analyze finding")
+		}
+	} else if fields["finding_id"] != nil {
+		return fmt.Errorf("unexpected Plan finding binding")
+	}
 	files := map[string]bool{}
 	for _, file := range task.Source.Files {
 		if artifact.Digest([]byte(file.Content)) != file.Digest {
@@ -124,6 +137,9 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 	assignedTestIDs := map[string]bool{}
 	seenTestPaths := map[string]bool{}
 	for _, scenario := range plan.Scenarios {
+		if analysis.Finding != nil && scenario.Oracle != analysis.Finding.ExpectedBehavior {
+			return fmt.Errorf("Plan oracle must preserve the reviewed expected behavior")
+		}
 		if !text(scenario.Name) || !text(scenario.Behavior) || !text(scenario.Oracle) || len(scenario.TestPath) > 240 || len(scenario.SourcePaths) < 1 || len(scenario.SourcePaths) > 128 || seen[scenario.Name] {
 			return fmt.Errorf("invalid plan scenario")
 		}
@@ -147,12 +163,19 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 		}
 		seenTestPaths[scenario.TestPath] = true
 		for subject, outcome := range scenario.ExpectedOutcomes {
+			if subject == "candidate" && task.Source.ComparisonMode == "single_revision" {
+				return fmt.Errorf("single-revision Plan cannot declare a candidate outcome")
+			}
 			if (subject != "base" && subject != "candidate") || (outcome != "pass" && outcome != "fail" && outcome != "any") {
 				return fmt.Errorf("invalid plan expected outcome")
 			}
 		}
 		if scenario.TestIDs != nil || scenario.TargetSymbols != nil {
-			if len(scenario.TestIDs) < 1 || len(scenario.TestIDs) > 128 || len(scenario.TargetSymbols) < 1 || len(scenario.TargetSymbols) > 128 || len(scenario.ExpectedOutcomes) != 2 {
+			requiredOutcomes := 2
+			if task.Source.ComparisonMode == "single_revision" {
+				requiredOutcomes = 1
+			}
+			if len(scenario.TestIDs) < 1 || len(scenario.TestIDs) > 128 || len(scenario.TargetSymbols) < 1 || len(scenario.TargetSymbols) > 128 || len(scenario.ExpectedOutcomes) != requiredOutcomes {
 				return fmt.Errorf("incomplete or unbounded plan scenario quality mapping")
 			}
 			for _, id := range scenario.TestIDs {

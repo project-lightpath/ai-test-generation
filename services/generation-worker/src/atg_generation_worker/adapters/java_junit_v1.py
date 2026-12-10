@@ -33,7 +33,8 @@ JAVA_JUNIT_INSTRUCTIONS = (
     "and target_symbols (package.TargetClass#methodName), without duplicates; ground "
     "target symbols in supplied source. Each list may contain up to 128 entries of "
     "up to 512 characters. A test ID may appear in only one scenario. Include both "
-    "base and candidate in expected_outcomes; expectations apply to listed test IDs "
+    "base and candidate in expected_outcomes for a differential profile, or only base for single_revision; "
+    "expectations apply to listed test IDs "
     "and no others. Use concrete pass or fail expectations for quality evidence; any "
     "makes no concrete claim. Omit both mapping lists rather than using null if the "
     "mapping cannot be specified, and preserve the gap. These are proposed mappings, "
@@ -48,7 +49,7 @@ class JavaJUnitV1Adapter:
     instructions = JAVA_JUNIT_INSTRUCTIONS
     review_limitation = REVIEW_LIMITATION
 
-    def build_output_type(self, phase: str, *, config, create_model):
+    def build_output_type(self, phase: str, *, config, create_model, finding_id: str = ""):
         if phase == "analyze":
             return None
 
@@ -64,6 +65,9 @@ class JavaJUnitV1Adapter:
                 expected_outcomes=(outcomes | None, None),
             )
             fields = {"scenarios": (list[scenario], ...)}
+            if finding_id:
+                # A validated prior finding supplies one permitted value; unbound Plans omit the field.
+                fields["finding_id"] = (Literal[finding_id], ...)
         elif phase == "code":
             generated_file = create_model("JavaJUnitGeneratedFile", __config__=config,
                                           path=(str, ...), content=(str, ...))
@@ -84,6 +88,8 @@ class JavaJUnitV1Adapter:
         required = {"summary", "limitations"} | (
             {"scenarios"} if phase == "plan" else {"files", "suggested_test_ids"}
         )
+        if phase == "plan" and task["source"].get("finding_binding"):
+            required.add("finding_id")
         _object(output, required, {"unimplemented_scenarios"} if phase == "code" else frozenset())
         _text(output["summary"])
         _strings(output["limitations"])
@@ -98,6 +104,14 @@ class JavaJUnitV1Adapter:
 
     @staticmethod
     def _validate_plan(output: dict, task: dict, source: dict[str, str]) -> None:
+        finding = None
+        if task["source"].get("finding_binding"):
+            analysis = task["prior"].get("analysis", {})
+            finding = analysis.get("finding")
+            if (analysis.get("outcome") != "actionable" or not isinstance(finding, dict)
+                    or finding.get("expected_behavior_basis") != "attributable"
+                    or not finding.get("id") or output["finding_id"] != finding["id"]):
+                raise ProtocolError("plan_finding_binding_mismatch")
         names = set()
         test_paths = set()
         assigned_test_ids = set()
@@ -106,6 +120,8 @@ class JavaJUnitV1Adapter:
                     {"test_level", "test_ids", "target_symbols", "expected_outcomes"})
             for key in ("name", "behavior", "oracle"):
                 _text(scenario[key])
+            if finding is not None and scenario["oracle"] != finding.get("expected_behavior"):
+                raise ProtocolError("plan_finding_oracle_mismatch")
             if scenario["name"] in names:
                 raise ProtocolError("duplicate_scenario")
             names.add(scenario["name"])
@@ -124,6 +140,8 @@ class JavaJUnitV1Adapter:
 
             mapped = "test_ids" in scenario or "target_symbols" in scenario
             subjects = {"base", "candidate"}
+            if task["source"].get("comparison_mode") == "single_revision":
+                subjects = {"base"}
             if mapped or "expected_outcomes" in scenario:
                 outcomes = _object(scenario.get("expected_outcomes"), subjects if mapped else set(), subjects)
                 for expectation in outcomes.values():

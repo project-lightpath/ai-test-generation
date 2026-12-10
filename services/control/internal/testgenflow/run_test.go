@@ -208,11 +208,11 @@ func TestCompatibilityResultsMatchLegacyPipelineFieldsAndKeepTaskResultsSeparate
 
 	pipeline, task := run.CompatibilityResults()
 	if pipeline.ChainsGitURL != run.Request.RepositoryURL || pipeline.ChainsGitCommit != testCommit ||
-		pipeline.TestsAdded != "1" || pipeline.PRURL != "" || pipeline.RunRef != run.RunID ||
+		pipeline.TestsAdded != "0" || pipeline.PRURL != "" || pipeline.RunRef != run.RunID ||
 		pipeline.TerminalStatus != string(StatusRunning) {
 		t.Fatalf("test-generation pipeline projection = %#v", pipeline)
 	}
-	if task.TestsAdded != "1" || task.Attempts != "1" || task.LastError != "" {
+	if task.TestsAdded != "0" || task.Attempts != "1" || task.LastError != "" {
 		t.Fatalf("test-generation generation task projection = %#v", task)
 	}
 	run = apply(t, run, Event{

@@ -52,6 +52,7 @@ class Fact(TypedDict):
 
 
 class AnalysisOutput(TypedDict):
+    outcome: str
     summary: str
     facts: list[Fact]
     gaps: list[str]
@@ -225,7 +226,12 @@ def validate_task(raw: bytes, expected_digest: str | None = None) -> tuple[dict,
     limits = _object(task["limits"], set(LIMITS))
     for name, bounds in LIMITS.items():
         _integer(limits[name], *bounds)
-    source = _object(task["source"], {"repository_url", "commit", "tree_id", "artifact_ref", "files"})
+    source = _object(task["source"], {"repository_url", "commit", "tree_id", "artifact_ref", "files"},
+                     {"comparison_mode", "finding_binding"})
+    if "comparison_mode" in source and source["comparison_mode"] not in ("single_revision", "differential"):
+        raise ProtocolError("invalid_comparison_mode")
+    if "finding_binding" in source and (source["finding_binding"] is not True or source.get("comparison_mode") != "single_revision"):
+        raise ProtocolError("invalid_finding_binding")
     _url(source["repository_url"], repository=True)
     _text(source["commit"], 64, COMMIT)
     for key in ("tree_id", "artifact_ref"):
@@ -252,15 +258,38 @@ def validate_task(raw: bytes, expected_digest: str | None = None) -> tuple[dict,
                 raise ProtocolError("prior_reference_required")
         else:
             _text(value, empty=True)
+    if source.get("finding_binding") and task["phase"] in ("plan", "code"):
+        analysis = prior.get("analysis", {})
+        finding = analysis.get("finding")
+        if (analysis.get("outcome") != "actionable" or not isinstance(finding, dict)
+                or finding.get("expected_behavior_basis") != "attributable"):
+            raise ProtocolError("actionable_prior_finding_required")
+        _text(finding.get("id"), 64, pattern=r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+        _text(finding.get("expected_behavior"))
     if len(prompt_bytes(task)) > limits["max_context_bytes"]:
         raise ProtocolError("context_budget_exceeded")
     return task, request_digest
 
 
+def analysis_files(task: dict) -> dict[str, dict]:
+    return {f"F{i}": item for i, item in enumerate(task["source"]["files"], 1)}
+
+
 def prompt_bytes(task: dict) -> bytes:
     """One explicit data envelope; prior reference names never become CLI arguments."""
+    source = task["source"]
+    if task["phase"] == "analyze" and "comparison_mode" in source:
+        files = []
+        for file_id, item in analysis_files(task).items():
+            # Match the citation validator's LF-based line boundaries exactly.
+            lines = item["content"].split("\n")
+            if lines[-1] == "":
+                lines.pop()
+            numbered = "\n".join(f"{i}|{line}" for i, line in enumerate(lines, 1))
+            files.append({**item, "file_id": file_id, "content": numbered})
+        source = {**source, "files": files}
     prompt = {"phase": task["phase"], "objective": task["objective"],
-              "source": task["source"], "prior": task["prior"]}
+              "source": source, "prior": task["prior"]}
     if "context_input" in task:
         prompt["context_input"] = task["context_input"]
     return encode(prompt)
@@ -271,14 +300,40 @@ def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
     if phase in ("plan", "code"):
         adapter.validate_output(output, task)
         return
-    _object(output, {"summary", "limitations", "facts", "gaps"})
+    binding = task["source"].get("finding_binding", False)
+    _object(output, {"summary", "limitations", "facts", "gaps"}, {"outcome", "finding"} if binding else {"outcome"})
     _text(output["summary"])
     _strings(output["limitations"])
     source = {item["path"]: item["content"] for item in task["source"]["files"]}
     if phase == "analyze":
         _strings(output["gaps"])
+        facts = _array(output["facts"])
+        outcome = output.get("outcome")
+        if "outcome" in output or "comparison_mode" in task["source"]:
+            if outcome not in ("actionable", "none_found", "incomplete", "needs_evidence"):
+                raise ProtocolError("invalid_analysis_outcome")
+            if outcome == "actionable" and not facts:
+                raise ProtocolError("actionable_analysis_requires_facts")
+            if outcome != "actionable" and not output["limitations"]:
+                raise ProtocolError("nonactionable_analysis_requires_limitations")
+        if "finding" in output:
+            finding = _object(output["finding"], {"id", "behavior", "behavior_fact_refs", "expected_behavior",
+                                                   "expected_behavior_basis", "expected_fact_refs"})
+            _text(finding["id"], 64, pattern=r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+            _text(finding["behavior"])
+            for key in ("behavior_fact_refs", "expected_fact_refs"):
+                refs = [_integer(i, 1, len(facts)) for i in _array(finding[key])]
+                if len(set(refs)) != len(refs) or key == "behavior_fact_refs" and not refs:
+                    raise ProtocolError("invalid_finding_fact_refs")
+            if outcome == "actionable" and finding["expected_behavior_basis"] == "attributable" and finding["expected_fact_refs"]:
+                _text(finding["expected_behavior"])
+            elif not (outcome == "needs_evidence" and finding["expected_behavior_basis"] == "unresolved"
+                      and finding["expected_behavior"] == "" and not finding["expected_fact_refs"]):
+                raise ProtocolError("invalid_finding_basis")
+        elif binding and outcome == "actionable":
+            raise ProtocolError("missing_analysis_finding")
         invalid_citations: list[CitationDiagnostic] = []
-        for fact in _array(output["facts"]):
+        for fact in facts:
             _object(fact, {"claim", "citations"})
             _text(fact["claim"])
             for citation in _array(fact["citations"], minimum=1):

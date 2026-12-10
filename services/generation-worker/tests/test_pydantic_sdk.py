@@ -1,4 +1,5 @@
 import importlib.util
+from copy import deepcopy
 import importlib.metadata
 import io
 import json
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 from test_worker import output_for, run_task, task_for
 
-from atg_generation_worker.harnesses import PydanticAIHarness
+from atg_generation_worker.harnesses import HarnessFailure, PydanticAIHarness
 from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1
 from atg_generation_worker.protocol import encode
 
@@ -37,6 +38,10 @@ class PydanticSDKTests(unittest.TestCase):
         outputs = {
             "code": output_for("code"),
             "analyze": {
+                "outcome": "actionable",
+                "finding": {"id": "initial-balance", "behavior": "Read balance on a new account.",
+                            "behavior_fact_refs": [1], "expected_behavior": "Assert zero",
+                            "expected_behavior_basis": "attributable", "expected_fact_refs": [1]},
                 "summary": "The supplied balance method returns zero.",
                 "limitations": [],
                 "facts": [{"claim": "balance returns zero", "citations": [{
@@ -66,15 +71,27 @@ class PydanticSDKTests(unittest.TestCase):
             },
         }
 
-        for phase, output in outputs.items():
-            with self.subTest(phase=phase):
+        for phase, mode in (("code", "differential"), ("plan", "differential"),
+                            ("analyze", "single_revision"), ("analyze", "differential"), ("analyze", None)):
+            with self.subTest(phase=phase, mode=mode):
+                output = deepcopy(outputs[phase])
+                if phase == "analyze" and mode != "single_revision":
+                    del output["finding"]
+                    if mode is None:
+                        del output["outcome"]
                 requests = []
+                citation_override = "F1"
 
                 def respond(request):
                     payload = json.loads(request.content)
                     requests.append((request.url.path, payload))
                     tool_name = payload["tools"][0]["function"]["name"]
-                    response_output = {"status": "completed", "output": output, "diagnostic": ""}
+                    model_output = deepcopy(output)
+                    if phase == "analyze" and mode is not None:
+                        citation = model_output["facts"][0]["citations"][0]
+                        del citation["path"]
+                        citation["file_id"] = citation_override
+                    response_output = {"status": "completed", "output": model_output, "diagnostic": ""}
                     return httpx2.Response(200, json={
                         "id": "chatcmpl-offline", "object": "chat.completion", "created": 1,
                         "model": payload["model"], "choices": [{
@@ -95,7 +112,11 @@ class PydanticSDKTests(unittest.TestCase):
                         super().__init__(*args, **kwargs)
 
                 task = task_for(phase)
+                if mode is not None:
+                    task["source"]["comparison_mode"] = mode
                 if phase == "analyze":
+                    if mode == "single_revision":
+                        task["source"]["finding_binding"] = True
                     task["model"].update(service_tier="flex", reasoning_effort="none")
                 with patch("openai.AsyncOpenAI", OfflineOpenAI):
                     result = PydanticAIHarness().run(
@@ -113,11 +134,34 @@ class PydanticSDKTests(unittest.TestCase):
                 if phase == "analyze":
                     self.assertEqual(payload["service_tier"], "flex")
                     self.assertEqual(payload["reasoning_effort"], "none")
+                    self.assertIn("without assuming a target", json.dumps(payload["messages"]))
+                    self.assertEqual("Each source line starts" in json.dumps(payload["messages"]), mode is not None)
                 else:
                     self.assertNotIn("service_tier", payload)
                     self.assertNotIn("reasoning_effort", payload)
                 self.assertEqual(len(payload["tools"]), 1)
                 self.assertIn("Only the provided output-submission tool", json.dumps(payload["messages"]))
+                if phase == "analyze" and mode == "single_revision":
+                    requests.clear()
+                    citation_override = "F999"
+                    with patch("openai.AsyncOpenAI", OfflineOpenAI), self.assertRaisesRegex(HarnessFailure, "^schema_validation$"):
+                        PydanticAIHarness().run(task, "synthetic-only", adapter=JAVA_JUNIT_V1, allow_model_calls=True)
+                    self.assertEqual(len(requests), 1)
+
+                    citation_override = "F1"
+                    output.update(finding=None, limitations=["Expected behavior is not established."])
+                    for outcome in ("needs_evidence", "actionable"):
+                        with self.subTest(null_finding_outcome=outcome):
+                            output["outcome"] = outcome
+                            with patch("openai.AsyncOpenAI", OfflineOpenAI):
+                                result = run_task(encode(task), credential="synthetic-only", allow_model_calls=True)
+                            if outcome == "actionable":
+                                self.assertEqual(result["status"], "inconclusive")
+                                self.assertEqual(result["diagnostic"], "missing_analysis_finding")
+                            else:
+                                self.assertEqual(result["status"], "completed")
+                                self.assertEqual(result["output"]["outcome"], outcome)
+                                self.assertNotIn("finding", result["output"])
 
     def test_gateway_retry_respects_request_budget_and_status(self):
         import httpx2
