@@ -2,6 +2,11 @@ GO ?= go
 OUT ?= bin/atg-control
 GOFILES := $(shell $(GO) list -f '{{.Dir}}/*.go' ./...)
 
+# Use repository fixtures by default when running from a full checkout.
+ifneq ($(wildcard ../../workers/generation/policy-pydantic.example.json),)
+export ATG_TEST_REPOSITORY_ASSETS ?= $(abspath ../..)
+endif
+
 .PHONY: check fmt test test-integration race vet build package clean
 
 check: fmt test vet build package
