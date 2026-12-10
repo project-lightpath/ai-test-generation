@@ -8,3 +8,4 @@ PR-SUMMARY-*.md
 /results/
 /services/control/bin/
 /services/control/dist/
+**/.DS_Store

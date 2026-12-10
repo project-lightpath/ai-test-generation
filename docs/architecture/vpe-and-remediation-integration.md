@@ -2,40 +2,39 @@
 
 ## Purpose
 
-State what AI Test Generation (ATG) needs from the Vulnerability Prioritization
-Engine (VPE) workstreams and from Remediation, what each direction exchanges,
-and how those exchanges fit the contracts and services that already exist here.
-This document records requirements and open decisions. It does not define the
-VEX document, policy-decision, or remediation formats: those are owned upstream
-and are consumed here once published.
+Communicate what AI Test Generation (ATG) needs VPE and Remediation to provide,
+and what ATG needs to provide in return. This document records those
+requirements, current support, and open decisions. It does not prescribe an
+integration workflow or define VEX, policy-decision, or remediation formats.
+Those formats are owned upstream and will be consumed once published.
 
 Consumers of this document: the FLPATH-5017 (VEX format and evidence mapping),
 FLPATH-5016 (policy decision schema), and FLPATH-5012 (analysis context)
 workstreams on the VPE side, and the agentic dependency-remediation workstream
 on the other side.
 
-## Relationship Overview
+## Inputs and Outputs at a Glance
 
-```text
-                 vulnerability input (primary direction)
-   VPE  ────────────────────────────────────────────────────►  ATG
-        ◄────────────────────────────────────────────────────
-                 runtime observations (enrichment only)
+| Workstream | What ATG needs from the workstream | What ATG needs to provide |
+|---|---|---|
+| VPE | Versioned VEX statement and evaluated policy decision references, pinned subject identity, resolvable evidence and limitations, and authorized delivery context. | A scoped assessment or evidence-gap disposition, and attributable runtime evidence when execution is authorized and evaluable. ATG does not change VEX or policy records. |
+| Remediation | Immutable base and candidate identities, a link to the remediation change, stated intent and expected behavior, and the applicable approval or authorization references. | A run reference, disposition, and retained evidence; a verified test-only patch when available; and a separate quality decision only when canonical evaluation prerequisites are met. Remediation retains ownership of the fix and its merge. |
 
-                 fix candidate as new subject
-   Remediation ──────────────────────────────────────────────►  ATG
-        ◄────────────────────────────────────────────────────
-                 test evidence, failing tests, quality decision
-```
+These are requirements for the information and evidence each team provides,
+not claims that the integrations are deployed. The
+[local validation](flpath-5183-reviewed-scenarios-plan.md)
+exercised reviewed test generation and verified patch output, not VPE policy
+evaluation, hosted TSSC patch consumption, or signed differential evidence.
 
-Both relationships are bidirectional, but the authority is asymmetric:
+## Who Owns What
 
 - VPE owns vulnerability, applicability, and policy records. ATG consumes
   references to them and adds runtime test evidence; it never rewrites them.
 - Remediation owns code and manifest changes. ATG validates those changes as
   differential subjects; it never produces or approves them.
-- ATG's product is scoped test evidence and a quality decision over an
-  immutable base/candidate pair, not a security conclusion or a fix.
+- ATG's product is scoped test evidence and, where the prerequisites are met,
+  a quality decision. A differential fix claim is bound to an immutable
+  base/candidate pair; neither result is a security conclusion or a fix.
 
 ## VPE
 
@@ -81,16 +80,17 @@ Both relationships are bidirectional, but the authority is asymmetric:
   `EvidenceBundle` of references) is specified in the research repository
   (`ai-test-generation-research/epic-technical-guidance.md`) and is the shape
   the input adapter will implement here once the upstream formats publish.
-- `src/atg/adapters/analysis/vpe_context.py` already translates a captured
-  `AnalysisContext` 0.1.0 document into ATG evidence facts as a test-only
-  replay adapter; it is the working precedent for consuming the real handoff.
+- The [archived Python reference](flpath-5173-reference-retirement-plan.md)
+  included a test-only replay adapter for captured `AnalysisContext` 0.1.0
+  documents. It is a precedent, not an active VPE adapter in the Go service.
 - The Go control service accepts a bounded opaque `context_input` for
   development runs and explicitly records that no VPE policy was evaluated.
+  Supplemental context does not establish identity, authorization, or policy.
 - Intake semantics are already fixed on the ATG side: unsupported formats and
   versions fail closed; missing optional evidence yields `accepted_with_gaps`;
   missing identity or authorization yields `rejected` or `blocked`.
 
-### What VPE may need from ATG
+### What ATG needs to provide to VPE
 
 The reverse direction is expected and should be designed for, not excluded:
 
@@ -131,7 +131,12 @@ an open decision below.
    ATG may publish a test patch or checks against the fix, but remediation owns
    the change and its merge.
 
-### What Remediation may refer to in ATG output
+Each follow-up candidate is a new pinned subject. Preserve links to the prior
+run, approved test set, and remediation change so reviewers can distinguish
+validation of the same test set from generation of a different one. The exact
+transport for this loop remains an open decision.
+
+### What ATG needs to provide to Remediation
 
 - **Failing tests as pre-fix specifications.** Before a fix exists, ATG can
   generate the regression test that fails on the vulnerable subject; the fix is
@@ -146,9 +151,10 @@ an open decision below.
 - **Execution-pair views and digest-bound evidence.** `atg.execution_pair_view`,
   raw reports, tasks, and result receipts are content-addressed and replayable
   for audit of what was actually run on which subject.
-- **The signed differential record.** `atg.signed_differential` binds both
-  executions, comparisons, review sign-off, and a signature (in-toto/DSSE
-  reserved); it is the durable artifact a downstream workflow cites.
+- **Signed differential record (planned).** `atg.signed_differential` defines
+  bindings for executions, comparisons, review sign-off, and signature data.
+  Signed evidence was not produced in the local smoke; the final envelope and
+  publication are still open. Do not treat an unsigned result as an attestation.
 - **Test-only publication.** A test patch or PR linked to the remediation
   change, containing only tests and fixtures.
 
@@ -157,18 +163,25 @@ an open decision below.
 - Run stages already end in `publish_patch` / `open_pr`; model-generation runs
   are `patch_only` by default, and a legacy PR projection
   (`CHAINS-GIT_URL`, `CHAINS-GIT_COMMIT`, `TESTS_ADDED`, `PR_URL`,
-  `EVIDENCE_REF`) exists for pipeline compatibility.
+  `EVIDENCE_REF`, `RUN_REF`, `RESULT_ARTIFACT_REF`) exists for pipeline
+  compatibility. In patch-only mode `PR_URL` is empty. `TESTS_ADDED` is a
+  string count of test files, not test methods, and is `"0"` unless the run
+  completed successfully. Use the result reference to verify the patch against
+  the pinned source before consumption; retained diagnostics are not a
+  publishable result.
 - The execution-pair and quality APIs (`POST /execution-pairs`,
   `POST .../quality`, `GET /execution-pairs/{pairID}`) expose the decision
   surface a remediation consumer reads.
 - The quality-pair projection maps a completed differential run onto a
-  canonical pair without new dispatch, gated on operator approval.
+  canonical pair without new dispatch, gated on operator approval. A completed
+  generation run or a patch is not itself a [quality decision](flpath-5049-quality-gates.md).
 - The tssc-validated-pattern demonstrates the convention-level integration
   today: issue-linked remediation and test MRs, evidence comments, and
   orchestrator-driven re-validation of the promoted image with the same
-  generated suites. Its six-field issue decision shows the minimum viable
-  remediation handoff (CVE, package, current and fixed version, justification)
-  that ATG's typed contracts are the durable version of.
+  generated suites. Its issue decision is a coordination precedent, not the
+  authoritative VPE or remediation contract. Wiring ATG patch output into
+  that unit pipeline is tracked separately in
+  [FLPATH-5195](https://redhat.atlassian.net/browse/FLPATH-5195).
 
 ## Open Decisions
 
