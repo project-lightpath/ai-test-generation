@@ -65,3 +65,31 @@ func TestPostgresMavenEvidenceCheckpoint(t *testing.T) {
 		t.Fatalf("checkpoint changed the task result: %#v, %v", current, err)
 	}
 }
+
+func TestPostgresCompletedAttemptSchedulesCollectionClaim(t *testing.T) {
+	store, _, claim, now := lifecycleAttempt(t)
+	ctx := t.Context()
+	completed := testObservation(t, claim, uint64(claim.FencingToken), provider.StatusCompleted, claim.ProviderJob, now)
+	if err := store.RecordObservation(ctx, claim, completed, now, time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	collection, err := store.ClaimNext(ctx, "collection-controller", claim.Provider, now.Add(time.Second), time.Minute, time.Second)
+	if err != nil || collection == nil || collection.Action != execution.ActionCollect || collection.AttemptID != claim.AttemptID ||
+		collection.ProviderJob != claim.ProviderJob || collection.TaskRevision != 4 {
+		if collection == nil {
+			t.Fatalf("completed attempt collection claim is nil: %v", err)
+		}
+		t.Fatalf("completed attempt collection claim action=%q attempt=%q job=%q task_revision=%d err=%v; want fenced collection at task revision 4", collection.Action, collection.AttemptID, collection.ProviderJob.ID, collection.TaskRevision, err)
+	}
+	if _, err := store.ClaimNext(ctx, "second-collection-controller", claim.Provider, now.Add(2*time.Second), time.Minute, time.Second); err != nil {
+		t.Fatalf("concurrent collection claim: %v", err)
+	}
+	if err := store.ScheduleReconciliation(ctx, *collection, now.Add(2*time.Second), time.Second); err != nil {
+		t.Fatalf("reschedule incomplete collection: %v", err)
+	}
+	retry, err := store.ClaimNext(ctx, "collection-retry", claim.Provider, now.Add(3*time.Second), time.Minute, time.Second)
+	if err != nil || retry == nil || retry.Action != execution.ActionCollect || retry.AttemptID != claim.AttemptID || retry.FencingToken != collection.FencingToken+1 {
+		t.Fatalf("recovered collection claim = %#v, %v; want same attempt with a new fence", retry, err)
+	}
+}

@@ -187,6 +187,37 @@ func TestControllerSchedulesReconciliationWhenObservationFails(t *testing.T) {
 	}
 }
 
+func TestControllerProcessesCompletedAttemptCollection(t *testing.T) {
+	controller, repository, _, _ := newControllerHarness(t, ActionCollect)
+	repository.claim.ProviderJob = provider.JobRef{ID: "job-1"}
+	completion := &completionTestProcessor{}
+	controller.config.Completion = completion
+
+	worked, err := controller.ProcessNext(context.Background(), "controller-1")
+	if !worked || err != nil || completion.calls != 1 {
+		t.Fatalf("ProcessNext() = (%t, %v), completion calls = %d; want one successful collection", worked, err, completion.calls)
+	}
+	if completion.claim.Action != ActionCollect || completion.claim.ProviderJob != repository.claim.ProviderJob ||
+		completion.request.KnownJob != repository.claim.ProviderJob || completion.request.AttemptID != repository.claim.AttemptID {
+		t.Fatalf("completion binding = claim %#v, request %#v", completion.claim, completion.request)
+	}
+	if repository.reconciliationCalls != 0 {
+		t.Fatalf("successful collection was rescheduled: %d", repository.reconciliationCalls)
+	}
+}
+
+func TestControllerRetriesCompletedAttemptCollectionWithoutReleasingEvidenceGate(t *testing.T) {
+	controller, repository, _, now := newControllerHarness(t, ActionCollect)
+	fault := errors.New("evidence store unavailable")
+	controller.config.Completion = &completionTestProcessor{err: fault}
+
+	worked, err := controller.ProcessNext(context.Background(), "controller-1")
+	if !worked || err != nil || repository.reconciliationCalls != 1 ||
+		!repository.reconciliationAt.Equal(now) || repository.reconciliationInterval != controller.config.PollInterval {
+		t.Fatalf("failed collection retry: worked=%t err=%v reconciliations=%d at=%s interval=%s", worked, err, repository.reconciliationCalls, repository.reconciliationAt, repository.reconciliationInterval)
+	}
+}
+
 func TestControllerUsesDurableClaimFenceForProviderObservationSequence(t *testing.T) {
 	controller, repository, executionProvider, now := newControllerHarness(t, ActionObserve)
 	repository.claim.FencingToken = 12
@@ -360,6 +391,19 @@ type controllerTestProvider struct {
 	submitErr      error
 	observeErr     error
 	observation    provider.Observation
+}
+
+type completionTestProcessor struct {
+	calls   int
+	claim   Claim
+	request provider.SubmitRequest
+	err     error
+}
+
+func (p *completionTestProcessor) Process(_ context.Context, claim Claim, request provider.SubmitRequest) error {
+	p.calls++
+	p.claim, p.request = claim, request
+	return p.err
 }
 
 func (p *controllerTestProvider) Submit(_ context.Context, request provider.SubmitRequest) (provider.JobRef, error) {

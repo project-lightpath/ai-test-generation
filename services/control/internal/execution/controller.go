@@ -16,6 +16,12 @@ type Admission interface {
 	Check(context.Context, TaskSpec, provider.Identity) error
 }
 
+// CompletionProcessor retains result evidence and completes the durable result
+// lifecycle for an attempt whose provider observation is completed.
+type CompletionProcessor interface {
+	Process(context.Context, Claim, provider.SubmitRequest) error
+}
+
 type AdmissionFunc func(context.Context, TaskSpec, provider.Identity) error
 
 func (f AdmissionFunc) Check(ctx context.Context, spec TaskSpec, identity provider.Identity) error {
@@ -35,6 +41,7 @@ type ControllerConfig struct {
 	ClaimLease   time.Duration
 	PollInterval time.Duration
 	References   artifact.ReferenceStore
+	Completion   CompletionProcessor
 }
 
 type Controller struct {
@@ -96,6 +103,18 @@ func (c *Controller) ProcessNext(ctx context.Context, holder string) (bool, erro
 			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
 		}
 		return true, c.recordObservation(ctx, *claim, observation, now)
+	case ActionCollect:
+		if c.config.Completion == nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		request, err := c.providerRequest(*claim)
+		if err != nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		if err := c.config.Completion.Process(ctx, *claim, request); err != nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		return true, nil
 	default:
 		return true, fmt.Errorf("unsupported execution claim action %q", claim.Action)
 	}

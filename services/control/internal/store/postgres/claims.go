@@ -86,7 +86,7 @@ func (s *Store) ClaimNext(ctx context.Context, holder string, providerID provide
 	claim := &execution.Claim{
 		TaskID: active.task.TaskID, PairID: active.task.PairID, RunID: active.task.RunID,
 		AttemptID: active.attemptID, AttemptNumber: active.attemptNumber,
-		TaskSpecDigest: active.task.SpecificationDigest, TaskSpec: active.task.Specification,
+		TaskSpecDigest: active.task.SpecificationDigest, TaskSpec: active.task.Specification, TaskRevision: active.task.Revision,
 		SubmissionToken: active.submissionToken, Holder: holder, FencingToken: newFence,
 		LeaseExpiresAt: leaseExpiry, Provider: persistedProvider,
 		RetryAuthorization: decodeRetryAuthorization(active.retryAuthorization),
@@ -99,6 +99,8 @@ func (s *Store) ClaimNext(ctx context.Context, holder string, providerID provide
 		claim.Action = execution.ActionCancel
 	case active.attemptStatus == "prepared":
 		claim.Action = execution.ActionSubmit
+	case active.attemptStatus == "completed" && active.task.Status == "collecting":
+		claim.Action = execution.ActionCollect
 	case active.attemptStatus == "submission_unknown", active.attemptStatus == "submitted", active.attemptStatus == "running", active.attemptStatus == "outcome_unknown":
 		claim.Action = execution.ActionObserve
 	default:
@@ -166,6 +168,7 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		) o ON TRUE
 		WHERE t.status NOT IN ('completed', 'failed', 'blocked', 'not_reached', 'cancelled', 'superseded')
 		  AND (a.status IN ('prepared', 'submission_unknown', 'submitted', 'running', 'outcome_unknown', 'cancel_requested')
+		       OR (a.status = 'completed' AND t.status = 'collecting')
 		       OR (t.status = 'cancel_requested' AND a.status IN ('completed', 'failed')))
 		  AND a.next_action_at <= $1
 		  AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= $1)
@@ -275,7 +278,8 @@ func (s *Store) createFirstOrRetryAttempt(ctx context.Context, tx *sql.Tx, task 
 	return &execution.Claim{
 		TaskID: task.TaskID, PairID: task.PairID, RunID: task.RunID, AttemptID: attemptID,
 		AttemptNumber: attemptNumber, TaskSpecDigest: task.SpecificationDigest,
-		TaskSpec: append([]byte(nil), task.Specification...), SubmissionToken: submissionToken, Holder: holder,
+		TaskSpec: append([]byte(nil), task.Specification...), TaskRevision: task.Revision + 1,
+		SubmissionToken: submissionToken, Holder: holder,
 		Action: execution.ActionSubmit, FencingToken: 1, LeaseExpiresAt: leaseExpiry,
 		RetryAuthorization: retryAuthorization, Provider: providerID,
 	}, nil
