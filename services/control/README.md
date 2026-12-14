@@ -87,6 +87,32 @@ platform are selected by these framework-neutral components.
 
 ## S3 Artifact Integration
 
+**OpenShift workspace preparation.** Build the Git-capable preparation image
+with `make -C services/control worker-prepare-image`; use `WORKER_INPUTS_ARCH`
+to select the cluster architecture. The standalone `atg-control
+render-preparation-job` command reads one authorized dispatch envelope on stdin
+and emits a `batch/v1` Job as JSON. It does not contact Kubernetes or submit a Job.
+
+```bash
+services/control/bin/atg-control render-preparation-job < dispatch.json > preparation-job.json
+```
+
+Set `ATG_PREPARE_IMAGE` and `ATG_EXECUTION_IMAGE` to digest-pinned image
+references. Set `ATG_PREPARE_SERVICE_ACCOUNT`, `ATG_PREPARE_WORKSPACE_CLAIM`,
+`ATG_PREPARE_CREDENTIALS_SECRET`, `ATG_WORKER_S3_ENDPOINT`,
+`ATG_WORKER_S3_BUCKET`, and `AWS_REGION`. For the OpenShift deployment, set
+`ATG_PREPARE_REQUIRED_SCC=restricted-v2` and reference the RGW trust ConfigMap
+through `ATG_PREPARE_CA_CONFIGMAP` as required. The Secret must be read-only in
+RGW and grant reads of the approved task, profile, and materialization artifacts.
+Use a fresh attempt-exclusive PVC writable by the admitted worker UID, and
+enforce acquisition egress to the approved Git and S3 endpoints before
+submitting the rendered Job. The renderer does not provision these resources.
+
+This Job only prepares a workspace and emits `workspace_prepared`. It does not
+run Maven. A later execution stage needs its own network policy and must not
+receive the preparation Secret or ServiceAccount privileges. Do not use a
+shared writable PVC between different attempts.
+
 `make package` also builds `dist/atg-worker-inputs.tar.gz`. The
 `atg-worker-inputs` executable accepts a dispatch envelope on stdin or via
 `-request <file>`, with at most 16 KiB of JSON. The verifier Job launcher in
@@ -109,7 +135,10 @@ to an explicit API connection and a single namespace. It needs `create` and
 needs `delete` on Jobs, and requests foreground deletion by recorded UID only
 after successfully retaining the receipt in a trusted evidence store. The caller
 must retain the dispatch and UID across restarts; a successful cleanup request
-does not itself confirm removal. It is not wired into the control
+does not itself confirm removal. On OpenShift, set `RequiredSCC` to the approved
+policy name (for example, `restricted-v2`) to pin it on the Job's Pod template.
+This does not grant permission to use the SCC. Leave it empty on plain Kubernetes.
+The client is not wired into the control
 executable. The model-free Kind one-shot is a separate verification gate:
 
 ```bash
@@ -123,6 +152,30 @@ checks same-UID recovery, receipt retention in S3, Job and Pod removal, recovery
 after cleanup, and rejection of corrupt and missing inputs. It uses disposable
 storage credentials and does not validate OpenShift workload identity, access
 separation, ODF, or test execution.
+
+The opt-in OpenShift RGW smoke test uses the cluster's
+`ocs-storagecluster-ceph-rgw` provisioner. It needs permission to create a
+disposable namespace, bucket claims, and the namespaced verifier resources,
+and to read the resulting ObjectBucket metadata. Use an approved OpenShift
+context and an already-published, digest-pinned verifier image. Start a
+loopback port-forward to the RGW service's HTTPS port for host-side S3 calls;
+the verifier Pod connects directly to the service. From the repository root:
+
+```bash
+ATG_TEST_REPOSITORY_ASSETS="$PWD" \
+ATG_TEST_OCP_API_SERVER="$EXPECTED_API_SERVER" \
+ATG_TEST_OCP_CONTEXT="$APPROVED_CONTEXT" \
+ATG_TEST_RGW_FORWARD_ADDRESS="$LOOPBACK_FORWARD_ADDRESS" \
+ATG_TEST_WORKER_INPUTS_IMAGE="$PINNED_VERIFIER_IMAGE" \
+go -C services/control test -count=1 -v ./cmd/atg-worker-inputs -run '^TestWorkerInputsOpenShiftRGW$'
+```
+
+The smoke test creates separate input, worker, and evidence bucket-claim
+identities, grants the worker read access only to the two fixtures, and checks
+that worker writes to inputs and evidence are denied. It requires
+`restricted-v2`, validates receipt retention and recovery after Job cleanup,
+and removes the disposable namespace and claims. The logged evidence digest is
+for the fixture run; its evidence bucket is removed with the test resources.
 
 CI runs the S3 adapter and worker-command composition tests against a disposable
 endpoint, exercising both the native executable and the read-only verifier image.
@@ -153,6 +206,8 @@ It does not test Kubernetes dispatch or deployment identity:
   done
   curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
   make -C services/control test-s3-integration
+  # Optional model-free preparation test. Needs HTTPS egress to the pinned public Git fixture.
+  make -C services/control worker-prepare-image test-prepare-container
 )
 ```
 

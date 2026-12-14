@@ -112,6 +112,45 @@ preserve; it does not gate standalone ATG deployment work.
    dispatched URI as a network endpoint. The `atg-worker-inputs` command and
    its dedicated verifier image verify input acquisition and emit a receipt;
    they neither execute the attempt nor provide evidence of test execution.
+   The execution bootstrap can hand a fresh pinned Git checkout to the approved
+   test materializer. This lane requires `git-commit` and `source-tree` identities
+   with full lowercase object IDs, empty versions, and SHA-256 digests of the ID
+   text. It rechecks the commit, tree, and clean workspace before writing tests.
+   Workspace preparation composes input verification, checkout, and test staging
+   with read-only artifact access, and discards a checkout if staging fails.
+   The worker CLI exposes this as `-prepare-workspace` in a Git-capable runtime,
+   with the execution image digest supplied by the launcher. It emits a local
+   workspace handoff, not an execution result. The standalone Job renderer
+   packages this stage with a Git-capable image and an attempt-exclusive PVC.
+   A disposable OpenShift smoke test on `ocp-edge94` staged the pinned Spring
+   fixture under `restricted-v2` with read-only Ceph RGW credentials. A separate
+   Pod verified the pinned commit and exact approved test bytes on the PVC
+   after the preparation Job was removed. No Maven commands ran.
+   The verifier image stays verification-only. The command runner requires a
+   separate execution policy and must not receive acquisition credentials;
+   standard Kubernetes NetworkPolicy is Pod-scoped, not container-scoped.
+   The offline Maven renderer now binds the preparation handoff to the dispatch,
+   mounts prepared inputs read-only, and returns a Job-specific deny-all network
+   policy that must be installed before launch in an isolated namespace. It does
+   not launch Jobs or collect results. The JUnit acceptance helper requires the
+   expected tests to execute and pass with a zero Maven exit. The fixture image
+   seeds its Maven cache using the pinned Spring demo and copies only that cache
+   into the runtime image. `make -C services/control test-offline-maven-fixture`
+   checks the exact seven-test baseline with networking disabled, without using
+   the demo's Maven Secret. `make -C services/control test-kind-maven` runs the
+   rendered Job with a fixture-staged checkout, reads the exact JUnit inventory
+   using a read-only results Pod, and recovers Job-bound fixture evidence after
+   cleanup. The Kubernetes adapter validates the recorded Job UID, dispatch,
+   successful Pod, image, and results claim before reading JUnit, and verifies
+   storage readback before returning the evidence reference. The report reader
+   uses a credential-free Pod with a read-only results mount, rejects symlinks
+   and oversized reports, and removes its own Pod by UID. Kind exercises that
+   reader with a local evidence store; it checks policy creation, not CNI
+   enforcement. The Maven checkpoint records the verified evidence reference
+   on the completed attempt in PostgreSQL and can recover it from the artifact
+   store without the Job. The checkpoint is not a provisional or final result
+   and does not perform cleanup. Calling it from the controller's reconciliation
+   loop and combining preparation and execution on OpenShift remain separate gates.
    The offline verifier Job launcher uses a deterministic name and checks the
    persisted UID on recovery. Job completion means `awaiting_receipt`, not
    verified input acquisition or successful test execution. The receipt collector
@@ -124,11 +163,28 @@ preserve; it does not gate standalone ATG deployment work.
    in a controller-writable artifact store and recover them using the original
    dispatch and recorded Job UID. The Kind one-shot also checks that cleanup
    uses the retained receipt, removes the successful Job and Pod, and allows
-   recovery from S3 without relaunching. The next verifier gate is OpenShift
-   admission, workload identity, TLS trust, and conditional writes on the
-   selected ODF S3 endpoint. The execution worker remains a separate step.
+   recovery from S3 without relaunching. OpenShift preflight on `ocp-edge94`
+   confirmed verifier startup under `restricted-v2` and conditional writes over
+   TLS against ODF Ceph RGW. A separate disposable-bucket probe confirmed that
+   a worker identity granted only `GetObject` on the fixture input could read
+   it but could not overwrite it or write evidence. The opt-in OpenShift RGW
+   smoke test combines these checks in a valid verifier Job: it verifies
+   admission under `restricted-v2`, receipt retention before Job and Pod removal,
+   and recovery from RGW without relaunching. This validates the verifier with
+   disposable bucket-claim credentials, not production identity or execution.
    Prove this lane by submitting directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
+
+   **Standalone packaging (FLPATH-5054):** Plan a Helm release that installs
+   ATG without TSSC or Tekton. Own the controller, Service, namespaced RBAC,
+   and service accounts; make the OpenShift Route optional. Reference existing
+   PostgreSQL, ODF buckets, separate input and evidence credentials, and TLS
+   trust rather than provisioning them by default. The controller creates
+   attempt Jobs at runtime; Helm does not template individual attempts or grant
+   SCC privileges. Upgrades must preserve in-flight attempts and retained
+   evidence; uninstall must not remove external state. Implement the chart
+   after the execution Job path is wired. Demo GitOps may consume a separate
+   release or an existing ATG endpoint.
 2. **Replace the legacy unit-generation path.** Map the existing tasks to the
    replacement in the same pipeline. Submit broad unit intent with an
    idempotency key and bind the resolved checkout to an approved ATG profile.

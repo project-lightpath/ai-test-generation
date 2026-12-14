@@ -99,6 +99,13 @@ jobs:
           done
           curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
           make -C services/control test-s3-integration
+      - name: Build and smoke-test the Git preparation image
+        run: |
+          make -C services/control worker-prepare-image CONTAINER_ENGINE=docker WORKER_PREPARE_IMAGE=atg-worker-prepare:ci
+          docker run --rm --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint /bin/sh atg-worker-prepare:ci -ec 'test "$(id -u)" -ne 0; git --version; /atg-worker-inputs -help'
+      - name: Verify the Spring demo Maven baseline offline
+        run: make -C services/control test-offline-maven-fixture CONTAINER_ENGINE=docker WORKER_MAVEN_FIXTURE_IMAGE=atg-maven-offline-fixture:ci
 
   worker-image:
     runs-on: ubuntu-latest
