@@ -106,7 +106,18 @@ preserve; it does not gate standalone ATG deployment work.
    Job success alone is not an ATG result. Submit digest-bound references to
    exact task-spec and approved-profile artifacts; publish task-spec bytes only
    after admission and use workload identity rather than putting payloads or
-   credentials in Job metadata.
+   credentials in Job metadata. The Job bootstrap must use the bounded attempt
+   input loader before source checkout. The loader checks refs against its
+   configured store, verifies bytes and profile binding, and never follows the
+   dispatched URI as a network endpoint. The `atg-worker-inputs` command and
+   its dedicated verifier image verify input acquisition and emit a receipt;
+   they neither execute the attempt nor provide evidence of test execution.
+   The offline verifier Job launcher uses a deterministic name and checks the
+   persisted UID on recovery. Job completion means `awaiting_receipt`, not
+   verified input acquisition or successful test execution. The receipt collector
+   checks the successful verifier container's termination message against the
+   dispatch and requires a Pod owned by the recorded Job UID. Live API wiring,
+   durable evidence retention, and the execution worker remain separate steps.
    Prove this lane by submitting directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 2. **Replace the legacy unit-generation path.** Map the existing tasks to the

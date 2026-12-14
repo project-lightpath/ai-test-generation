@@ -1,0 +1,165 @@
+package kubejob
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) {
+	ctx := context.Background()
+	jobs := &fakeJobs{loseAck: true}
+	config := Config{Image: "example.invalid/verifier@sha256:" + strings.Repeat("a", 64), ServiceAccount: "verifier", Endpoint: "https://s3.example.invalid", Bucket: "artifacts", Region: "us-east-1"}
+	newVerifier := func() *Verifier {
+		t.Helper()
+		v, err := NewVerifier(jobs, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	task := artifact.Reference{URI: "s3://artifacts/task", Digest: "sha256:" + strings.Repeat("b", 64), MediaType: "application/json", SizeBytes: 100}
+	profile := artifact.Reference{URI: "s3://artifacts/profile", Digest: "sha256:" + strings.Repeat("c", 64), MediaType: "application/vnd.atg.execution-profile+json", SizeBytes: 200}
+	request := provider.SubmitRequest{SubmissionToken: "token-1", AttemptID: "attempt-1", TaskID: "task-1", TaskSpecDigest: task.Digest,
+		ProfileID: "profile-1", ProfileVersion: "1.0.0", ProfileDigest: profile.Digest, TaskSpecArtifact: task, ProfileArtifact: profile}
+	if _, err := newVerifier().Submit(ctx, request); !errors.Is(err, context.DeadlineExceeded) || jobs.creates != 1 {
+		t.Fatalf("lost acknowledgement: %v, creates=%d", err, jobs.creates)
+	}
+	job := jobs.job
+	pod := job.Spec.Template.Spec
+	container := pod.Containers[0]
+	var sent provider.SubmitRequest
+	if len(container.Args) != 4 || container.Args[0] != "-request-json" || json.Unmarshal([]byte(container.Args[1]), &sent) != nil || sent != request || container.Image != config.Image ||
+		container.Args[2] != "-receipt-file" || container.Args[3] != container.TerminationMessagePath || container.TerminationMessagePolicy != corev1.TerminationMessageReadFile {
+		t.Fatalf("unexpected verifier invocation: %#v", container)
+	}
+	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 || job.Spec.TTLSecondsAfterFinished != nil ||
+		job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != 120 || pod.RestartPolicy != corev1.RestartPolicyNever ||
+		pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken || !*container.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatalf("unexpected Job lifecycle or isolation settings: %#v", job.Spec)
+	}
+	v := newVerifier()
+	ref, phase, err := v.Observe(ctx, request)
+	if err != nil || ref.ID != "uid-1" || phase != Pending || jobs.creates != 1 {
+		t.Fatalf("restart observation = %v, %v, %v; creates=%d", ref, phase, err, jobs.creates)
+	}
+	if got, err := v.Submit(ctx, request); err != nil || got != ref || jobs.creates != 1 {
+		t.Fatalf("redelivery = %v, %v; creates=%d", got, err, jobs.creates)
+	}
+	changed := request
+	changed.ProfileArtifact.SizeBytes++
+	if _, err := v.Submit(ctx, changed); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("reused token with different input = %v", err)
+	}
+	request.KnownJob = ref
+	jobs.job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if got, phase, err := v.Observe(ctx, request); err != nil || got != ref || phase != AwaitingReceipt {
+		t.Fatalf("Job complete = %v, %v, %v; want awaiting receipt", got, phase, err)
+	}
+	want := request.ExpectedInputReceipt()
+	message, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishedPod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID, Controller: new(true),
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: verifierContainer, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: string(message)}},
+		}}},
+	}
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*corev1.Pod)
+		verified bool
+		err      error
+	}{
+		{name: "matching receipt", verified: true},
+		{name: "no receipt", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.Message = "" }},
+		{name: "different owner UID", mutate: func(p *corev1.Pod) { p.OwnerReferences[0].UID = "unrelated" }},
+		{name: "wrong container", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Name = "other" }},
+		{name: "nonzero exit", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 1 }},
+		{name: "wrong digest", mutate: func(p *corev1.Pod) {
+			p.Status.ContainerStatuses[0].State.Terminated.Message = strings.ReplaceAll(string(message), request.ProfileDigest, request.TaskSpecDigest)
+		}, err: ErrInvalidReceipt},
+		{name: "trailing document", mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.Message += " {}" }, err: ErrInvalidReceipt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := finishedPod.DeepCopy()
+			if tc.mutate != nil {
+				tc.mutate(candidate)
+			}
+			got, err := v.CollectReceipt(ctx, podListFunc(func(opts metav1.ListOptions) (*corev1.PodList, error) {
+				if opts.LabelSelector != batchv1.ControllerUidLabel+"="+ref.ID {
+					t.Fatalf("incorrect pod selector: %q", opts.LabelSelector)
+				}
+				return &corev1.PodList{Items: []corev1.Pod{*candidate}}, nil
+			}), request)
+			if !errors.Is(err, tc.err) || (got != nil) != tc.verified || got != nil && *got != want {
+				t.Fatalf("receipt = %v, %v; want verified=%t error=%v", got, err, tc.verified, tc.err)
+			}
+		})
+	}
+	jobs.job.UID = "replacement"
+	if _, err := v.CollectReceipt(ctx, podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+		t.Fatal("listed pods for replacement Job")
+		return nil, nil
+	}), request); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("replacement receipt collection = %v", err)
+	}
+	if _, _, err := v.Observe(ctx, request); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("replacement observation = %v", err)
+	}
+	jobs.job = nil
+	if got, phase, err := v.Observe(ctx, request); err != nil || got != ref || phase != OutcomeUnknown || jobs.creates != 1 {
+		t.Fatalf("missing Job = %v, %v, %v; creates=%d", got, phase, err, jobs.creates)
+	}
+	if _, err := v.Submit(ctx, request); !apierrors.IsNotFound(err) || jobs.creates != 1 {
+		t.Fatalf("submit with missing known Job = %v; creates=%d", err, jobs.creates)
+	}
+}
+
+type podListFunc func(metav1.ListOptions) (*corev1.PodList, error)
+
+func (f podListFunc) List(_ context.Context, opts metav1.ListOptions) (*corev1.PodList, error) {
+	return f(opts)
+}
+
+type fakeJobs struct {
+	job     *batchv1.Job
+	creates int
+	loseAck bool
+}
+
+var jobResource = schema.GroupResource{Group: "batch", Resource: "jobs"}
+
+func (f *fakeJobs) Create(_ context.Context, job *batchv1.Job, _ metav1.CreateOptions) (*batchv1.Job, error) {
+	if f.job != nil {
+		return nil, apierrors.NewAlreadyExists(jobResource, job.Name)
+	}
+	f.creates++
+	f.job = job.DeepCopy()
+	f.job.UID = "uid-1"
+	if f.loseAck {
+		return nil, context.DeadlineExceeded
+	}
+	return f.job.DeepCopy(), nil
+}
+
+func (f *fakeJobs) Get(_ context.Context, name string, _ metav1.GetOptions) (*batchv1.Job, error) {
+	if f.job == nil || f.job.Name != name {
+		return nil, apierrors.NewNotFound(jobResource, name)
+	}
+	return f.job.DeepCopy(), nil
+}

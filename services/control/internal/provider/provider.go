@@ -23,6 +23,21 @@ var (
 
 type Status string
 
+const MaxDispatchEnvelopeBytes = 16 << 10
+
+// InputReceipt is evidence of input verification only, not test execution.
+type InputReceipt struct {
+	Status         string `json:"status"`
+	TaskID         string `json:"task_id"`
+	AttemptID      string `json:"attempt_id"`
+	TaskSpecDigest string `json:"task_spec_digest"`
+	ProfileDigest  string `json:"profile_digest"`
+}
+
+func (r SubmitRequest) ExpectedInputReceipt() InputReceipt {
+	return InputReceipt{"inputs_verified", r.TaskID, r.AttemptID, r.TaskSpecDigest, r.ProfileDigest}
+}
+
 const (
 	StatusPending         Status = "pending"
 	StatusRunning         Status = "running"

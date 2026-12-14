@@ -1,0 +1,176 @@
+// Package kubejob launches input-verification Jobs, not execution attempts.
+package kubejob
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const bindingAnnotation = "atg.lightpath.io/dispatch-sha256"
+const verifierContainer = "verify-inputs"
+
+var pinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$`)
+
+// Jobs is the namespace-scoped batch API used by the verifier.
+type Jobs interface {
+	Create(context.Context, *batchv1.Job, metav1.CreateOptions) (*batchv1.Job, error)
+	Get(context.Context, string, metav1.GetOptions) (*batchv1.Job, error)
+}
+
+type Config struct {
+	Image, ServiceAccount, Endpoint, Bucket, Region string
+}
+
+type Verifier struct {
+	jobs   Jobs
+	config Config
+}
+
+func NewVerifier(jobs Jobs, config Config) (*Verifier, error) {
+	endpoint, err := url.Parse(config.Endpoint)
+	if jobs == nil || !pinnedImage.MatchString(config.Image) || config.ServiceAccount == "" || config.Bucket == "" || config.Region == "" ||
+		err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+		(endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") || strings.ContainsAny(config.Endpoint+config.Bucket+config.Region, "$") {
+		return nil, fmt.Errorf("verifier requires a Job client, digest-pinned image, service account, and S3 configuration")
+	}
+	return &Verifier{jobs: jobs, config: config}, nil
+}
+
+type Phase string
+
+const (
+	Pending         Phase = "pending"
+	Running         Phase = "running"
+	AwaitingReceipt Phase = "awaiting_receipt"
+	Failed          Phase = "failed"
+	OutcomeUnknown  Phase = "outcome_unknown"
+)
+
+func (v *Verifier) Submit(ctx context.Context, request provider.SubmitRequest) (provider.JobRef, error) {
+	want, err := v.job(request)
+	if err != nil {
+		return provider.JobRef{}, err
+	}
+	var got *batchv1.Job
+	if request.KnownJob.ID == "" {
+		got, err = v.jobs.Create(ctx, want, metav1.CreateOptions{})
+		if !apierrors.IsAlreadyExists(err) {
+			if err != nil {
+				return provider.JobRef{}, err
+			}
+			return matchJob(want, got, request.KnownJob)
+		}
+	}
+	got, err = v.jobs.Get(ctx, want.Name, metav1.GetOptions{})
+	if err != nil {
+		return provider.JobRef{}, err
+	}
+	return matchJob(want, got, request.KnownJob)
+}
+
+// Observe never creates a Job. Completion is not proof of a verified receipt.
+func (v *Verifier) Observe(ctx context.Context, request provider.SubmitRequest) (provider.JobRef, Phase, error) {
+	want, err := v.job(request)
+	if err != nil {
+		return provider.JobRef{}, "", err
+	}
+	got, err := v.jobs.Get(ctx, want.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return request.KnownJob, OutcomeUnknown, nil
+	}
+	if err != nil {
+		return provider.JobRef{}, "", err
+	}
+	ref, err := matchJob(want, got, request.KnownJob)
+	if err != nil {
+		return provider.JobRef{}, "", err
+	}
+	phase := Pending
+	if got.Status.Active > 0 {
+		phase = Running
+	}
+	for _, condition := range got.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch condition.Type {
+		case batchv1.JobFailed:
+			return ref, Failed, nil
+		case batchv1.JobComplete:
+			phase = AwaitingReceipt
+		}
+	}
+	return ref, phase, nil
+}
+
+func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
+	if err := request.ValidateForDispatch(); err != nil {
+		return nil, err
+	}
+	request.KnownJob = provider.JobRef{}
+	envelope, err := json.Marshal(request)
+	if err != nil || len(envelope) > provider.MaxDispatchEnvelopeBytes || strings.Contains(string(envelope), "$(") || strings.Contains(string(envelope), "$$") {
+		return nil, fmt.Errorf("%w: unsupported verifier envelope", provider.ErrInvalidSubmission)
+	}
+	name := fmt.Sprintf("atg-inputs-%x", sha256.Sum256([]byte(request.SubmissionToken)))[:63]
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{bindingAnnotation: fmt.Sprintf("%x", sha256.Sum256(envelope))}},
+		Spec: batchv1.JobSpec{BackoffLimit: new(int32), ActiveDeadlineSeconds: new(int64(120)),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever, ServiceAccountName: v.config.ServiceAccount,
+				AutomountServiceAccountToken: new(false),
+				SecurityContext:              &corev1.PodSecurityContext{RunAsNonRoot: new(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
+				Containers: []corev1.Container{{Name: verifierContainer, Image: v.config.Image, Args: []string{"-request-json", string(envelope), "-receipt-file", corev1.TerminationMessagePathDefault},
+					TerminationMessagePath: corev1.TerminationMessagePathDefault, TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+					Env:             []corev1.EnvVar{{Name: "ATG_WORKER_S3_ENDPOINT", Value: v.config.Endpoint}, {Name: "ATG_WORKER_S3_BUCKET", Value: v.config.Bucket}, {Name: "AWS_REGION", Value: v.config.Region}},
+					SecurityContext: &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true), AllowPrivilegeEscalation: new(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
+					Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("32Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("64Mi")}},
+				}},
+			}},
+		},
+	}, nil
+}
+
+func matchJob(want, got *batchv1.Job, known provider.JobRef) (provider.JobRef, error) {
+	if got == nil || got.UID == "" || got.Name != want.Name || got.Annotations[bindingAnnotation] != want.Annotations[bindingAnnotation] ||
+		len(got.Spec.Template.Spec.Containers) != 1 || got.Spec.Template.Spec.ServiceAccountName != want.Spec.Template.Spec.ServiceAccountName {
+		return provider.JobRef{}, provider.ErrAttemptConflict
+	}
+	a, b := got.Spec.Template.Spec.Containers[0], want.Spec.Template.Spec.Containers[0]
+	if a.Name != b.Name || a.Image != b.Image || len(a.Command) != 0 || !slices.Equal(a.Args, b.Args) ||
+		a.TerminationMessagePath != b.TerminationMessagePath || a.TerminationMessagePolicy != b.TerminationMessagePolicy {
+		return provider.JobRef{}, provider.ErrAttemptConflict
+	}
+	for _, expected := range b.Env {
+		matches := 0
+		for _, actual := range a.Env {
+			if actual.Name == expected.Name {
+				if actual.Value != expected.Value || actual.ValueFrom != nil {
+					return provider.JobRef{}, provider.ErrAttemptConflict
+				}
+				matches++
+			}
+		}
+		if matches != 1 {
+			return provider.JobRef{}, provider.ErrAttemptConflict
+		}
+	}
+	ref := provider.JobRef{ID: string(got.UID)}
+	if known.ID != "" && ref != known {
+		return provider.JobRef{}, provider.ErrAttemptConflict
+	}
+	return ref, nil
+}

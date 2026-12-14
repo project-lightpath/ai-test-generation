@@ -77,9 +77,9 @@ The provider request boundary carries credential-free URI, digest, media type,
 and size references for the exact task-spec bytes and approved profile. The
 controller publishes the task spec after dispatch admission and checks that the
 published reference is identical to the deterministic reference used for
-reconciliation. The `artifact.ReferenceStore` port has no production S3 adapter
-yet; workload identity and object-store authorization must be implemented before
-worker Jobs can retrieve these inputs.
+reconciliation. The S3 adapter is tested against a disposable endpoint but is
+not wired into the service. Workload identity and object-store authorization
+must be implemented before worker Jobs can retrieve these inputs.
 
 The control component remains the sole authority for task/attempt creation,
 retry, deadlines, cancellation intent, reconciliation, and evidence acceptance.

@@ -16,6 +16,7 @@ on:
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
+      - "workers/attempt-inputs/**"
       - "workers/java17-maven/**"
   push:
     branches: [main]
@@ -33,6 +34,7 @@ on:
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
+      - "workers/attempt-inputs/**"
       - "workers/java17-maven/**"
   workflow_dispatch:
 
@@ -72,6 +74,31 @@ jobs:
       - name: Race tests
         working-directory: services/control
         run: make race
+      - name: Verify S3 storage, worker command, and verifier image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATG_TEST_WORKER_INPUTS_IMAGE=localhost/atg-worker-inputs:ci
+          export ATG_TEST_CONTAINER_ENGINE=docker
+          make -C services/control worker-inputs-image CONTAINER_ENGINE=docker WORKER_INPUTS_IMAGE="$ATG_TEST_WORKER_INPUTS_IMAGE"
+          name="atg-s3-test-$(openssl rand -hex 6)"
+          ATG_TEST_S3_ACCESS_KEY="atg-$(openssl rand -hex 8)"
+          ATG_TEST_S3_SECRET_KEY="$(openssl rand -hex 24)"
+          export ATG_TEST_S3_ACCESS_KEY ATG_TEST_S3_SECRET_KEY
+          AWS_ACCESS_KEY_ID="$ATG_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$ATG_TEST_S3_SECRET_KEY" \
+            docker run --detach --rm --name "$name" --publish 127.0.0.1::8333 \
+              --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY \
+              docker.io/chrislusf/seaweedfs:4.00 server -s3 -ip.bind=0.0.0.0 -volume.max=16 -master.volumeSizeLimitMB=64
+          trap 'docker stop "$name" >/dev/null' EXIT
+          export ATG_TEST_S3_GATEWAY_CONTAINER="$name"
+          mapping="$(docker port "$name" 8333/tcp)"
+          export ATG_TEST_S3_ENDPOINT="http://127.0.0.1:${mapping##*:}"
+          for ((attempt=0; attempt<30; attempt++)); do
+            if curl --silent --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"; then break; fi
+            sleep 1
+          done
+          curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
+          make -C services/control test-s3-integration
 
   worker-image:
     runs-on: ubuntu-latest

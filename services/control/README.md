@@ -45,8 +45,8 @@ records, so it verifies the API and durable decision boundary without claiming a
 production adapter composition. `internal/testkit` contains only
 deterministic development/test substitutes; the production executable does not
 import or select them. Kubernetes Jobs are the selected worker primitive, but
-the S3-compatible `artifact.ReferenceStore`, workload identity, concrete cluster
-API client, and runtime wiring remain unimplemented. `internal/provider/tekton`
+workload identity, the concrete cluster API client, and runtime wiring remain
+unimplemented. `internal/provider/tekton`
 is retained as an offline historical adapter fixture, not the selected backend.
 See [`flpath-5048-runtime.md`](../../docs/architecture/flpath-5048-runtime.md)
 for the selected control boundary and
@@ -68,8 +68,12 @@ profile commands; those require the approved authorization and worker adapters.
 Provider submissions carry URI/digest/media-type/size references for the exact
 task-spec bytes and approved profile. The controller publishes task-spec bytes
 after admission and blocks if the returned reference differs from the deterministic
-reference used by reconciliation. This reference port has no production S3
-implementation, and worker object-store authorization remains a deployment task.
+reference used by reconciliation. `internal/artifact.S3Store` implements both
+artifact interfaces with a pre-provisioned bucket and an AWS SDK client supplied
+by the caller. The endpoint must enforce conditional `PutObject` (`If-None-Match:
+*`). The adapter checks existing bytes before accepting a repeated publication
+and checks SHA-256 on bounded reads. Endpoint and workload identity configuration
+are not yet wired into the executable.
 `internal/evidence.Publisher` verifies stored evidence bytes, records a provisional
 result before cleanup, then publishes and records a final result only after cleanup
 and termination are known. The PostgreSQL ledger binds both deliveries to their
@@ -80,6 +84,56 @@ proof; the initial migration remains unchanged. `execution-result.schema.json`
 describes operational
 evidence and does not claim test pass; no application-specific commands or worker
 platform are selected by these framework-neutral components.
+
+## S3 Artifact Integration
+
+`make package` also builds `dist/atg-worker-inputs.tar.gz`. The
+`atg-worker-inputs` executable accepts a dispatch envelope on stdin or via
+`-request <file>`, with at most 16 KiB of JSON. The offline Job launcher in
+`internal/provider/kubejob` uses `-request-json` to pass the same envelope
+without needing a shared volume. Only references and attempt identity belong
+in the envelope. The command uses
+`ATG_WORKER_S3_ENDPOINT`, `ATG_WORKER_S3_BUCKET`, and the AWS SDK region and
+credential chain (EC2 instance metadata is disabled). The endpoint must be
+HTTPS except for literal loopback development endpoints. The command emits an
+`inputs_verified` receipt only after both objects are verified. This receipt is
+not an execution result. The executable neither checks out source nor runs
+profile commands. `make worker-inputs-image` packages it in a dedicated non-root
+Linux image (Podman by default; set `CONTAINER_ENGINE=docker` to use Docker).
+The verifier image does not include Maven and is not a substitute for the
+execution worker image.
+
+CI runs the S3 adapter and worker-command composition tests against a disposable
+endpoint, exercising both the native executable and the read-only verifier image.
+Run the same lane locally from the repository root using the following recipe.
+It does not test Kubernetes dispatch or deployment identity:
+
+```bash
+(
+  set -euo pipefail
+  export ATG_TEST_WORKER_INPUTS_IMAGE=localhost/atg-worker-inputs:local
+  export ATG_TEST_CONTAINER_ENGINE=podman
+  make -C services/control worker-inputs-image WORKER_INPUTS_IMAGE="$ATG_TEST_WORKER_INPUTS_IMAGE"
+  name="atg-s3-test-$(openssl rand -hex 6)"
+  ATG_TEST_S3_ACCESS_KEY="atg-$(openssl rand -hex 8)"
+  ATG_TEST_S3_SECRET_KEY="$(openssl rand -hex 24)"
+  export ATG_TEST_S3_ACCESS_KEY ATG_TEST_S3_SECRET_KEY
+  AWS_ACCESS_KEY_ID="$ATG_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$ATG_TEST_S3_SECRET_KEY" \
+    podman run --detach --rm --name "$name" --publish 127.0.0.1::8333 \
+      --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY \
+      docker.io/chrislusf/seaweedfs:4.00 server -s3 -ip.bind=0.0.0.0 -volume.max=16 -master.volumeSizeLimitMB=64
+  trap 'podman stop "$name" >/dev/null' EXIT
+  export ATG_TEST_S3_GATEWAY_CONTAINER="$name"
+  mapping="$(podman port "$name" 8333/tcp)"
+  export ATG_TEST_S3_ENDPOINT="http://127.0.0.1:${mapping##*:}"
+  for ((attempt=0; attempt<30; attempt++)); do
+    if curl --silent --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"; then break; fi
+    sleep 1
+  done
+  curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
+  make -C services/control test-s3-integration
+)
+```
 
 ## Real Local Execution
 
