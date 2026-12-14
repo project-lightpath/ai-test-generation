@@ -3,7 +3,9 @@ package materialization
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,7 +14,194 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/testkit"
 )
+
+func TestMaterializeGitCheckoutRequiresApprovedCleanSubject(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = root
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "--quiet", "--template=")
+	sourcePath := filepath.Join(root, "source.txt")
+	if err := os.WriteFile(sourcePath, []byte("fixture source\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "source.txt")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture source")
+	checkout := execution.GitCheckout{Root: root, Repository: "https://example.invalid/repo.git", Commit: git("rev-parse", "HEAD"), Tree: git("rev-parse", "HEAD^{tree}")}
+	subject := execution.Subject{
+		Source:   execution.Source{Locator: checkout.Repository, Identity: execution.Identity{Kind: "git-commit", ID: checkout.Commit, Digest: artifact.Digest([]byte(checkout.Commit))}},
+		Identity: execution.Identity{Kind: "source-tree", ID: checkout.Tree, Digest: artifact.Digest([]byte(checkout.Tree))},
+	}
+	request := materializationRequest(root)
+	store, err := artifact.NewFileStore(t.TempDir(), 1_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	target := filepath.Join(root, request.ChangedFiles[0])
+	for _, tc := range []struct{ name, wantError string }{
+		{"wrong approved tree", "differs from the approved task subject"},
+		{"dirty checkout", "checkout is not clean"},
+		{"tracked file edit", "checkout is not clean"},
+		{"clean checkout at another commit", "checkout commit or tree changed"},
+		{"approved checkout", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := request
+			input.TaskSpec.Subject = subject
+			switch tc.name {
+			case "wrong approved tree":
+				other := strings.Repeat("f", len(checkout.Tree))
+				input.TaskSpec.Subject.Identity.ID = other
+				input.TaskSpec.Subject.Identity.Digest = artifact.Digest([]byte(other))
+			case "dirty checkout":
+				file := filepath.Join(root, "untracked.txt")
+				if err := os.WriteFile(file, []byte("dirty"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Remove(file); err != nil {
+						t.Error(err)
+					}
+				})
+			case "tracked file edit":
+				if err := os.WriteFile(sourcePath, []byte("modified source\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { git("restore", "--", "source.txt") })
+			case "clean checkout at another commit":
+				// An empty commit keeps both the tree and worktree unchanged.
+				git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "another commit")
+				t.Cleanup(func() { git("checkout", "--quiet", "--detach", checkout.Commit) })
+				if git("rev-parse", "HEAD") == checkout.Commit || git("rev-parse", "HEAD^{tree}") != checkout.Tree || git("status", "--porcelain") != "" {
+					t.Fatal("fixture must have a new commit with an unchanged tree and clean worktree")
+				}
+			}
+			input = bindApprovedRequest(input)
+			for _, content := range [][]byte{input.GenerationManifestJSON, input.Patch, input.MaterializedTestsJSON, input.BaseFilesJSON} {
+				if _, err := store.Put(ctx, content); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := MaterializeGitCheckout(ctx, checkout, input.TaskSpec, store)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("materialize error = %v, want %q", err, tc.wantError)
+				}
+				if _, err := os.Stat(target); !os.IsNotExist(err) {
+					t.Fatalf("rejected checkout wrote a test: %v", err)
+				}
+				return
+			}
+			if err != nil || result.MaterializedDigest != input.ExpectedTestsDigest {
+				t.Fatalf("materialize = %+v, %v", result, err)
+			}
+			if content, err := os.ReadFile(target); err != nil || string(content) != "class GeneratedTest {}\n" {
+				t.Fatalf("generated test = %q, %v", content, err)
+			}
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("prepare verified workspace", func(t *testing.T) {
+		assets := os.Getenv("ATG_TEST_REPOSITORY_ASSETS")
+		if assets == "" {
+			t.Skip("repository contract examples are not configured")
+		}
+		profileBytes, err := os.ReadFile(filepath.Join(assets, "contracts", "examples", "execution-profile-test.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var profile execution.ExecutionProfile
+		if err := json.Unmarshal(profileBytes, &profile); err != nil {
+			t.Fatal(err)
+		}
+		checkout.Repository = profile.SourcePolicy.Repository
+		subject.Source.Locator = checkout.Repository
+		input := request
+		input.TaskSpec.Subject = subject
+		input = bindApprovedRequest(input)
+		store := workspaceInputStore{Store: store}
+		publish := func(mediaType string, content []byte) artifact.Reference {
+			t.Helper()
+			ref, err := store.Put(ctx, content)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved, err := store.Resolve(mediaType, ref.Digest, ref.SizeBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resolved
+		}
+		profileRef := publish(input.TaskSpec.Profile.Artifact.MediaType, profileBytes)
+		input.TaskSpec.Profile.ProfileID = profile.ProfileID
+		input.TaskSpec.Profile.ProfileVersion = profile.ProfileVersion
+		input.TaskSpec.Profile.Artifact.Digest = profileRef.Digest
+		input.TaskSpec.Profile.Artifact.SizeBytes = profileRef.SizeBytes
+		input.TaskSpec.ProfileApproval.ApprovedProfileDigest = profileRef.Digest
+		envelope := func(spec execution.TaskSpec) provider.SubmitRequest {
+			t.Helper()
+			data, err := json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := publish("application/json", data)
+			return provider.SubmitRequest{SubmissionToken: "prepare-token", AttemptID: "prepare-attempt", TaskID: spec.TaskSpecID,
+				TaskSpecDigest: task.Digest, ProfileID: profile.ProfileID, ProfileVersion: profile.ProfileVersion, ProfileDigest: profileRef.Digest,
+				TaskSpecArtifact: task, ProfileArtifact: profileRef}
+		}
+		dispatch := envelope(input.TaskSpec)
+		if staged, err := prepareExecutionWorkspace(ctx, root, store, dispatch, "", func(context.Context, string, execution.TaskSpec, execution.ExecutionProfile) (execution.GitCheckout, error) {
+			t.Fatal("attempted checkout before image binding")
+			return execution.GitCheckout{}, nil
+		}); !errors.Is(err, provider.ErrInvalidSubmission) || staged.Root != "" {
+			t.Fatalf("invalid image returned root %q with error %v", staged.Root, err)
+		}
+		missing := input.TaskSpec
+		missing.Generation.Manifest.Digest = artifact.Digest([]byte("not published"))
+		missing.CodeApproval.ReviewedGenerationDigest = missing.Generation.Manifest.Digest
+		failedRoot := t.TempDir()
+		if staged, err := prepareExecutionWorkspace(ctx, root, store, envelope(missing), profile.WorkerImage.Digest, func(context.Context, string, execution.TaskSpec, execution.ExecutionProfile) (execution.GitCheckout, error) {
+			return execution.GitCheckout{Root: failedRoot}, nil
+		}); !errors.Is(err, os.ErrNotExist) || staged.Root != "" {
+			t.Fatalf("missing manifest returned root %q with error %v", staged.Root, err)
+		}
+		if _, err := os.Stat(failedRoot); !os.IsNotExist(err) {
+			t.Fatalf("failed workspace was not removed: %v", err)
+		}
+		staged, err := prepareExecutionWorkspace(ctx, root, store, dispatch, profile.WorkerImage.Digest, func(_ context.Context, parent string, spec execution.TaskSpec, approved execution.ExecutionProfile) (execution.GitCheckout, error) {
+			if parent != root || spec.Subject != input.TaskSpec.Subject || approved.WorkerImage != profile.WorkerImage {
+				t.Fatal("checkout did not receive the verified scope")
+			}
+			return checkout, nil
+		})
+		if err != nil || staged.Root != root || staged.Task.TaskSpecID != input.TaskSpec.TaskSpecID || staged.Tests.MaterializedDigest != input.ExpectedTestsDigest {
+			t.Fatalf("prepared root=%q tests=%+v error=%v", staged.Root, staged.Tests, err)
+		}
+		if err := VerifyMaterializedTests(staged.Root, staged.Tests); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type workspaceInputStore struct {
+	artifact.Store
+	testkit.ReferenceStore
+}
 
 func TestMaterializeApprovedTestsWritesExactBytesAndIsIdempotent(t *testing.T) {
 	workspace := t.TempDir()
@@ -407,6 +596,10 @@ func bindApprovedRequest(request Request) Request {
 	testsDigest := digest(pythonCanonicalStringMap(files))
 	baseDigest := digest(pythonCanonicalStringMap(baseFiles))
 	base := execution.Identity{Kind: "source-tree", ID: "subject-1", Version: "1", Digest: "sha256:" + strings.Repeat("1", 64)}
+	source := execution.Source{Identity: execution.Identity{Kind: "git-commit", ID: "commit-1", Digest: "sha256:" + strings.Repeat("f", 64)}, Locator: "https://example.invalid/repo.git"}
+	if subject := request.TaskSpec.Subject; subject.Identity.ID != "" {
+		base, source = subject.Identity, subject.Source
+	}
 	candidate := execution.Identity{Kind: "source-tree", ID: "candidate-1", Version: "2", Digest: "sha256:" + strings.Repeat("2", 64)}
 	patchRef := execution.Artifact{ArtifactID: "patch-1", MediaType: "text/x-diff", Digest: patchDigest, SizeBytes: int64(len(request.Patch))}
 	testsCanonical := pythonCanonicalStringMap(files)
@@ -444,7 +637,7 @@ func bindApprovedRequest(request Request) Request {
 		Contract: "atg.execution_task_spec", Version: "1.0", TaskSpecID: "task-spec-1", RunID: "run-1",
 		ExpectedRunRevision: 1, PairID: "pair-1", GenerationID: "generation-1", SubjectRole: "base", ComparisonMode: "same_subject_control",
 		Subject: execution.Subject{
-			Source:   execution.Source{Identity: execution.Identity{Kind: "git-commit", ID: "commit-1", Digest: "sha256:" + strings.Repeat("f", 64)}, Locator: "https://example.invalid/repo.git"},
+			Source:   source,
 			Identity: base,
 		},
 		Generation: execution.GenerationRefs{

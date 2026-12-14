@@ -1,4 +1,4 @@
-// Package kubejob launches input-verification Jobs, not execution attempts.
+// Package kubejob supports input-verification and workspace-preparation Jobs.
 package kubejob
 
 import (
@@ -18,10 +18,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const bindingAnnotation = "atg.lightpath.io/dispatch-sha256"
 const verifierContainer = "verify-inputs"
+const requiredSCCAnnotation = "openshift.io/required-scc"
 
 var pinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$`)
 
@@ -37,6 +39,8 @@ type Config struct {
 	// Optional namespace-local references. The secret has AWS_ACCESS_KEY_ID
 	// and AWS_SECRET_ACCESS_KEY keys; the ConfigMap has a ca.crt key.
 	CredentialsSecret, CAConfigMap string
+	// RequiredSCC pins OpenShift admission policy without affecting plain Kubernetes.
+	RequiredSCC string
 }
 
 type Verifier struct {
@@ -45,13 +49,26 @@ type Verifier struct {
 }
 
 func NewVerifier(jobs Jobs, config Config) (*Verifier, error) {
-	endpoint, err := url.Parse(config.Endpoint)
-	if jobs == nil || !pinnedImage.MatchString(config.Image) || config.ServiceAccount == "" || config.Bucket == "" || config.Region == "" ||
-		err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
-		(endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") || strings.ContainsAny(config.Endpoint+config.Bucket+config.Region, "$") {
-		return nil, fmt.Errorf("verifier requires a Job client, digest-pinned image, service account, and S3 configuration")
+	if jobs == nil {
+		return nil, fmt.Errorf("verifier requires a Job client")
+	}
+	if err := validateConfig(config); err != nil {
+		return nil, err
 	}
 	return &Verifier{jobs: jobs, config: config}, nil
+}
+
+func validateConfig(config Config) error {
+	if config.RequiredSCC != "" && len(validation.IsDNS1123Subdomain(config.RequiredSCC)) != 0 {
+		return fmt.Errorf("invalid required OpenShift SCC name")
+	}
+	endpoint, err := url.Parse(config.Endpoint)
+	if !pinnedImage.MatchString(config.Image) || config.ServiceAccount == "" || config.Bucket == "" || config.Region == "" ||
+		err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
+		(endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") || strings.ContainsAny(config.Endpoint+config.Bucket+config.Region, "$") {
+		return fmt.Errorf("verifier requires a digest-pinned image, service account, and S3 configuration")
+	}
+	return nil
 }
 
 type Phase string
@@ -147,6 +164,9 @@ func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
 			}},
 		},
 	}
+	if v.config.RequiredSCC != "" {
+		job.Spec.Template.Annotations = map[string]string{requiredSCCAnnotation: v.config.RequiredSCC}
+	}
 	pod := &job.Spec.Template.Spec
 	container := &pod.Containers[0]
 	if v.config.CredentialsSecret != "" {
@@ -169,6 +189,7 @@ func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
 
 func matchJob(want, got *batchv1.Job, known provider.JobRef) (provider.JobRef, error) {
 	if got == nil || got.UID == "" || got.Name != want.Name || got.Annotations[bindingAnnotation] != want.Annotations[bindingAnnotation] ||
+		got.Spec.Template.Annotations[requiredSCCAnnotation] != want.Spec.Template.Annotations[requiredSCCAnnotation] ||
 		len(got.Spec.Template.Spec.Containers) != 1 || got.Spec.Template.Spec.ServiceAccountName != want.Spec.Template.Spec.ServiceAccountName {
 		return provider.JobRef{}, provider.ErrAttemptConflict
 	}

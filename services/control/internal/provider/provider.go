@@ -25,6 +25,15 @@ type Status string
 
 const MaxDispatchEnvelopeBytes = 16 << 10
 
+// PreparedHandoff is the preparation worker's output, not execution evidence.
+type PreparedHandoff struct {
+	Status             string `json:"status"`
+	AttemptID          string `json:"attempt_id"`
+	TaskSpecDigest     string `json:"task_spec_digest"`
+	Workspace          string `json:"workspace"`
+	MaterializedDigest string `json:"materialized_digest"`
+}
+
 // InputReceipt is evidence of input verification only, not test execution.
 type InputReceipt struct {
 	Status         string `json:"status"`

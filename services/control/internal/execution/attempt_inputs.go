@@ -3,10 +3,39 @@ package execution
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
 )
+
+var immutableGitCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// LoadExecutionInputs adds the execution preflight to receipt-only input
+// verification. configuredImageDigest comes from the trusted launcher, not the
+// dispatch. This checks the pin; it does not attest a running image or checkout.
+func LoadExecutionInputs(ctx context.Context, store AttemptInputStore, request provider.SubmitRequest, configuredImageDigest string) (TaskSpec, ExecutionProfile, error) {
+	spec, profile, err := LoadAttemptInputs(ctx, store, request)
+	if err != nil {
+		return TaskSpec{}, ExecutionProfile{}, err
+	}
+	if err := validateExecutionSource(spec.Subject.Source, profile.SourcePolicy); err != nil {
+		return TaskSpec{}, ExecutionProfile{}, err
+	}
+	if profile.WorkerImage.Kind != "oci-image" || !validDigest(configuredImageDigest) || configuredImageDigest != profile.WorkerImage.Digest {
+		return TaskSpec{}, ExecutionProfile{}, fmt.Errorf("%w: execution image differs from the approved profile", provider.ErrInvalidSubmission)
+	}
+	return spec, profile, nil
+}
+
+func validateExecutionSource(source Source, policy ProfileSourcePolicy) error {
+	if source.Locator != policy.Repository || strings.Contains(source.Locator, "?") ||
+		source.Identity.Kind != "git-commit" || !immutableGitCommit.MatchString(source.Identity.ID) {
+		return fmt.Errorf("%w: execution requires a full Git commit from the approved repository", provider.ErrInvalidSubmission)
+	}
+	return nil
+}
 
 // AttemptInputStore reads content from a configured store. The dispatch URI
 // identifies the expected location; it is never used as a network endpoint.

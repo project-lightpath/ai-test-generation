@@ -227,7 +227,17 @@ func MaterializeApprovedTests(ctx context.Context, request Request) (Result, err
 
 // MaterializeFromStore resolves only artifacts closed over by the approved
 // generation manifest and immutable task specification.
-func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec execution.TaskSpec, store artifact.Store, attestor WorkspaceAttestor) (Result, error) {
+// MaterializeGitCheckout applies approved artifacts to a fresh checkout held
+// exclusively by the worker. No other commands may modify it before this call.
+func MaterializeGitCheckout(ctx context.Context, checkout execution.GitCheckout, taskSpec execution.TaskSpec, store artifactReader) (Result, error) {
+	return MaterializeFromStore(ctx, checkout.Root, taskSpec, store, checkout)
+}
+
+type artifactReader interface {
+	Get(context.Context, string, int64) ([]byte, error)
+}
+
+func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec execution.TaskSpec, store artifactReader, attestor WorkspaceAttestor) (Result, error) {
 	if store == nil || attestor == nil {
 		return Result{}, fmt.Errorf("artifact store and independent workspace identity attestor are required")
 	}
@@ -277,7 +287,7 @@ func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec ex
 	return MaterializeApprovedTests(ctx, request)
 }
 
-func getArtifact(ctx context.Context, store artifact.Store, reference execution.Artifact, limit int64) ([]byte, error) {
+func getArtifact(ctx context.Context, store artifactReader, reference execution.Artifact, limit int64) ([]byte, error) {
 	if err := reference.Validate(); err != nil {
 		return nil, err
 	}

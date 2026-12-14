@@ -31,6 +31,7 @@ func mainCode() int {
 	requestPath := flag.String("request", "-", "dispatch envelope file, or - for stdin")
 	requestJSON := flag.String("request-json", "", "dispatch envelope containing artifact references only")
 	receiptPath := flag.String("receipt-file", "", "write the receipt to this file instead of stdout")
+	workspaceParent := flag.String("prepare-workspace", "", "stage approved execution inputs beneath this worker-owned directory instead of verifying only")
 	flag.Parse()
 	if flag.NArg() != 0 || (*requestPath != "-" && *requestJSON != "") {
 		flag.Usage()
@@ -50,7 +51,11 @@ func mainCode() int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	timeout := 30 * time.Second
+	if *workspaceParent != "" {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	stopRead := context.AfterFunc(ctx, func() { _ = input.Close() })
 	defer stopRead()
@@ -58,7 +63,13 @@ func mainCode() int {
 	if *receiptPath != "" {
 		output = receiptFile(*receiptPath)
 	}
-	if err := verifyInputs(ctx, input, output); err != nil {
+	var err error
+	if *workspaceParent == "" {
+		err = verifyInputs(ctx, input, output)
+	} else {
+		err = prepareWorkspace(ctx, input, output, *workspaceParent, os.Getenv("ATG_WORKER_EXECUTION_IMAGE_DIGEST"))
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -74,21 +85,29 @@ func (path receiptFile) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func verifyInputs(ctx context.Context, input io.Reader, output io.Writer) error {
+func readDispatch(input io.Reader) (provider.SubmitRequest, error) {
 	data, err := io.ReadAll(io.LimitReader(input, provider.MaxDispatchEnvelopeBytes+1))
 	if err != nil || len(data) > provider.MaxDispatchEnvelopeBytes {
-		return errors.New("cannot read bounded dispatch envelope")
+		return provider.SubmitRequest{}, errors.New("cannot read bounded dispatch envelope")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var request provider.SubmitRequest
 	if err := decoder.Decode(&request); err != nil {
-		return errors.New("invalid dispatch envelope")
+		return provider.SubmitRequest{}, errors.New("invalid dispatch envelope")
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) || request.KnownJob != (provider.JobRef{}) || request.ValidateForDispatch() != nil {
-		return errors.New("invalid dispatch envelope")
+		return provider.SubmitRequest{}, errors.New("invalid dispatch envelope")
 	}
-	store, err := newAttemptStore(ctx)
+	return request, nil
+}
+
+func verifyInputs(ctx context.Context, input io.Reader, output io.Writer) error {
+	request, err := readDispatch(input)
+	if err != nil {
+		return err
+	}
+	store, err := newAttemptStore(ctx, max(execution.MaxTaskSpecBytes, execution.MaxExecutionProfileBytes))
 	if err != nil {
 		return err
 	}
@@ -112,7 +131,7 @@ func verifyInputs(ctx context.Context, input io.Reader, output io.Writer) error 
 	return nil
 }
 
-func newAttemptStore(ctx context.Context) (*artifact.S3Store, error) {
+func newAttemptStore(ctx context.Context, maxBytes int64) (*artifact.S3Store, error) {
 	endpoint, err := url.Parse(os.Getenv("ATG_WORKER_S3_ENDPOINT"))
 	if err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.ForceQuery || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
 		(endpoint.EscapedPath() != "" && endpoint.EscapedPath() != "/") ||
@@ -127,5 +146,5 @@ func newAttemptStore(ctx context.Context) (*artifact.S3Store, error) {
 		options.BaseEndpoint = aws.String(endpoint.String())
 		options.UsePathStyle = true
 	})
-	return artifact.NewS3Store(client, os.Getenv("ATG_WORKER_S3_BUCKET"), max(execution.MaxTaskSpecBytes, execution.MaxExecutionProfileBytes))
+	return artifact.NewS3Store(client, os.Getenv("ATG_WORKER_S3_BUCKET"), maxBytes)
 }

@@ -183,6 +183,20 @@ func TestWorkerInputsKindOneShot(t *testing.T) {
 		return ref
 	})
 	config := kubejob.Config{Image: pinned, ServiceAccount: "default", Endpoint: "https://seaweedfs:8334", Bucket: bucket, Region: region, CredentialsSecret: "s3-credentials", CAConfigMap: "s3-ca"}
+	// Validate the preparation manifest against the real batch API without
+	// starting a preparation Pod. This fixture is not eligible for execution.
+	preparation, err := kubejob.PreparationJob(config, request, pinned, "fixture-workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := batchclient.NewForConfig(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := batch.Jobs(namespace)
+	if admitted, err := jobs.Create(ctx, preparation, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}); err != nil || admitted.Name != preparation.Name {
+		t.Fatalf("dry-run preparation Job: %v", err)
+	}
 	client, err := kubejob.NewClient(connection, namespace, config)
 	if err != nil {
 		t.Fatal(err)
@@ -213,11 +227,6 @@ func TestWorkerInputsKindOneShot(t *testing.T) {
 	} else {
 		t.Logf("Job UID %s: %+v", ref.ID, *got)
 	}
-	batch, err := batchclient.NewForConfig(connection)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jobs := batch.Jobs(namespace)
 	launched, err := jobs.List(ctx, metav1.ListOptions{})
 	if err != nil || len(launched.Items) != 1 || string(launched.Items[0].UID) != ref.ID {
 		t.Fatalf("want exactly the original Job after resubmission: %v, %v", launched, err)

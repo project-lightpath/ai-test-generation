@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
@@ -94,6 +95,21 @@ func TestVerifyInputsReadsConfiguredS3AndEmitsOnlyVerificationReceipt(t *testing
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("corrupt profile must not create receipt file: %v", err)
 	}
+	t.Run("verifier fixture cannot stage an unpinned checkout", func(t *testing.T) {
+		corrupt.Store(false)
+		before := requests.Load()
+		parent := t.TempDir()
+		var handoff bytes.Buffer
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := prepareWorkspace(ctx, bytes.NewReader(envelope), &handoff, parent, "sha256:"+strings.Repeat("c", 64))
+		if err == nil || err.Error() != "execution workspace preparation failed" || handoff.Len() != 0 || requests.Load()-before != 2 {
+			t.Fatalf("preparation error=%v handoff=%q reads=%d; want verified reads and no handoff", err, handoff.String(), requests.Load()-before)
+		}
+		if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
+			t.Fatalf("preparation left workspace entries %v: %v", entries, err)
+		}
+	})
 }
 
 func workerInputRequest(t *testing.T, publish func(string, []byte) artifact.Reference) provider.SubmitRequest {

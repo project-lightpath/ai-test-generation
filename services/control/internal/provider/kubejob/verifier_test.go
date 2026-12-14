@@ -238,6 +238,25 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 	}
 }
 
+func TestVerifierPinsOpenShiftSCCOnPodTemplate(t *testing.T) {
+	config, request := verifierFixture()
+	jobs := &fakeJobs{}
+	config.RequiredSCC = "restricted-v2"
+	v, err := NewVerifier(jobs, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := v.Submit(t.Context(), request)
+	if err != nil || jobs.job == nil || jobs.job.Spec.Template.Annotations["openshift.io/required-scc"] != "restricted-v2" {
+		t.Fatalf("submit did not set required SCC on the Pod template: %v", err)
+	}
+	request.KnownJob = ref
+	delete(jobs.job.Spec.Template.Annotations, "openshift.io/required-scc")
+	if _, _, err := v.Observe(t.Context(), request); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("observation with missing required SCC: %v; want attempt conflict", err)
+	}
+}
+
 type failingReceiptStore struct {
 	artifact.Store
 	err error

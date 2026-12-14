@@ -6,12 +6,64 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testkit"
 )
+
+func TestLoadExecutionInputsBindsRepositoryCommitAndImage(t *testing.T) {
+	profile := syntheticProfile()
+	spec, profileBytes := bindSyntheticProfile(t, profile)
+	spec.Subject.Source.Locator = profile.SourcePolicy.Repository
+	spec.Subject.Source.Identity.ID = strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*TaskSpec, *string)
+	}{
+		{name: "approved target"},
+		{name: "other repository", mutate: func(s *TaskSpec, _ *string) { s.Subject.Source.Locator = "https://example.invalid/other.git" }},
+		{name: "branch instead of commit", mutate: func(s *TaskSpec, _ *string) { s.Subject.Source.Identity.ID = "main" }},
+		{name: "other image", mutate: func(_ *TaskSpec, image *string) { *image = "sha256:" + strings.Repeat("d", 64) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, image := spec, profile.WorkerImage.Digest
+			if tc.mutate != nil {
+				tc.mutate(&input, &image)
+			}
+			taskBytes, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &attemptInputFixture{objects: make(map[string][]byte)}
+			publish := func(mediaType string, content []byte) artifact.Reference {
+				t.Helper()
+				ref, err := store.Resolve(mediaType, artifact.Digest(content), int64(len(content)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.objects[ref.Digest] = content
+				return ref
+			}
+			task, approved := publish("application/json", taskBytes), publish(input.Profile.Artifact.MediaType, profileBytes)
+			request := provider.SubmitRequest{SubmissionToken: "token-1", AttemptID: "attempt-1", TaskID: input.TaskSpecID,
+				TaskSpecDigest: task.Digest, ProfileID: profile.ProfileID, ProfileVersion: profile.ProfileVersion,
+				ProfileDigest: approved.Digest, TaskSpecArtifact: task, ProfileArtifact: approved}
+			gotTask, gotProfile, err := LoadExecutionInputs(t.Context(), store, request, image)
+			if tc.mutate != nil {
+				if !errors.Is(err, provider.ErrInvalidSubmission) || gotTask.TaskSpecID != "" || gotProfile.ProfileID != "" {
+					t.Fatalf("mismatched execution target returned task %q, profile %q, error %v", gotTask.TaskSpecID, gotProfile.ProfileID, err)
+				}
+				return
+			}
+			if err != nil || gotTask.Subject.Source != input.Subject.Source || gotProfile.WorkerImage != profile.WorkerImage {
+				t.Fatalf("approved target: source=%+v image=%+v error=%v", gotTask.Subject.Source, gotProfile.WorkerImage, err)
+			}
+		})
+	}
+}
 
 func TestLoadAttemptInputsBindsReadsToDispatchAndApprovedProfile(t *testing.T) {
 	profile := syntheticProfile()
