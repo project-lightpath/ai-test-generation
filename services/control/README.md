@@ -89,7 +89,7 @@ platform are selected by these framework-neutral components.
 
 `make package` also builds `dist/atg-worker-inputs.tar.gz`. The
 `atg-worker-inputs` executable accepts a dispatch envelope on stdin or via
-`-request <file>`, with at most 16 KiB of JSON. The offline Job launcher in
+`-request <file>`, with at most 16 KiB of JSON. The verifier Job launcher in
 `internal/provider/kubejob` uses `-request-json` to pass the same envelope
 without needing a shared volume. Only references and attempt identity belong
 in the envelope. The command uses
@@ -102,6 +102,21 @@ profile commands. `make worker-inputs-image` packages it in a dedicated non-root
 Linux image (Podman by default; set `CONTAINER_ENGINE=docker` to use Docker).
 The verifier image does not include Maven and is not a substitute for the
 execution worker image.
+
+`kubejob.NewClient` binds Job submission, observation, and Pod receipt lookup
+to an explicit API connection and a single namespace. It needs `create` and
+`get` on Jobs and `list` on Pods there. It is not wired into the control
+executable. The model-free Kind one-shot is a separate verification gate:
+
+```bash
+make -C services/control test-kind-verifier
+```
+
+Requires Kind and a running Podman VM (or `CONTAINER_ENGINE=docker`). The test
+creates and removes its own cluster with a temporary kubeconfig, loads images
+locally, and provisions SeaweedFS over HTTPS with disposable credentials. It
+checks same-UID recovery, receipt collection, and corrupt-input rejection. It
+does not validate OpenShift workload identity, ODF, or test execution.
 
 CI runs the S3 adapter and worker-command composition tests against a disposable
 endpoint, exercising both the native executable and the read-only verifier image.

@@ -116,8 +116,15 @@ preserve; it does not gate standalone ATG deployment work.
    persisted UID on recovery. Job completion means `awaiting_receipt`, not
    verified input acquisition or successful test execution. The receipt collector
    checks the successful verifier container's termination message against the
-   dispatch and requires a Pod owned by the recorded Job UID. Live API wiring,
-   durable evidence retention, and the execution worker remain separate steps.
+   dispatch and requires a Pod owned by the recorded Job UID. The launcher and
+   collector share a namespace-scoped Kubernetes client. The model-free Kind
+   one-shot (`make -C services/control test-kind-verifier`) verifies same-UID
+   recovery, receipt collection over real Kubernetes APIs, and corrupt-input
+   rejection with disposable SeaweedFS. The verifier can retain accepted receipts
+   in a controller-writable artifact store and recover them using the original
+   dispatch and recorded Job UID. Production evidence-store configuration,
+   Job cleanup wiring, OpenShift/ODF validation, and the execution worker remain
+   separate steps.
    Prove this lane by submitting directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 2. **Replace the legacy unit-generation path.** Map the existing tasks to the

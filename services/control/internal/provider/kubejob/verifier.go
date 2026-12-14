@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,6 +33,9 @@ type Jobs interface {
 
 type Config struct {
 	Image, ServiceAccount, Endpoint, Bucket, Region string
+	// Optional namespace-local references. The secret has AWS_ACCESS_KEY_ID
+	// and AWS_SECRET_ACCESS_KEY keys; the ConfigMap has a ca.crt key.
+	CredentialsSecret, CAConfigMap string
 }
 
 type Verifier struct {
@@ -126,7 +130,7 @@ func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
 		return nil, fmt.Errorf("%w: unsupported verifier envelope", provider.ErrInvalidSubmission)
 	}
 	name := fmt.Sprintf("atg-inputs-%x", sha256.Sum256([]byte(request.SubmissionToken)))[:63]
-	return &batchv1.Job{
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{bindingAnnotation: fmt.Sprintf("%x", sha256.Sum256(envelope))}},
 		Spec: batchv1.JobSpec{BackoffLimit: new(int32), ActiveDeadlineSeconds: new(int64(120)),
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
@@ -141,7 +145,25 @@ func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
 				}},
 			}},
 		},
-	}, nil
+	}
+	pod := &job.Spec.Template.Spec
+	container := &pod.Containers[0]
+	if v.config.CredentialsSecret != "" {
+		for _, key := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+			container.Env = append(container.Env, corev1.EnvVar{Name: key, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: v.config.CredentialsSecret}, Key: key,
+			}}})
+		}
+	}
+	if v.config.CAConfigMap != "" {
+		const mount = "/etc/atg-s3-ca"
+		pod.Volumes = append(pod.Volumes, corev1.Volume{Name: "s3-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: v.config.CAConfigMap}, Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+		}}})
+		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "s3-ca", MountPath: mount, ReadOnly: true})
+		container.Env = append(container.Env, corev1.EnvVar{Name: "SSL_CERT_FILE", Value: mount + "/ca.crt"})
+	}
+	return job, nil
 }
 
 func matchJob(want, got *batchv1.Job, known provider.JobRef) (provider.JobRef, error) {
@@ -158,13 +180,25 @@ func matchJob(want, got *batchv1.Job, known provider.JobRef) (provider.JobRef, e
 		matches := 0
 		for _, actual := range a.Env {
 			if actual.Name == expected.Name {
-				if actual.Value != expected.Value || actual.ValueFrom != nil {
+				if actual.Value != expected.Value || !reflect.DeepEqual(actual.ValueFrom, expected.ValueFrom) {
 					return provider.JobRef{}, provider.ErrAttemptConflict
 				}
 				matches++
 			}
 		}
 		if matches != 1 {
+			return provider.JobRef{}, provider.ErrAttemptConflict
+		}
+	}
+	if len(b.VolumeMounts) != 0 {
+		wantVolume := want.Spec.Template.Spec.Volumes[0].ConfigMap
+		matches := 0
+		for _, volume := range got.Spec.Template.Spec.Volumes {
+			if volume.Name == "s3-ca" && volume.ConfigMap != nil && volume.ConfigMap.Name == wantVolume.Name && reflect.DeepEqual(volume.ConfigMap.Items, wantVolume.Items) {
+				matches++
+			}
+		}
+		if matches != 1 || !slices.ContainsFunc(a.VolumeMounts, func(m corev1.VolumeMount) bool { return reflect.DeepEqual(m, b.VolumeMounts[0]) }) {
 			return provider.JobRef{}, provider.ErrAttemptConflict
 		}
 	}

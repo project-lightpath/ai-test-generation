@@ -16,10 +16,18 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+func verifierFixture() (Config, provider.SubmitRequest) {
+	config := Config{Image: "example.invalid/verifier@sha256:" + strings.Repeat("a", 64), ServiceAccount: "verifier", Endpoint: "https://s3.example.invalid", Bucket: "artifacts", Region: "us-east-1"}
+	task := artifact.Reference{URI: "s3://artifacts/task", Digest: "sha256:" + strings.Repeat("b", 64), MediaType: "application/json", SizeBytes: 100}
+	profile := artifact.Reference{URI: "s3://artifacts/profile", Digest: "sha256:" + strings.Repeat("c", 64), MediaType: "application/vnd.atg.execution-profile+json", SizeBytes: 200}
+	return config, provider.SubmitRequest{SubmissionToken: "token-1", AttemptID: "attempt-1", TaskID: "task-1", TaskSpecDigest: task.Digest,
+		ProfileID: "profile-1", ProfileVersion: "1.0.0", ProfileDigest: profile.Digest, TaskSpecArtifact: task, ProfileArtifact: profile}
+}
+
 func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) {
 	ctx := context.Background()
 	jobs := &fakeJobs{loseAck: true}
-	config := Config{Image: "example.invalid/verifier@sha256:" + strings.Repeat("a", 64), ServiceAccount: "verifier", Endpoint: "https://s3.example.invalid", Bucket: "artifacts", Region: "us-east-1"}
+	config, request := verifierFixture()
 	newVerifier := func() *Verifier {
 		t.Helper()
 		v, err := NewVerifier(jobs, config)
@@ -28,10 +36,6 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 		}
 		return v
 	}
-	task := artifact.Reference{URI: "s3://artifacts/task", Digest: "sha256:" + strings.Repeat("b", 64), MediaType: "application/json", SizeBytes: 100}
-	profile := artifact.Reference{URI: "s3://artifacts/profile", Digest: "sha256:" + strings.Repeat("c", 64), MediaType: "application/vnd.atg.execution-profile+json", SizeBytes: 200}
-	request := provider.SubmitRequest{SubmissionToken: "token-1", AttemptID: "attempt-1", TaskID: "task-1", TaskSpecDigest: task.Digest,
-		ProfileID: "profile-1", ProfileVersion: "1.0.0", ProfileDigest: profile.Digest, TaskSpecArtifact: task, ProfileArtifact: profile}
 	if _, err := newVerifier().Submit(ctx, request); !errors.Is(err, context.DeadlineExceeded) || jobs.creates != 1 {
 		t.Fatalf("lost acknowledgement: %v, creates=%d", err, jobs.creates)
 	}
@@ -80,6 +84,38 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 		}}},
 	}
 	for _, tc := range []struct {
+		phase  Phase
+		status batchv1.JobStatus
+	}{
+		{phase: Pending},
+		{phase: Running, status: batchv1.JobStatus{Active: 1}},
+		{phase: Failed, status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}},
+	} {
+		t.Run("no receipt lookup while "+string(tc.phase), func(t *testing.T) {
+			previous := jobs.job.Status
+			jobs.job.Status = tc.status
+			defer func() { jobs.job.Status = previous }()
+			got, err := v.CollectReceipt(ctx, podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+				t.Error("listed Pods before successful Job completion")
+				return &corev1.PodList{Items: []corev1.Pod{finishedPod}}, nil
+			}), request)
+			if got != nil || err != nil {
+				t.Fatalf("receipt = %v, %v; want no receipt and no error", got, err)
+			}
+		})
+	}
+	t.Run("duplicate matching receipts", func(t *testing.T) {
+		first, second := finishedPod.DeepCopy(), finishedPod.DeepCopy()
+		first.Name, first.UID = "verifier-first", "pod-uid-1"
+		second.Name, second.UID = "verifier-second", "pod-uid-2"
+		got, err := v.CollectReceipt(ctx, podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+			return &corev1.PodList{Items: []corev1.Pod{*first, *second}}, nil
+		}), request)
+		if got != nil || !errors.Is(err, ErrInvalidReceipt) {
+			t.Fatalf("receipt = %v, %v; want no receipt and ErrInvalidReceipt", got, err)
+		}
+	})
+	for _, tc := range []struct {
 		name     string
 		mutate   func(*corev1.Pod)
 		verified bool
@@ -111,6 +147,67 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 			}
 		})
 	}
+	t.Run("receipt retained and recovered after Job removal", func(t *testing.T) {
+		root := t.TempDir()
+		store, err := artifact.NewFileStore(root, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		noReceipt := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) { return &corev1.PodList{}, nil })
+		if got, err := v.RetainReceipt(ctx, noReceipt, store, request); err != nil || got != (artifact.Ref{}) {
+			t.Fatalf("retention without receipt = %v, %v; want no reference", got, err)
+		}
+		matching := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+			return &corev1.PodList{Items: []corev1.Pod{finishedPod}}, nil
+		})
+		fault := errors.New("store unavailable")
+		if got, err := v.RetainReceipt(ctx, matching, failingReceiptStore{Store: store, err: fault}, request); !errors.Is(err, fault) || got != (artifact.Ref{}) {
+			t.Fatalf("failed write = %v, %v; want no reference and store error", got, err)
+		}
+		retained, err := v.RetainReceipt(ctx, matching, store, request)
+		if err != nil || retained.Digest == "" {
+			t.Fatalf("retain receipt = %v, %v", retained, err)
+		}
+		content, err := store.Get(ctx, retained.Digest, retained.SizeBytes)
+		var record struct {
+			Version        int                   `json:"version"`
+			JobUID         string                `json:"job_uid"`
+			DispatchSHA256 string                `json:"dispatch_sha256"`
+			Receipt        provider.InputReceipt `json:"receipt"`
+		}
+		if err != nil || json.Unmarshal(content, &record) != nil || record.Version != 1 || record.JobUID != ref.ID ||
+			record.DispatchSHA256 != job.Annotations[bindingAnnotation] || record.Receipt != want {
+			t.Fatalf("stored evidence = %s, %v; want receipt bound to Job and dispatch", content, err)
+		}
+		reopened, err := artifact.NewFileStore(root, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reopened.Close() })
+		previous := jobs.job
+		jobs.job = nil
+		defer func() { jobs.job = previous }()
+		noPodLookup := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+			t.Fatal("listed Pods after Job removal")
+			return nil, nil
+		})
+		restarted := newVerifier()
+		gets := jobs.gets
+		if got, err := restarted.RetainReceipt(ctx, noPodLookup, reopened, request); err != nil || got != retained || jobs.creates != 1 || jobs.gets != gets {
+			t.Fatalf("recover = %v, %v; want %v without Job lookup or relaunch (lookups=%d, launches=%d)", got, err, retained, jobs.gets-gets, jobs.creates)
+		}
+		wrongJob := request
+		wrongJob.KnownJob.ID = "different-uid"
+		if got, err := restarted.RetainReceipt(ctx, noPodLookup, reopened, wrongJob); err != nil || got != (artifact.Ref{}) {
+			t.Fatalf("recover for different Job = %v, %v; want no reference", got, err)
+		}
+		wrongDispatch := request
+		wrongDispatch.ProfileArtifact.SizeBytes++
+		if got, err := restarted.RetainReceipt(ctx, noPodLookup, reopened, wrongDispatch); err != nil || got != (artifact.Ref{}) {
+			t.Fatalf("recover for changed dispatch = %v, %v; want no reference", got, err)
+		}
+	})
 	jobs.job.UID = "replacement"
 	if _, err := v.CollectReceipt(ctx, podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
 		t.Fatal("listed pods for replacement Job")
@@ -130,6 +227,15 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 	}
 }
 
+type failingReceiptStore struct {
+	artifact.Store
+	err error
+}
+
+func (s failingReceiptStore) Put(context.Context, []byte) (artifact.Ref, error) {
+	return artifact.Ref{}, s.err
+}
+
 type podListFunc func(metav1.ListOptions) (*corev1.PodList, error)
 
 func (f podListFunc) List(_ context.Context, opts metav1.ListOptions) (*corev1.PodList, error) {
@@ -139,6 +245,7 @@ func (f podListFunc) List(_ context.Context, opts metav1.ListOptions) (*corev1.P
 type fakeJobs struct {
 	job     *batchv1.Job
 	creates int
+	gets    int
 	loseAck bool
 }
 
@@ -158,6 +265,7 @@ func (f *fakeJobs) Create(_ context.Context, job *batchv1.Job, _ metav1.CreateOp
 }
 
 func (f *fakeJobs) Get(_ context.Context, name string, _ metav1.GetOptions) (*batchv1.Job, error) {
+	f.gets++
 	if f.job == nil || f.job.Name != name {
 		return nil, apierrors.NewNotFound(jobResource, name)
 	}

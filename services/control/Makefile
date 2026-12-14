@@ -10,7 +10,7 @@ ifneq ($(wildcard ../../workers/generation/policy-pydantic.example.json),)
 export ATG_TEST_REPOSITORY_ASSETS ?= $(abspath ../..)
 endif
 
-.PHONY: check fmt test test-integration test-s3-integration race vet build package worker-inputs-image clean
+.PHONY: check fmt test test-integration test-s3-integration test-kind-verifier race vet build package worker-inputs-image clean
 
 check: fmt test vet build package
 
@@ -27,6 +27,9 @@ test-integration:
 test-s3-integration:
 	@test -n "$${ATG_TEST_S3_ENDPOINT:-}" || { printf '%s\n' 'ATG_TEST_S3_ENDPOINT must point to a disposable loopback S3 service'; exit 2; }
 	$(GO) test -count=1 -v ./internal/artifact ./cmd/atg-worker-inputs -run '^Test(S3StoreIntegration|WorkerInputsS3Composition)$$'
+
+test-kind-verifier: worker-inputs-image
+	ATG_TEST_KIND=1 KIND_EXPERIMENTAL_PROVIDER=$(CONTAINER_ENGINE) ATG_TEST_WORKER_INPUTS_IMAGE=$(WORKER_INPUTS_IMAGE) $(GO) test -count=1 -v ./cmd/atg-worker-inputs -run '^TestWorkerInputsKindOneShot$$'
 
 race:
 	$(GO) test -race ./...
