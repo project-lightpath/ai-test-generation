@@ -10,7 +10,32 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+// RetainAndRequestCleanup requests deletion only after durable verification
+// evidence is available. A returned ref with an error means evidence is safe
+// but deletion was not acknowledged. Kubernetes may finish cleanup later.
+func (v *Verifier) RetainAndRequestCleanup(ctx context.Context, pods Pods, store artifact.Store, request provider.SubmitRequest) (artifact.Ref, error) {
+	ref, err := v.RetainReceipt(ctx, pods, store, request)
+	if err != nil || ref == (artifact.Ref{}) {
+		return ref, err
+	}
+	job, err := v.job(request)
+	if err != nil {
+		return ref, err
+	}
+	err = v.jobs.Delete(ctx, job.Name, metav1.DeleteOptions{
+		Preconditions:     &metav1.Preconditions{UID: new(types.UID(request.KnownJob.ID))},
+		PropagationPolicy: new(metav1.DeletePropagationForeground),
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ref, fmt.Errorf("request verifier Job cleanup: %w", err)
+	}
+	return ref, nil
+}
 
 // RetainReceipt returns a content-addressed record of the matching input receipt.
 // The caller must keep the dispatch and recorded Job UID across restarts, and

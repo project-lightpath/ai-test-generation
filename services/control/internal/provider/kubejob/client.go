@@ -13,7 +13,7 @@ import (
 )
 
 // Client binds the verifier and receipt lookup to the same Kubernetes namespace.
-// It is not an execution provider and does not manage Job cleanup.
+// It is not an execution provider.
 type Client struct {
 	*Verifier
 	pods Pods
@@ -50,4 +50,8 @@ func (c *Client) CollectReceipt(ctx context.Context, request provider.SubmitRequ
 
 func (c *Client) RetainReceipt(ctx context.Context, store artifact.Store, request provider.SubmitRequest) (artifact.Ref, error) {
 	return c.Verifier.RetainReceipt(ctx, c.pods, store, request)
+}
+
+func (c *Client) RetainAndRequestCleanup(ctx context.Context, store artifact.Store, request provider.SubmitRequest) (artifact.Ref, error) {
+	return c.Verifier.RetainAndRequestCleanup(ctx, c.pods, store, request)
 }

@@ -122,9 +122,11 @@ preserve; it does not gate standalone ATG deployment work.
    recovery, receipt collection over real Kubernetes APIs, and corrupt-input
    rejection with disposable SeaweedFS. The verifier can retain accepted receipts
    in a controller-writable artifact store and recover them using the original
-   dispatch and recorded Job UID. Production evidence-store configuration,
-   Job cleanup wiring, OpenShift/ODF validation, and the execution worker remain
-   separate steps.
+   dispatch and recorded Job UID. The Kind one-shot also checks that cleanup
+   uses the retained receipt, removes the successful Job and Pod, and allows
+   recovery from S3 without relaunching. The next verifier gate is OpenShift
+   admission, workload identity, TLS trust, and conditional writes on the
+   selected ODF S3 endpoint. The execution worker remains a separate step.
    Prove this lane by submitting directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 2. **Replace the legacy unit-generation path.** Map the existing tasks to the

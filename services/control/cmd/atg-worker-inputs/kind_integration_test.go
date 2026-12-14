@@ -25,7 +25,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider/kubejob"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -122,7 +124,7 @@ func TestWorkerInputsKindOneShot(t *testing.T) {
 	pods := core.Pods(namespace)
 	_, err = pods.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "seaweedfs", Labels: map[string]string{"app": "seaweedfs"}}, Spec: corev1.PodSpec{
 		Containers: []corev1.Container{{Name: "s3", Image: s3Image, ImagePullPolicy: corev1.PullNever,
-			Args:           []string{"server", "-s3", "-ip.bind=0.0.0.0", "-volume.max=8", "-master.volumeSizeLimitMB=64", "-s3.port.https=8334", "-s3.cert.file=/tls/tls.crt", "-s3.key.file=/tls/tls.key"},
+			Args:           []string{"server", "-s3", "-ip.bind=0.0.0.0", "-volume.max=16", "-master.volumeSizeLimitMB=64", "-s3.port.https=8334", "-s3.cert.file=/tls/tls.crt", "-s3.key.file=/tls/tls.key"},
 			EnvFrom:        []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "s3-credentials"}}}},
 			VolumeMounts:   []corev1.VolumeMount{{Name: "tls", MountPath: "/tls", ReadOnly: true}},
 			ReadinessProbe: &corev1.Probe{PeriodSeconds: 1, ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8334)}}},
@@ -211,6 +213,48 @@ func TestWorkerInputsKindOneShot(t *testing.T) {
 	} else {
 		t.Logf("Job UID %s: %+v", ref.ID, *got)
 	}
+	batch, err := batchclient.NewForConfig(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := batch.Jobs(namespace)
+	launched, err := jobs.List(ctx, metav1.ListOptions{})
+	if err != nil || len(launched.Items) != 1 || string(launched.Items[0].UID) != ref.ID {
+		t.Fatalf("want exactly the original Job after resubmission: %v, %v", launched, err)
+	}
+	const evidenceBucket = "atg-kind-evidence"
+	if _, err := storage.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(evidenceBucket)}); err != nil {
+		t.Fatal(err)
+	}
+	evidenceStore, err := artifact.NewS3Store(storage, evidenceBucket, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained, err := restarted.RetainAndRequestCleanup(ctx, evidenceStore, request)
+	if err != nil || retained.Digest == "" {
+		t.Fatalf("retain evidence and request cleanup: %v, %v", retained, err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, time.Second, 45*time.Second, true, func(c context.Context) (bool, error) {
+		_, err := jobs.Get(c, launched.Items[0].Name, metav1.GetOptions{})
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		remaining, err := pods.List(c, metav1.ListOptions{LabelSelector: batchv1.ControllerUidLabel + "=" + ref.ID})
+		return err == nil && len(remaining.Items) == 0, err
+	}); err != nil {
+		t.Fatalf("wait for verifier Job and Pod cleanup: %v", err)
+	}
+	afterCleanup, err := kubejob.NewClient(connection, namespace, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, phase, err := afterCleanup.Observe(ctx, request); err != nil || got != ref || phase != kubejob.OutcomeUnknown {
+		t.Fatalf("observation after cleanup = %v, %v, %v; want original UID and missing Job", got, phase, err)
+	}
+	if got, err := afterCleanup.RetainAndRequestCleanup(ctx, evidenceStore, request); err != nil || got != retained {
+		t.Fatalf("recover evidence and repeat cleanup = %v, %v; want %v", got, err, retained)
+	}
+	t.Logf("Job UID %s and Pod removed; recovered evidence %s", ref.ID, retained.Digest)
 	profile := request.ProfileArtifact
 	profileKey := aws.String(strings.TrimPrefix(profile.URI, "s3://"+bucket+"/"))
 	for _, tc := range []struct {
@@ -262,13 +306,14 @@ func TestWorkerInputsKindOneShot(t *testing.T) {
 			return
 		}
 	}
-	batch, err := batchclient.NewForConfig(connection)
-	if err != nil {
-		t.Fatal(err)
+	remaining, err := jobs.List(ctx, metav1.ListOptions{})
+	if err != nil || len(remaining.Items) != 2 {
+		t.Fatalf("want only the two failed test Jobs, got %v, %v", remaining, err)
 	}
-	jobs, err := batch.Jobs(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil || len(jobs.Items) != 3 {
-		t.Fatalf("want exactly three test Jobs, got %v, %v", jobs, err)
+	for _, remainingJob := range remaining.Items {
+		if string(remainingJob.UID) == ref.ID || remainingJob.Name == launched.Items[0].Name {
+			t.Fatalf("successful Job was recreated: %s", remainingJob.Name)
+		}
 	}
 }
 

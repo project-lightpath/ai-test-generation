@@ -155,19 +155,24 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 		}
 		t.Cleanup(func() { _ = store.Close() })
 		noReceipt := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) { return &corev1.PodList{}, nil })
-		if got, err := v.RetainReceipt(ctx, noReceipt, store, request); err != nil || got != (artifact.Ref{}) {
-			t.Fatalf("retention without receipt = %v, %v; want no reference", got, err)
+		if got, err := v.RetainAndRequestCleanup(ctx, noReceipt, store, request); err != nil || got != (artifact.Ref{}) || jobs.deletes != 0 {
+			t.Fatalf("retention without receipt = %v, %v; want no reference or deletion", got, err)
 		}
 		matching := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
 			return &corev1.PodList{Items: []corev1.Pod{finishedPod}}, nil
 		})
 		fault := errors.New("store unavailable")
-		if got, err := v.RetainReceipt(ctx, matching, failingReceiptStore{Store: store, err: fault}, request); !errors.Is(err, fault) || got != (artifact.Ref{}) {
-			t.Fatalf("failed write = %v, %v; want no reference and store error", got, err)
+		if got, err := v.RetainAndRequestCleanup(ctx, matching, failingReceiptStore{Store: store, err: fault}, request); !errors.Is(err, fault) || got != (artifact.Ref{}) || jobs.deletes != 0 {
+			t.Fatalf("failed write = %v, %v; want store error and no reference or deletion", got, err)
 		}
-		retained, err := v.RetainReceipt(ctx, matching, store, request)
-		if err != nil || retained.Digest == "" {
-			t.Fatalf("retain receipt = %v, %v", retained, err)
+		jobs.deleteErr = fault
+		retained, err := v.RetainAndRequestCleanup(ctx, matching, store, request)
+		if !errors.Is(err, fault) || retained.Digest == "" || jobs.deletes != 1 || jobs.job == nil {
+			t.Fatalf("failed delete = %v, %v; want retained reference and Job left intact", retained, err)
+		}
+		jobs.deleteErr = nil
+		if got, err := v.RetainAndRequestCleanup(ctx, matching, store, request); err != nil || got != retained || jobs.deletes != 2 || jobs.job != nil {
+			t.Fatalf("retry cleanup = %v, %v; want %v and Job removed", got, err, retained)
 		}
 		content, err := store.Get(ctx, retained.Digest, retained.SizeBytes)
 		var record struct {
@@ -185,9 +190,7 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = reopened.Close() })
-		previous := jobs.job
-		jobs.job = nil
-		defer func() { jobs.job = previous }()
+		defer func() { jobs.job = job }()
 		noPodLookup := podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
 			t.Fatal("listed Pods after Job removal")
 			return nil, nil
@@ -206,6 +209,14 @@ func TestVerifierRecoversLostAcknowledgementAndRejectsReplacement(t *testing.T) 
 		wrongDispatch.ProfileArtifact.SizeBytes++
 		if got, err := restarted.RetainReceipt(ctx, noPodLookup, reopened, wrongDispatch); err != nil || got != (artifact.Ref{}) {
 			t.Fatalf("recover for changed dispatch = %v, %v; want no reference", got, err)
+		}
+		if got, err := restarted.RetainAndRequestCleanup(ctx, noPodLookup, reopened, request); err != nil || got != retained {
+			t.Fatalf("cleanup already absent Job = %v, %v; want %v", got, err, retained)
+		}
+		jobs.job = job.DeepCopy()
+		jobs.job.UID = "replacement"
+		if got, err := restarted.RetainAndRequestCleanup(ctx, noPodLookup, reopened, request); !apierrors.IsConflict(err) || got != retained || jobs.job == nil || jobs.job.UID != "replacement" {
+			t.Fatalf("replacement cleanup = %v, %v; want evidence preserved and replacement untouched", got, err)
 		}
 	})
 	jobs.job.UID = "replacement"
@@ -243,10 +254,30 @@ func (f podListFunc) List(_ context.Context, opts metav1.ListOptions) (*corev1.P
 }
 
 type fakeJobs struct {
-	job     *batchv1.Job
-	creates int
-	gets    int
-	loseAck bool
+	job       *batchv1.Job
+	creates   int
+	gets      int
+	deletes   int
+	deleteErr error
+	loseAck   bool
+}
+
+func (f *fakeJobs) Delete(_ context.Context, name string, opts metav1.DeleteOptions) error {
+	f.deletes++
+	if opts.Preconditions == nil || opts.Preconditions.UID == nil || opts.PropagationPolicy == nil || *opts.PropagationPolicy != metav1.DeletePropagationForeground {
+		return apierrors.NewBadRequest("missing cleanup safeguards")
+	}
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	if f.job == nil || f.job.Name != name {
+		return apierrors.NewNotFound(jobResource, name)
+	}
+	if f.job.UID != *opts.Preconditions.UID {
+		return apierrors.NewConflict(jobResource, name, errors.New("Job UID differs"))
+	}
+	f.job = nil
+	return nil
 }
 
 var jobResource = schema.GroupResource{Group: "batch", Resource: "jobs"}

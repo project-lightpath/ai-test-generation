@@ -105,7 +105,11 @@ execution worker image.
 
 `kubejob.NewClient` binds Job submission, observation, and Pod receipt lookup
 to an explicit API connection and a single namespace. It needs `create` and
-`get` on Jobs and `list` on Pods there. It is not wired into the control
+`get` on Jobs and `list` on Pods there. The optional cleanup path additionally
+needs `delete` on Jobs, and requests foreground deletion by recorded UID only
+after successfully retaining the receipt in a trusted evidence store. The caller
+must retain the dispatch and UID across restarts; a successful cleanup request
+does not itself confirm removal. It is not wired into the control
 executable. The model-free Kind one-shot is a separate verification gate:
 
 ```bash
@@ -115,8 +119,10 @@ make -C services/control test-kind-verifier
 Requires Kind and a running Podman VM (or `CONTAINER_ENGINE=docker`). The test
 creates and removes its own cluster with a temporary kubeconfig, loads images
 locally, and provisions SeaweedFS over HTTPS with disposable credentials. It
-checks same-UID recovery, receipt collection, and corrupt-input rejection. It
-does not validate OpenShift workload identity, ODF, or test execution.
+checks same-UID recovery, receipt retention in S3, Job and Pod removal, recovery
+after cleanup, and rejection of corrupt and missing inputs. It uses disposable
+storage credentials and does not validate OpenShift workload identity, access
+separation, ODF, or test execution.
 
 CI runs the S3 adapter and worker-command composition tests against a disposable
 endpoint, exercising both the native executable and the read-only verifier image.

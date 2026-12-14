@@ -29,6 +29,7 @@ var pinnedImage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0
 type Jobs interface {
 	Create(context.Context, *batchv1.Job, metav1.CreateOptions) (*batchv1.Job, error)
 	Get(context.Context, string, metav1.GetOptions) (*batchv1.Job, error)
+	Delete(context.Context, string, metav1.DeleteOptions) error
 }
 
 type Config struct {
