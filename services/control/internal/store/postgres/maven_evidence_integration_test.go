@@ -76,11 +76,11 @@ func TestPostgresCompletedAttemptSchedulesCollectionClaim(t *testing.T) {
 
 	collection, err := store.ClaimNext(ctx, "collection-controller", claim.Provider, now.Add(time.Second), time.Minute, time.Second)
 	if err != nil || collection == nil || collection.Action != execution.ActionCollect || collection.AttemptID != claim.AttemptID ||
-		collection.ProviderJob != claim.ProviderJob || collection.TaskRevision != 4 {
+		collection.ProviderJob != claim.ProviderJob || collection.TaskRevision != 4 || !collection.StartedAt.Equal(now) {
 		if collection == nil {
 			t.Fatalf("completed attempt collection claim is nil: %v", err)
 		}
-		t.Fatalf("completed attempt collection claim action=%q attempt=%q job=%q task_revision=%d err=%v; want fenced collection at task revision 4", collection.Action, collection.AttemptID, collection.ProviderJob.ID, collection.TaskRevision, err)
+		t.Fatalf("completed attempt collection claim action=%q attempt=%q job=%q task_revision=%d started_at=%s err=%v; want fenced collection at task revision 4", collection.Action, collection.AttemptID, collection.ProviderJob.ID, collection.TaskRevision, collection.StartedAt, err)
 	}
 	if _, err := store.ClaimNext(ctx, "second-collection-controller", claim.Provider, now.Add(2*time.Second), time.Minute, time.Second); err != nil {
 		t.Fatalf("concurrent collection claim: %v", err)

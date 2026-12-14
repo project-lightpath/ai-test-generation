@@ -17,6 +17,7 @@ type dueAttempt struct {
 	attemptID          string
 	attemptNumber      int
 	attemptSpecDigest  string
+	startedAt          sql.NullTime
 	submissionToken    string
 	attemptStatus      string
 	providerID         string
@@ -91,6 +92,9 @@ func (s *Store) ClaimNext(ctx context.Context, holder string, providerID provide
 		LeaseExpiresAt: leaseExpiry, Provider: persistedProvider,
 		RetryAuthorization: decodeRetryAuthorization(active.retryAuthorization),
 	}
+	if active.startedAt.Valid {
+		claim.StartedAt = active.startedAt.Time.UTC()
+	}
 	if active.providerJobID != "" {
 		claim.ProviderJob = provider.JobRef{ID: active.providerJobID}
 	}
@@ -156,7 +160,7 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		       COALESCE(t.active_attempt_id, ''), t.next_action_at, COALESCE(t.terminal_reason, ''),
 		       t.created_at, t.updated_at, t.cancel_requested_at,
 		       a.attempt_id, a.attempt_number, a.task_spec_digest, a.submission_token, a.status,
-		       a.provider_id, a.provider_identity_bytes, COALESCE(a.provider_job_id, ''), a.fencing_token,
+		       a.provider_id, a.provider_identity_bytes, COALESCE(a.provider_job_id, ''), a.fencing_token, a.started_at,
 		       COALESCE(a.retry_authorization_bytes, ''::bytea),
 	       COALESCE(o.status, '')
 		FROM execution_tasks t
@@ -182,7 +186,7 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		&active.task.NextActionAt, &active.task.TerminalReason, &active.task.CreatedAt, &active.task.UpdatedAt, &active.task.CancelRequestedAt,
 		&active.attemptID, &active.attemptNumber, &active.attemptSpecDigest, &active.submissionToken, &active.attemptStatus,
 		&active.providerID, &active.providerIdentity, &active.providerJobID, &active.fencingToken,
-		&active.retryAuthorization, &active.latestObservation,
+		&active.startedAt, &active.retryAuthorization, &active.latestObservation,
 	)
 	return active, err
 }

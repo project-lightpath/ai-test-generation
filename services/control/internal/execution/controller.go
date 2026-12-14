@@ -19,7 +19,7 @@ type Admission interface {
 // CompletionProcessor retains result evidence and completes the durable result
 // lifecycle for an attempt whose provider observation is completed.
 type CompletionProcessor interface {
-	Process(context.Context, Claim, provider.SubmitRequest) error
+	Process(context.Context, Claim, provider.SubmitRequest, time.Time) error
 }
 
 type AdmissionFunc func(context.Context, TaskSpec, provider.Identity) error
@@ -111,7 +111,7 @@ func (c *Controller) ProcessNext(ctx context.Context, holder string) (bool, erro
 		if err != nil {
 			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
 		}
-		if err := c.config.Completion.Process(ctx, *claim, request); err != nil {
+		if err := c.config.Completion.Process(ctx, *claim, request, now); err != nil {
 			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
 		}
 		return true, nil

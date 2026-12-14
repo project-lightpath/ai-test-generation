@@ -400,7 +400,7 @@ type completionTestProcessor struct {
 	err     error
 }
 
-func (p *completionTestProcessor) Process(_ context.Context, claim Claim, request provider.SubmitRequest) error {
+func (p *completionTestProcessor) Process(_ context.Context, claim Claim, request provider.SubmitRequest, _ time.Time) error {
 	p.calls++
 	p.claim, p.request = claim, request
 	return p.err

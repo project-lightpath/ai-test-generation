@@ -24,6 +24,21 @@ type MavenEvidenceLedger interface {
 	RecordMavenEvidence(context.Context, provider.SubmitRequest, artifact.Ref) error
 }
 
+type MavenEvidence struct {
+	Version        int    `json:"version"`
+	Namespace      string `json:"Namespace"`
+	JobUID         string `json:"JobUID"`
+	PodUID         string `json:"PodUID"`
+	AttemptID      string `json:"AttemptID"`
+	TaskSpecDigest string `json:"TaskSpecDigest"`
+	ProfileDigest  string `json:"ProfileDigest"`
+	Image          string `json:"Image"`
+	ResultsClaim   string `json:"ResultsClaim"`
+	ReportDigest   string `json:"ReportDigest"`
+	ExitCode       int32  `json:"ExitCode"`
+	JUnit          []byte `json:"JUnit"`
+}
+
 // CheckpointMavenEvidence is the reconciliation boundary for passing Maven
 // evidence. It returns a reference only after the attempt ledger records it.
 // It does not authorize deletion or change the attempt's result status.
@@ -148,12 +163,11 @@ func RetainMavenEvidence(ctx context.Context, store artifact.Store, request prov
 	if _, err := VerifyMavenReport(spec, profile, exit, xml); err != nil {
 		return artifact.Ref{}, err
 	}
-	data, err := json.Marshal(struct {
-		Version                                                                                                int `json:"version"`
-		Namespace, JobUID, PodUID, AttemptID, TaskSpecDigest, ProfileDigest, Image, ResultsClaim, ReportDigest string
-		ExitCode                                                                                               int32
-		JUnit                                                                                                  []byte
-	}{1, job.Namespace, string(job.UID), string(pod.UID), request.AttemptID, request.TaskSpecDigest, request.ProfileDigest, container.Image, results, artifact.Digest(xml), exit, xml})
+	data, err := json.Marshal(MavenEvidence{
+		Version: 1, Namespace: job.Namespace, JobUID: string(job.UID), PodUID: string(pod.UID),
+		AttemptID: request.AttemptID, TaskSpecDigest: request.TaskSpecDigest, ProfileDigest: request.ProfileDigest,
+		Image: container.Image, ResultsClaim: results, ReportDigest: artifact.Digest(xml), ExitCode: exit, JUnit: xml,
+	})
 	if err != nil {
 		return artifact.Ref{}, err
 	}
@@ -173,6 +187,26 @@ func RetainMavenEvidence(ctx context.Context, store artifact.Store, request prov
 		return artifact.Ref{}, artifact.ErrCorrupt
 	}
 	return got, nil
+}
+
+func DecodeMavenEvidence(data []byte) (MavenEvidence, error) {
+	var evidence MavenEvidence
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&evidence); err != nil {
+		return MavenEvidence{}, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return MavenEvidence{}, fmt.Errorf("Maven evidence contains trailing data")
+	}
+	if evidence.Version != 1 || evidence.Namespace == "" || evidence.JobUID == "" || evidence.PodUID == "" ||
+		evidence.AttemptID == "" || evidence.TaskSpecDigest == "" || evidence.ProfileDigest == "" ||
+		!pinnedImage.MatchString(evidence.Image) || evidence.ResultsClaim == "" || evidence.ExitCode != 0 ||
+		artifact.Digest(evidence.JUnit) != evidence.ReportDigest {
+		return MavenEvidence{}, errors.New("Maven evidence identity or integrity is invalid")
+	}
+	return evidence, nil
 }
 
 // VerifyMavenReport verifies a passing report for an already bound attempt.

@@ -98,6 +98,7 @@ type Claim struct {
 	TaskSpecDigest     string
 	TaskSpec           []byte
 	TaskRevision       int64
+	StartedAt          time.Time
 	SubmissionToken    string
 	Holder             string
 	Action             ClaimAction
