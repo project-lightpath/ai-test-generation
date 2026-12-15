@@ -148,6 +148,11 @@ func validatePreparationEgress(rules []networkingv1.NetworkPolicyEgressRule) err
 	return nil
 }
 
+// ValidatePreparationEgress checks that acquisition destinations and ports are bounded.
+func ValidatePreparationEgress(rules []networkingv1.NetworkPolicyEgressRule) error {
+	return validatePreparationEgress(rules)
+}
+
 func (p *KubernetesProvider) Submit(ctx context.Context, request provider.SubmitRequest) (provider.JobRef, error) {
 	if err := request.ValidateForDispatch(); err != nil {
 		return provider.JobRef{}, &provider.SubmissionError{Category: "invalid_input", Err: err}

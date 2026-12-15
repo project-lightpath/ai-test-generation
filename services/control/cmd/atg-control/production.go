@@ -38,21 +38,23 @@ const productionArtifactLimit = int64(1 << 30)
 
 var productionDigest = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var productionID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$`)
+var productionImage = regexp.MustCompile(`^.+@sha256:[a-f0-9]{64}$`)
 
 type productionConfig struct {
-	databaseURL, endpoint, bucket, region, caFile string
-	namespace, catalogFile, catalogDigest         string
-	workerInputImage, workerInputServiceAccount   string
-	executionImage, executionServiceAccount       string
-	reportImage, reportServiceAccount             string
-	workerCredentialsSecret, workerCAConfigMap    string
-	storageClass, workspaceSize, resultsSize      string
-	requiredSCC, apiAudience, authorizationRef    string
-	providerID, controllerID                      string
-	environment                                   execution.Identity
-	roleGroups                                    map[string]string
-	egress                                        []networkingv1.NetworkPolicyEgressRule
-	claimLease, pollInterval                      time.Duration
+	databaseURL, endpoint, bucket, region, caFile   string
+	namespace, catalogFile, catalogDigest           string
+	workerInputImage, workerInputServiceAccount     string
+	workerPrepareImage, workerPrepareServiceAccount string
+	executionImage, executionServiceAccount         string
+	reportImage, reportServiceAccount               string
+	workerCredentialsSecret, workerCAConfigMap      string
+	storageClass, workspaceSize, resultsSize        string
+	requiredSCC, apiAudience, authorizationRef      string
+	providerID, controllerID                        string
+	environment                                     execution.Identity
+	roleGroups                                      map[string]string
+	egress                                          []networkingv1.NetworkPolicyEgressRule
+	claimLease, pollInterval                        time.Duration
 }
 
 type productionRuntime struct {
@@ -62,6 +64,7 @@ type productionRuntime struct {
 	pollInterval time.Duration
 	logger       *slog.Logger
 	store        *postgres.Store
+	transport    *http.Transport
 }
 
 func loadProductionConfig(getenv func(string) string) (productionConfig, error) {
@@ -83,6 +86,7 @@ func loadProductionConfig(getenv func(string) string) (productionConfig, error) 
 		{"ATG_NAMESPACE", &config.namespace}, {"ATG_EXECUTION_CATALOG_FILE", &config.catalogFile},
 		{"ATG_EXECUTION_CATALOG_SHA256", &config.catalogDigest},
 		{"ATG_WORKER_INPUTS_IMAGE", &config.workerInputImage}, {"ATG_WORKER_INPUTS_SERVICE_ACCOUNT", &config.workerInputServiceAccount},
+		{"ATG_WORKER_PREPARATION_IMAGE", &config.workerPrepareImage}, {"ATG_WORKER_PREPARATION_SERVICE_ACCOUNT", &config.workerPrepareServiceAccount},
 		{"ATG_WORKER_EXECUTION_IMAGE", &config.executionImage}, {"ATG_WORKER_EXECUTION_SERVICE_ACCOUNT", &config.executionServiceAccount},
 		{"ATG_REPORT_READER_IMAGE", &config.reportImage}, {"ATG_REPORT_READER_SERVICE_ACCOUNT", &config.reportServiceAccount},
 		{"ATG_WORKER_S3_CREDENTIALS_SECRET", &config.workerCredentialsSecret}, {"ATG_WORKER_S3_CA_CONFIGMAP", &config.workerCAConfigMap},
@@ -100,6 +104,16 @@ func loadProductionConfig(getenv func(string) string) (productionConfig, error) 
 	if !productionDigest.MatchString(config.catalogDigest) {
 		return productionConfig{}, errors.New("approved execution catalog requires a lowercase SHA-256 pin")
 	}
+	databaseURL, err := url.Parse(config.databaseURL)
+	if err != nil || (databaseURL.Scheme != "postgres" && databaseURL.Scheme != "postgresql") || databaseURL.Host == "" ||
+		databaseURL.Path == "" || databaseURL.Query().Get("sslmode") != "verify-full" {
+		return productionConfig{}, errors.New("production PostgreSQL URL must name a database and require sslmode=verify-full")
+	}
+	for _, image := range []string{config.workerInputImage, config.workerPrepareImage, config.executionImage, config.reportImage} {
+		if !productionImage.MatchString(image) {
+			return productionConfig{}, errors.New("all production worker images must be pinned by lowercase SHA-256 digest")
+		}
+	}
 	endpoint, err := url.Parse(config.endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" {
 		return productionConfig{}, errors.New("production S3 endpoint must be a credential-free HTTPS origin")
@@ -115,6 +129,9 @@ func loadProductionConfig(getenv func(string) string) (productionConfig, error) 
 	}
 	config.egress, err = decodeProductionEgress(getenv("ATG_PREPARATION_EGRESS_RULES_JSON"))
 	if err != nil {
+		return productionConfig{}, fmt.Errorf("invalid preparation egress configuration: %w", err)
+	}
+	if err := kubejob.ValidatePreparationEgress(config.egress); err != nil {
 		return productionConfig{}, fmt.Errorf("invalid preparation egress configuration: %w", err)
 	}
 	config.roleGroups, err = decodeRoleGroups(getenv("ATG_ROLE_GROUPS_JSON"))
@@ -230,6 +247,7 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 	if err != nil {
 		return fail(errors.New("production runtime requires in-cluster Kubernetes credentials"))
 	}
+	connection.Timeout = 5 * time.Second
 	kubeClient, err := kubernetes.NewForConfig(connection)
 	if err != nil {
 		return fail(errors.New("production Kubernetes client configuration failed"))
@@ -242,6 +260,9 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 		Endpoint: config.endpoint, Bucket: config.bucket, Region: config.region,
 		CredentialsSecret: config.workerCredentialsSecret, CAConfigMap: config.workerCAConfigMap, RequiredSCC: config.requiredSCC,
 	}
+	preparationConfig := inputConfig
+	preparationConfig.Image = config.workerPrepareImage
+	preparationConfig.ServiceAccount = config.workerPrepareServiceAccount
 	client, err := kubejob.NewClient(connection, config.namespace, inputConfig)
 	if err != nil {
 		return fail(fmt.Errorf("configure namespace-scoped Kubernetes execution client: %w", err))
@@ -258,7 +279,7 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 		return fail(fmt.Errorf("load approved execution catalog: %w", err))
 	}
 	executionProvider, err := kubejob.NewKubernetesProvider(client, database, store, store, database, kubejob.ExecutionProviderConfig{
-		Namespace: config.namespace, Inputs: inputConfig,
+		Namespace: config.namespace, Inputs: preparationConfig,
 		Maven:        kubejob.MavenConfig{Image: config.executionImage, ServiceAccount: config.executionServiceAccount, RequiredSCC: config.requiredSCC},
 		StorageClass: config.storageClass, WorkspaceSize: config.workspaceSize, ResultsSize: config.resultsSize,
 		PreparationEgress: config.egress,
@@ -303,7 +324,7 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 	}
 	runtime := &productionRuntime{
 		controller: controller, controllerID: config.controllerID, pollInterval: config.pollInterval,
-		logger: logger, store: database,
+		logger: logger, store: database, transport: transport,
 	}
 	runtime.handler = httpapi.NewHandler(httpapi.Dependencies{
 		Postgres: true, ArtifactStore: true, Provider: true, Execution: api,
@@ -322,9 +343,7 @@ func (r *productionRuntime) Run(ctx context.Context) error {
 			timer := time.NewTimer(r.pollInterval)
 			select {
 			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
+				timer.Stop()
 				return ctx.Err()
 			case <-timer.C:
 			}
@@ -333,7 +352,12 @@ func (r *productionRuntime) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (r *productionRuntime) Close() error { return r.store.Close() }
+func (r *productionRuntime) Close() error {
+	if r.transport != nil {
+		r.transport.CloseIdleConnections()
+	}
+	return r.store.Close()
+}
 
 type productionAudit struct{ store *postgres.Store }
 
