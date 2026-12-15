@@ -288,7 +288,7 @@ profile-limited probes and the pinned-SDK suite, with worker-side credential
 redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
-- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:68d0ab8c632b733654fe988895eaea095c053f227d3b32814f2b18a7060350ec`
+- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:90ab697ac68b4901dc8f4a873837435bac7d4de1bde916df2e9bc70d3bd1db27` (empty-catalog lab support)
 - Maven worker: `quay.io/rh-ee-tstetson/atg-control@sha256:bd798930b5fa2e6c7a0895e70a40e50335f4a4bd1a4a41587432bf844b103177`
 - Pydantic generation worker: `quay.io/rh-ee-tstetson/atg-control@sha256:7e3dce58b799e5f976799ee93df831b38f69ed05e2859a0d93f4f14cb38f3592`
 
