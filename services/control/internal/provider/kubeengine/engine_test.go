@@ -1,6 +1,7 @@
 package kubeengine
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,9 +11,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 func newTestEngine(t *testing.T, policies ...*networkingv1.NetworkPolicy) *Engine {
@@ -229,6 +233,35 @@ func TestActivateJobRejectsJobWithoutSuspendedCreateProtocol(t *testing.T) {
 	}
 	if err := engine.activateJob(t.Context(), logical); err == nil || !strings.Contains(err.Error(), "suspended-create protocol") {
 		t.Fatalf("activate legacy Job error = %v, want fail-closed protocol rejection", err)
+	}
+}
+
+func TestActivateJobRetriesConcurrentStatusUpdate(t *testing.T) {
+	engine := newTestEngine(t)
+	const logical = "conflicted-worker"
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: logical, network: "none", command: []string{"run", "analyze"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := engine.client.(*fake.Clientset)
+	updates := 0
+	client.PrependReactor("update", "jobs", func(clienttesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates == 1 {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "jobs"}, job.Name, errors.New("concurrent status update"))
+		}
+		return false, nil, nil
+	})
+	if err := engine.activateJob(t.Context(), logical); err != nil {
+		t.Fatalf("activate after concurrent status update: %v", err)
+	}
+	job, err = client.BatchV1().Jobs("workers").Get(t.Context(), job.Name, metav1.GetOptions{})
+	if err != nil || job.Spec.Suspend == nil || *job.Spec.Suspend || updates < 2 {
+		t.Fatalf("retried Job start = %#v updates=%d err=%v", job, updates, err)
 	}
 }
 

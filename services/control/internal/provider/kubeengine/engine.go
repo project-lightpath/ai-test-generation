@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -413,22 +414,24 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 
 func (e *Engine) activateJob(ctx context.Context, logical string) error {
 	name := resourceName(logical)
-	job, err := e.client.BatchV1().Jobs(e.config.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		job, err := e.client.BatchV1().Jobs(e.config.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if job.Annotations[logicalNameAnnotation] != logical {
+			return errors.New("refusing to start a foreign worker Job")
+		}
+		if job.Spec.Suspend == nil {
+			return errors.New("refusing to start a worker Job without the suspended-create protocol")
+		}
+		if !*job.Spec.Suspend {
+			return nil
+		}
+		job.Spec.Suspend = boolptr(false)
+		_, err = e.client.BatchV1().Jobs(e.config.Namespace).Update(ctx, job, metav1.UpdateOptions{})
 		return err
-	}
-	if job.Annotations[logicalNameAnnotation] != logical {
-		return errors.New("refusing to start a foreign worker Job")
-	}
-	if job.Spec.Suspend == nil {
-		return errors.New("refusing to start a worker Job without the suspended-create protocol")
-	}
-	if !*job.Spec.Suspend {
-		return nil
-	}
-	job.Spec.Suspend = boolptr(false)
-	_, err = e.client.BatchV1().Jobs(e.config.Namespace).Update(ctx, job, metav1.UpdateOptions{})
-	return err
+	})
 }
 
 func int32ptr(v int32) *int32 { return &v }
