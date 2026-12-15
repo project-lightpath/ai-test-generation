@@ -36,6 +36,8 @@ func generationConfigValues() map[string]string {
 		"ATG_TESTGEN_ADMISSION_AUTHORIZATION_REF":   "lab-admission-policy-v1",
 		"ATG_TESTGEN_EXECUTION_EGRESS_RULES_JSON":   `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"ipBlock":{"cidr":"198.51.100.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
 		"ATG_TESTGEN_MODEL_EGRESS_RULES_JSON":       `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"ipBlock":{"cidr":"203.0.113.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
+		"ATG_TESTGEN_EXECUTION_CPU_REQUEST":         "500m",
+		"ATG_TESTGEN_GENERATION_CPU_REQUEST":        "250m",
 	}
 }
 
@@ -56,7 +58,7 @@ func TestLoadProductionTestGenerationConfigRequiresBoundedProfileAndEgress(t *te
 	if err != nil {
 		t.Fatalf("load valid test-generation configuration: %v", err)
 	}
-	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 2 || len(config.executionEgress) != 2 {
+	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 2 || len(config.executionEgress) != 2 || config.executionCPURequest != "500m" || config.generationCPURequest != "250m" {
 		t.Fatalf("test-generation configuration not resolved: %#v", config)
 	}
 	delete(values, "ATG_TESTGEN_QUALITY_PROFILE_APPROVAL_FILE")

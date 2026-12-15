@@ -50,6 +50,8 @@ testGeneration:
   modelCredentialSecret: atg-model-credential
   executionImage: quay.io/example/atg-maven@sha256:2222222222222222222222222222222222222222222222222222222222222222
   executionServiceAccount: atg-maven-worker
+  executionCPURequest: 500m
+  generationCPURequest: 250m
   modelEgressRules:
     - to:
         - ipBlock:

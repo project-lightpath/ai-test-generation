@@ -216,8 +216,12 @@ spec:
               value: {{ .Values.testGeneration.executionImage | quote }}
             - name: ATG_TESTGEN_EXECUTION_SERVICE_ACCOUNT
               value: {{ .Values.testGeneration.executionServiceAccount | quote }}
+            - name: ATG_TESTGEN_EXECUTION_CPU_REQUEST
+              value: {{ .Values.testGeneration.executionCPURequest | quote }}
             - name: ATG_TESTGEN_EXECUTION_EGRESS_RULES_JSON
               value: {{ toJson .Values.testGeneration.executionEgressRules | quote }}
+            - name: ATG_TESTGEN_GENERATION_CPU_REQUEST
+              value: {{ .Values.testGeneration.generationCPURequest | quote }}
             - name: ATG_TESTGEN_MAX_ATTEMPTS
               value: {{ .Values.testGeneration.maxAttempts | quote }}
             - name: ATG_TESTGEN_REVIEW_TTL

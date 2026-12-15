@@ -298,4 +298,56 @@ func TestGenerationWorkJobMountsModelCredentialReadOnly(t *testing.T) {
 	}
 }
 
+func TestWorkerJobsSeparateSchedulerRequestFromCPUQuota(t *testing.T) {
+	base := newTestEngine(t)
+	config := base.config
+	config.CPURequest = "500m"
+	engine, err := New(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "lower-request", network: "none", command: []string{"run", "baseline"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("2"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources := job.Spec.Template.Spec.Containers[0].Resources
+	if got := resources.Requests.Cpu().String(); got != "500m" {
+		t.Fatalf("CPU request = %s, want 500m", got)
+	}
+	if got := resources.Limits.Cpu().String(); got != "2" {
+		t.Fatalf("CPU quota = %s, want 2", got)
+	}
+}
+
+func TestNewRejectsCPUSchedulerRequestAboveWorkerQuota(t *testing.T) {
+	base := newTestEngine(t)
+	config := base.config
+	config.MaxCPU = "2"
+	config.CPURequest = "2500m"
+	if _, err := New(config, nil); err == nil {
+		t.Fatal("CPU scheduling request above the worker quota was accepted")
+	}
+}
+
+func TestCreateJobRejectsSchedulerRequestAbovePhaseLimit(t *testing.T) {
+	base := newTestEngine(t)
+	config := base.config
+	config.CPURequest = "1500m"
+	engine, err := New(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.createJob(t.Context(), jobOptions{
+		name: "under-quota", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	}); err == nil {
+		t.Fatal("CPU scheduling request above the phase limit was accepted")
+	}
+}
+
 func protocolPtr(value corev1.Protocol) *corev1.Protocol { return &value }

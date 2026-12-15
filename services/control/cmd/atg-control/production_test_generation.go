@@ -53,6 +53,8 @@ type productionTestGenerationConfig struct {
 	executionImage       string
 	executionService     string
 	executionEgress      []networkingv1.NetworkPolicyEgressRule
+	executionCPURequest  string
+	generationCPURequest string
 }
 
 func loadProductionTestGenerationConfig(getenv func(string) string) (productionTestGenerationConfig, error) {
@@ -76,6 +78,14 @@ func loadProductionTestGenerationConfig(getenv func(string) string) (productionT
 	config.generationKey = getenv("ATG_TESTGEN_MODEL_CREDENTIAL_KEY")
 	config.executionImage = getenv("ATG_TESTGEN_EXECUTION_IMAGE")
 	config.executionService = getenv("ATG_TESTGEN_EXECUTION_SERVICE_ACCOUNT")
+	config.executionCPURequest = getenv("ATG_TESTGEN_EXECUTION_CPU_REQUEST")
+	config.generationCPURequest = getenv("ATG_TESTGEN_GENERATION_CPU_REQUEST")
+	if config.executionCPURequest == "" {
+		config.executionCPURequest = "500m"
+	}
+	if config.generationCPURequest == "" {
+		config.generationCPURequest = "250m"
+	}
 	if config.profileFile == "" || config.policyFile == "" ||
 		len(config.bearerToken) < 24 || strings.ContainsAny(config.bearerToken, "\x00\r\n") ||
 		!kubernetesName.MatchString(config.generationService) || !kubernetesName.MatchString(config.executionService) ||
@@ -147,7 +157,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.executionService,
 		Image: config.executionImage, WorkerLabel: profile.WorkerRecipe, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.executionEgress, PodPIDsLimit: profile.Sandbox.PIDs,
-		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs),
+		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
 		MaxWork: fmt.Sprintf("%dMi", profile.Sandbox.WorkspaceMiB), MaxTemp: fmt.Sprintf("%dMi", profile.Sandbox.TemporaryMiB),
 	}, nil)
 	if err != nil {
@@ -166,7 +176,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.generationService,
 		Image: config.generationImage, WorkerLabel: "generation-v8", RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.generationEgress, ModelCredentialSecret: config.generationCredential, ModelCredentialKey: config.generationKey,
-		PodPIDsLimit: 128, MaxMemory: "1Gi", MaxCPU: "1", MaxWork: "64Mi", MaxTemp: "16Mi",
+		PodPIDsLimit: 128, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes generation worker: %w", err)

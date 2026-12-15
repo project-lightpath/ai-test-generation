@@ -69,7 +69,9 @@ testGeneration:
   modelEgressRules: []
   executionImage: ""
   executionServiceAccount: ""
+  executionCPURequest: 500m
   executionEgressRules: []
+  generationCPURequest: 250m
   maxAttempts: 2
   reviewTTL: 1h
   reviewerID: ""

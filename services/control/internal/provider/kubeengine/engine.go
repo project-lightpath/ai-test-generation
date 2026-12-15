@@ -63,6 +63,7 @@ type Config struct {
 	PodPIDsLimit          int
 	MaxMemory             string
 	MaxCPU                string
+	CPURequest            string
 	MaxWork               string
 	MaxTemp               string
 }
@@ -72,10 +73,11 @@ type Executor interface {
 }
 
 type Engine struct {
-	config   Config
-	client   kubernetes.Interface
-	executor Executor
-	imageID  string
+	config     Config
+	client     kubernetes.Interface
+	executor   Executor
+	imageID    string
+	cpuRequest *resource.Quantity
 }
 
 func New(config Config, executor Executor) (*Engine, error) {
@@ -108,6 +110,18 @@ func New(config Config, executor Executor) (*Engine, error) {
 			return nil, fmt.Errorf("invalid Kubernetes worker resource bound")
 		}
 	}
+	var cpuRequest *resource.Quantity
+	if config.CPURequest != "" {
+		request, err := resource.ParseQuantity(config.CPURequest)
+		if err != nil || request.Sign() <= 0 {
+			return nil, errors.New("invalid Kubernetes worker CPU request")
+		}
+		limit, _ := resource.ParseQuantity(config.MaxCPU)
+		if request.Cmp(limit) > 0 {
+			return nil, errors.New("Kubernetes worker CPU request exceeds its sandbox limit")
+		}
+		cpuRequest = &request
+	}
 	var err error
 	if len(config.Egress) > 0 {
 		if err = kubejob.ValidatePreparationEgress(config.Egress); err != nil {
@@ -121,7 +135,7 @@ func New(config Config, executor Executor) (*Engine, error) {
 		executor = &SPDYExecutor{Config: config.RESTConfig, Client: config.Client, Namespace: config.Namespace}
 	}
 	digest := strings.TrimPrefix(config.Image[strings.LastIndex(config.Image, "@")+1:], "sha256:")
-	return &Engine{config: config, client: config.Client, executor: executor, imageID: "sha256:" + digest}, nil
+	return &Engine{config: config, client: config.Client, executor: executor, imageID: "sha256:" + digest, cpuRequest: cpuRequest}, nil
 }
 
 func (e *Engine) Run(ctx context.Context, stdin []byte, outputLimit int64, args ...string) ([]byte, error) {
@@ -386,6 +400,13 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	backoff := int32(0)
 	parallelism, completions := int32(1), int32(1)
 	completionMode := batchv1.NonIndexedCompletion
+	cpuRequest := options.cpu
+	if e.cpuRequest != nil {
+		if e.cpuRequest.Cmp(options.cpu) > 0 {
+			return nil, errors.New("Kubernetes worker CPU request exceeds the requested sandbox limit")
+		}
+		cpuRequest = *e.cpuRequest
+	}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations}, Spec: batchv1.JobSpec{
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &deadline, Parallelism: &parallelism, Completions: &completions,
 		CompletionMode: &completionMode, Suspend: boolptr(true),
@@ -394,7 +415,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 			ImagePullSecrets: e.config.ImagePullSecrets, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: boolptr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Volumes: volumes,
 			Containers: []corev1.Container{{Name: "worker", Image: e.config.Image, ImagePullPolicy: corev1.PullAlways, Args: options.command, Env: env, VolumeMounts: mounts,
 				SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: boolptr(false), ReadOnlyRootFilesystem: boolptr(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
-				Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: options.cpu, corev1.ResourceMemory: options.memory}, Limits: corev1.ResourceList{corev1.ResourceCPU: options.cpu, corev1.ResourceMemory: options.memory}},
+				Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: cpuRequest, corev1.ResourceMemory: options.memory}, Limits: corev1.ResourceList{corev1.ResourceCPU: options.cpu, corev1.ResourceMemory: options.memory}},
 			}},
 		}},
 	}}

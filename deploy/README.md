@@ -71,6 +71,9 @@ and execution workers. The model Secret is mounted only into generation Jobs.
 PostgreSQL and S3 remain BYOI dependencies; the chart creates neither. A
 profile-bound quality approval file is optional and enables the same approved
 differential quality projection as the local path.
+The lab's `testGeneration.executionCPURequest` and
+`testGeneration.generationCPURequest` values affect Kubernetes scheduling
+requests only; worker CPU limits remain bound to the selected profile/policy.
 
 For a generation-only demo with no seeded execution fixture, provide the
 digest-pinned version-1 catalog document `{"version":1,"entries":[]}` and set
