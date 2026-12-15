@@ -282,9 +282,12 @@ test-generation application is composed with separate Kubernetes generation and
 Maven worker adapters, durable PostgreSQL/S3 services, attributed caller,
 admission and review identities, and optional profile-bound quality projection.
 Model-free Go checks, worker-image probe/SDK tests, credential-redaction checks,
-and both chart profiles render locally. This composition has not yet been
-deployed or verified on OpenShift, and the first real generation run has not
-occurred.
+and both chart profiles render locally. The amd64 controller, Maven worker,
+and Pydantic generation images build locally; the worker images pass their
+profile-limited probes and the pinned-SDK suite, with worker-side credential
+redaction verified. The images have not been published, and this composition
+has not yet been deployed or verified on OpenShift. The first real generation
+run has not occurred.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those
