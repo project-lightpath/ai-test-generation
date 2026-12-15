@@ -285,9 +285,15 @@ Model-free Go checks, worker-image probe/SDK tests, credential-redaction checks,
 and both chart profiles render locally. The amd64 controller, Maven worker,
 and Pydantic generation images build locally; the worker images pass their
 profile-limited probes and the pinned-SDK suite, with worker-side credential
-redaction verified. The images have not been published, and this composition
-has not yet been deployed or verified on OpenShift. The first real generation
-run has not occurred.
+redaction verified. The amd64 images are now published in the existing public
+Quay repository under fresh lab tags:
+
+- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:68d0ab8c632b733654fe988895eaea095c053f227d3b32814f2b18a7060350ec`
+- Maven worker: `quay.io/rh-ee-tstetson/atg-control@sha256:bd798930b5fa2e6c7a0895e70a40e50335f4a4bd1a4a41587432bf844b103177`
+- Pydantic generation worker: `quay.io/rh-ee-tstetson/atg-control@sha256:7e3dce58b799e5f976799ee93df831b38f69ed05e2859a0d93f4f14cb38f3592`
+
+The images have not yet been deployed or verified on OpenShift. The first real
+generation run has not occurred.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those
