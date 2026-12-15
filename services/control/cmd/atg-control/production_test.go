@@ -46,6 +46,16 @@ func TestLoadProductionConfigRequiresPinnedCatalogAndRestrictedEgressInputs(t *t
 	if config.claimLease <= config.pollInterval || len(config.egress) != 1 || config.environment.ID != "ocp-edge94" {
 		t.Fatalf("production config was not fully resolved: %#v", config)
 	}
+	values["ATG_EXECUTION_CATALOG_ALLOW_EMPTY"] = "true"
+	config, err = loadProductionConfig(getenv)
+	if err != nil || !config.allowEmptyCatalog {
+		t.Fatalf("explicit empty catalog lab mode = %#v, %v", config, err)
+	}
+	values["ATG_EXECUTION_CATALOG_ALLOW_EMPTY"] = "yes"
+	if _, err := loadProductionConfig(getenv); err == nil {
+		t.Fatal("production config accepted an ambiguous empty-catalog setting")
+	}
+	values["ATG_EXECUTION_CATALOG_ALLOW_EMPTY"] = "false"
 	delete(values, "ATG_EXECUTION_CATALOG_SHA256")
 	if _, err := loadProductionConfig(getenv); err == nil {
 		t.Fatal("production mode accepted an unpinned execution catalog")

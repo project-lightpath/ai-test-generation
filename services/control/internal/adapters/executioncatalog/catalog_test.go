@@ -77,6 +77,25 @@ func TestApprovedCatalogRequiresPinnedBytesAndGenerationClosure(t *testing.T) {
 	}
 }
 
+func TestEmptyCatalogRequiresExplicitLabAuthorization(t *testing.T) {
+	store := &catalogArtifactStore{objects: map[string][]byte{}}
+	raw := []byte(`{"version":1,"entries":[]}`)
+	digest := artifact.Digest(raw)
+	if _, err := New(t.Context(), raw, digest, store, store); err == nil {
+		t.Fatal("regular approved catalog accepted an empty entry list")
+	}
+	catalog, err := NewAllowEmpty(t.Context(), raw, digest, store, store)
+	if err != nil {
+		t.Fatalf("load explicit empty lab catalog: %v", err)
+	}
+	if _, err := catalog.ResolvePair(t.Context(), httpapi.Principal{}, httpapi.CreatePairRequest{RunID: "no-pair"}); !errors.Is(err, httpapi.ErrReferenceNotFound) {
+		t.Fatalf("empty catalog resolved a direct execution pair: %v", err)
+	}
+	if err := catalog.Check(t.Context(), execution.TaskSpec{}, provider.Identity{Kind: "kubernetes", ID: "lab"}); err == nil {
+		t.Fatal("empty catalog admitted an execution task")
+	}
+}
+
 type catalogManifest struct {
 	Contract                string                          `json:"contract"`
 	Version                 string                          `json:"version"`

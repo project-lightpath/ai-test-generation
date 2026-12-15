@@ -45,6 +45,7 @@ var productionImage = regexp.MustCompile(`^.+@sha256:[a-f0-9]{64}$`)
 type productionConfig struct {
 	databaseURL, endpoint, bucket, region, caFile   string
 	namespace, catalogFile, catalogDigest           string
+	allowEmptyCatalog                               bool
 	workerInputImage, workerInputServiceAccount     string
 	workerPrepareImage, workerPrepareServiceAccount string
 	executionImage, executionServiceAccount         string
@@ -106,6 +107,11 @@ func loadProductionConfig(getenv func(string) string) (productionConfig, error) 
 		}
 	}
 	config.caFile = getenv("ATG_S3_CA_FILE")
+	if raw := getenv("ATG_EXECUTION_CATALOG_ALLOW_EMPTY"); raw != "" && raw != "true" && raw != "false" {
+		return productionConfig{}, errors.New("ATG_EXECUTION_CATALOG_ALLOW_EMPTY must be true or false")
+	} else {
+		config.allowEmptyCatalog = raw == "true"
+	}
 	if !productionDigest.MatchString(config.catalogDigest) {
 		return productionConfig{}, errors.New("approved execution catalog requires a lowercase SHA-256 pin")
 	}
@@ -283,7 +289,11 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 	if err != nil {
 		return fail(err)
 	}
-	catalog, err := executioncatalog.Load(ctx, config.catalogFile, config.catalogDigest, store, store)
+	loadCatalog := executioncatalog.Load
+	if config.allowEmptyCatalog {
+		loadCatalog = executioncatalog.LoadAllowEmpty
+	}
+	catalog, err := loadCatalog(ctx, config.catalogFile, config.catalogDigest, store, store)
 	if err != nil {
 		return fail(fmt.Errorf("load approved execution catalog: %w", err))
 	}

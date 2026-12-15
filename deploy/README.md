@@ -72,6 +72,13 @@ PostgreSQL and S3 remain BYOI dependencies; the chart creates neither. A
 profile-bound quality approval file is optional and enables the same approved
 differential quality projection as the local path.
 
+For a generation-only demo with no seeded execution fixture, provide the
+digest-pinned version-1 catalog document `{"version":1,"entries":[]}` and set
+`catalog.allowEmpty=true`. This keeps direct execution-pair submission
+fail-closed while allowing generated tasks to use their real profile-bound
+execution path. It does not substitute fixture artifacts for Analyze, Plan,
+Code, review, or Maven verification.
+
 After the external services and namespace-local configuration are available,
 review the rendered permissions and install the disposable lab deployment with:
 

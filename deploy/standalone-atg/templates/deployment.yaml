@@ -128,6 +128,8 @@ spec:
               value: /etc/atg/catalog.json
             - name: ATG_EXECUTION_CATALOG_SHA256
               value: {{ $catalogDigest | quote }}
+            - name: ATG_EXECUTION_CATALOG_ALLOW_EMPTY
+              value: {{ .Values.catalog.allowEmpty | quote }}
             - name: ATG_WORKER_INPUTS_IMAGE
               value: {{ required "workers.inputsImage is required" .Values.workers.inputsImage | quote }}
             - name: ATG_WORKER_INPUTS_SERVICE_ACCOUNT

@@ -38,6 +38,7 @@ artifacts:
 catalog:
   configMapName: ""
   sha256: ""
+  allowEmpty: false
 
 execution:
   providerID: ""

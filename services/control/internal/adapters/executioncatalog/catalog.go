@@ -56,6 +56,17 @@ type catalogEntry struct {
 }
 
 func Load(ctx context.Context, path, expectedDigest string, references artifact.ReferenceStore, store artifact.Store) (*PairCatalog, error) {
+	return load(ctx, path, expectedDigest, references, store, false)
+}
+
+// LoadAllowEmpty admits a digest-pinned empty catalog for lab deployments that
+// expose test generation while deliberately disabling direct execution-pair
+// submissions.
+func LoadAllowEmpty(ctx context.Context, path, expectedDigest string, references artifact.ReferenceStore, store artifact.Store) (*PairCatalog, error) {
+	return load(ctx, path, expectedDigest, references, store, true)
+}
+
+func load(ctx context.Context, path, expectedDigest string, references artifact.ReferenceStore, store artifact.Store, allowEmpty bool) (*PairCatalog, error) {
 	if path == "" || references == nil || store == nil || !validDigest(expectedDigest) {
 		return nil, errors.New("execution catalog requires a path, pinned digest, and artifact stores")
 	}
@@ -63,10 +74,18 @@ func Load(ctx context.Context, path, expectedDigest string, references artifact.
 	if err != nil {
 		return nil, fmt.Errorf("read approved execution catalog: %w", err)
 	}
-	return New(ctx, data, expectedDigest, references, store)
+	return newCatalog(ctx, data, expectedDigest, references, store, allowEmpty)
 }
 
 func New(ctx context.Context, data []byte, expectedDigest string, references artifact.ReferenceStore, store artifact.Store) (*PairCatalog, error) {
+	return newCatalog(ctx, data, expectedDigest, references, store, false)
+}
+
+func NewAllowEmpty(ctx context.Context, data []byte, expectedDigest string, references artifact.ReferenceStore, store artifact.Store) (*PairCatalog, error) {
+	return newCatalog(ctx, data, expectedDigest, references, store, true)
+}
+
+func newCatalog(ctx context.Context, data []byte, expectedDigest string, references artifact.ReferenceStore, store artifact.Store, allowEmpty bool) (*PairCatalog, error) {
 	if len(data) == 0 || len(data) > MaxCatalogBytes || artifact.Digest(data) != expectedDigest || references == nil || store == nil {
 		return nil, errors.New("approved execution catalog failed size, digest, or dependency validation")
 	}
@@ -80,7 +99,7 @@ func New(ctx context.Context, data []byte, expectedDigest string, references art
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return nil, errors.New("approved execution catalog must contain exactly one JSON value")
 	}
-	if document.Version != 1 || len(document.Entries) == 0 || len(document.Entries) > 64 {
+	if document.Version != 1 || (!allowEmpty && len(document.Entries) == 0) || len(document.Entries) > 64 {
 		return nil, errors.New("approved execution catalog version or entry count is invalid")
 	}
 	catalog := &PairCatalog{entries: make(map[string]catalogEntry, len(document.Entries)), byTask: make(map[string]execution.TaskSpec, len(document.Entries)*2)}
