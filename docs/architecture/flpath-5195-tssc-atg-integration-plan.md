@@ -304,12 +304,13 @@ scenarios may require replacing the single active profile configuration and
 redeploying the disposable ATG service.
 
 Before a live request, consult the Git-ignored local approval record at
-`.kilo/local-context.md`. Reuse approvals that explicitly cover the configured
-endpoint/model, resource budget, and scope; request one consolidated approval
-only when the requested run falls outside or is not covered by a recorded scope.
-The current local record contains no endpoint/model/budget approval, so
-model-free implementation and validation may continue, but no live generation
-request may be submitted yet. Once approved, use
+`.kilo/local-context.md`. It records the active-development approval for EnMaaS
+DeepSeek Flash, the endpoint/model, and the generation policy's hard per-phase
+request/token/time limits. Reuse that scope for the supported FLPATH-5195
+scenarios without asking again. Do not exceed the limits, fall back to another
+provider, or parallelize scenario calls. Request new approval only for a
+different endpoint/model, higher budget, or work outside the recorded scope.
+Once the generation-enabled lab is configured, use
 `scripts/deploy_test_atg_ocp.py --allow-model-calls --scenario creditcheck`
 against a freshly deployed generation-enabled lab and retain the complete run
 bundle before tearing down ATG. This is a demo gate, not TSSC cutover or full
