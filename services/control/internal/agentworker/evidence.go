@@ -90,8 +90,8 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 	if _, finished := files["exit"]; partial && finished {
 		partial = false
 	}
-	// Recovery may use a new adapter instance with no in-memory redaction key.
-	// Reload only the explicitly configured private credential, never host env.
+	// Validate local credential availability before retaining output. A mounted
+	// cluster credential stays in the worker Pod, whose collector redacts it.
 	if len(files["command.log"]) > 0 || len(files["result.json"]) > 0 {
 		key, err := w.credential()
 		if err != nil {

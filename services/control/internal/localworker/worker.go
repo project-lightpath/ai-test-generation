@@ -15,10 +15,12 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/workerengine"
 )
 
 type Config struct {
 	Engine    string
+	Runner    workerengine.Runner
 	Image     string
 	Profile   Profile
 	Artifacts artifact.Store
@@ -72,7 +74,11 @@ func New(c Config) (*Worker, error) {
 	if c.Image == "" {
 		c.Image = DefaultImage
 	}
-	return &Worker{exec: engineRunner(c.Engine), engine: c.Engine, image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1)}, nil
+	runner := c.Runner
+	if runner == nil {
+		runner = engineRunner(c.Engine)
+	}
+	return &Worker{exec: runner, engine: c.Engine, image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func digestJSON(v any) string { raw, _ := json.Marshal(v); return artifact.Digest(raw) }

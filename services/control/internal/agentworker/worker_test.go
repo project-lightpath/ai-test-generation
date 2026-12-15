@@ -559,6 +559,29 @@ func TestPhaseOutputCodecIsRequired(t *testing.T) {
 	}
 }
 
+func TestMountedCredentialNeverEntersControllerMemory(t *testing.T) {
+	base, _, _, store := fixture(t)
+	w, err := New(Config{
+		Image: "local/generation:fixture", OutputAdapterID: base.outputAdapterID, Policy: base.policy,
+		PhaseOutput: fixturePhaseCodec{}, Artifacts: store, CredentialMounted: true, AllowModelCalls: true,
+		SourceEvidence: base.sourceEvidence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := w.credential()
+	if err != nil || len(key) != 0 || len(w.secrets) != 0 {
+		t.Fatalf("mounted credential leaked into controller: key bytes=%d secrets=%d err=%v", len(key), len(w.secrets), err)
+	}
+	if _, err := New(Config{
+		Image: "local/generation:fixture", OutputAdapterID: base.outputAdapterID, Policy: base.policy,
+		PhaseOutput: fixturePhaseCodec{}, Artifacts: store, CredentialMounted: true, CredentialFile: "host-path",
+		AllowModelCalls: true, SourceEvidence: base.sourceEvidence,
+	}); err == nil {
+		t.Fatal("mounted and controller-local credential sources were both accepted")
+	}
+}
+
 func TestExternalOperationsGatePrecedesAllCommandsAndCredentials(t *testing.T) {
 	w, f, r, _ := fixture(t)
 	w.allowModelCalls = false
@@ -940,6 +963,9 @@ func TestReadyRejectsUnsupportedAndCoInstalledHarnessesBeforeBinding(t *testing.
 				if err != nil || worker.PolicyDigest() == "" || worker.imageID != fixtureImage || len(store.data) != 2 {
 					t.Fatalf("supported probe was not bound: %v", err)
 				}
+				if err := worker.Ready(context.Background()); err != nil {
+					t.Fatalf("repeat readiness after immutable binding: %v", err)
+				}
 			} else {
 				if err == nil || !strings.Contains(err.Error(), wantError) {
 					t.Fatalf("unsafe probe must be rejected with %q: %v", wantError, err)
@@ -948,7 +974,11 @@ func TestReadyRejectsUnsupportedAndCoInstalledHarnessesBeforeBinding(t *testing.
 					t.Fatal("rejected probe bound an image/policy or retained metadata")
 				}
 			}
-			if len(engine.calls) != 3 || engine.calls[0][0] != "info" || engine.calls[1][0] != "image" || engine.calls[2][0] != "run" || !slices.Contains(engine.calls[2], "--network=none") || len(engine.jobs) != 0 {
+			wantCalls := 3
+			if wantError == "" {
+				wantCalls = 5
+			}
+			if len(engine.calls) != wantCalls || engine.calls[0][0] != "info" || engine.calls[1][0] != "image" || engine.calls[2][0] != "run" || !slices.Contains(engine.calls[2], "--network=none") || len(engine.jobs) != 0 {
 				t.Fatal("readiness performed commands beyond the fixture-only capability probe")
 			}
 			for _, input := range engine.inputs {

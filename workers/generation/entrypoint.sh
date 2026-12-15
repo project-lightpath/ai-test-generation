@@ -7,9 +7,11 @@ unset ENV BASH_ENV PYTHONPATH PYTHONSTARTUP GIT_CONFIG SCM_TOKEN GH_TOKEN GITLAB
 
 case "${1:-}" in
   probe)
-    test "$(id -u)" = 65532
+    test "$(id -u)" -ne 0
     test "$(cat /sys/fs/cgroup/memory.max)" = 1073741824
-    test "$(cat /sys/fs/cgroup/pids.max)" = 128
+    expected_pids="${ATG_EXPECTED_PIDS_MAX:-128}"
+    case "$expected_pids" in *[!0-9]*|'') exit 64 ;; esac
+    test "$(cat /sys/fs/cgroup/pids.max)" = "$expected_pids"
     test "$(cat /sys/fs/cgroup/cpu.max)" = '100000 100000'
     test ! -w /opt/atg/entrypoint.sh
     test ! -w /opt
@@ -52,19 +54,60 @@ if not os.path.exists("/work/credential"):
     os.chmod("/work/credential.pending",0o600)
     os.replace("/work/credential.pending","/work/credential")
 ' ;;
+  credential-mounted)
+    exec python -c '
+import os,stat
+source=os.environ.get("ATG_MODEL_CREDENTIAL_FILE","")
+assert source and not os.path.islink(source)
+fd=os.open(source,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+st=os.fstat(fd)
+assert stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022 and 0<st.st_size<=8192
+with os.fdopen(fd,"rb") as f: raw=f.read(8193)
+assert 0<len(raw)<=8192
+key=raw.decode("utf-8").strip()
+assert 0<len(key)<=4096 and not any(c in key for c in "\r\n\x00")
+target="/work/credential"
+if not os.path.exists(target):
+    with open("/work/credential.pending","xb") as out: out.write(key.encode("utf-8"))
+    os.chmod("/work/credential.pending",0o600)
+    os.replace("/work/credential.pending",target)
+else:
+    assert open(target,"rb").read()==key.encode("utf-8")
+' ;;
   collect)
-    # No arbitrary paths, credentials, environment, or host archive extraction.
     partial="${2:-}"
-    set --
-    for file in task.json out/result.json out/command.log out/exit; do
-      if test -f "/work/$file" && test ! -L "/work/$file"; then set -- "$@" "$file"; fi
-    done
-    # Names are normalized by transform, not sourced from repository/model data.
-    set +e
-    tar -C /work --transform='s|^out/||' -cf - -- "$@" 2>/dev/null
-    code=$?
-    test "$code" -eq 0 || { test "$partial" = partial && test "$code" -eq 1; } || exit 65
-    exit 0 ;;
+    test "$#" -le 2
+    test -z "$partial" || test "$partial" = partial
+    exec python -c '
+import io,os,stat,sys,tarfile
+key=b""
+try:
+    fd=os.open("/work/credential",os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+except FileNotFoundError:
+    # The worker cannot call the model until credential admission completes.
+    pass
+else:
+    st=os.fstat(fd)
+    assert stat.S_ISREG(st.st_mode) and not st.st_mode & 0o077 and 0<st.st_size<=8192
+    with os.fdopen(fd,"rb") as f: key=f.read(8193).strip()
+    assert 0<len(key)<=4096 and b"\n" not in key and b"\r" not in key and b"\x00" not in key
+with tarfile.open(fileobj=sys.stdout.buffer,mode="w|") as archive:
+    for source,name in (("/work/task.json","task.json"),("/work/out/result.json","result.json"),("/work/out/command.log","command.log"),("/work/out/exit","exit")):
+        try: fd=os.open(source,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+        except FileNotFoundError: continue
+        st=os.fstat(fd)
+        assert stat.S_ISREG(st.st_mode) and st.st_size<=2097152
+        with os.fdopen(fd,"rb") as f: raw=f.read(2097153)
+        assert len(raw)<=2097152
+        if name=="task.json":
+            assert not key or key not in raw
+        elif key:
+            raw=raw.replace(key,b"[REDACTED]")
+        info=tarfile.TarInfo(name)
+        info.size=len(raw)
+        info.mode=0o600
+        archive.addfile(info,io.BytesIO(raw))
+' ;;
   seal|cancel)
     action="$1"
     IFS= read -r receipt

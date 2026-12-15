@@ -11,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/workerengine"
 )
 
-type commandRunner func(context.Context, []byte, int64, ...string) ([]byte, error)
+type commandRunner = workerengine.Runner
 
 type engineError struct{ code, stdoutBytes int }
 
@@ -87,6 +89,13 @@ func imageID(value string) string {
 func (w *Worker) inspect(ctx context.Context, name string) (containerState, bool, error) {
 	_, err := w.exec(ctx, nil, 1024, "container", "exists", name)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return containerState{}, false, nil
+		}
+		var external interface{ ExitCode() int }
+		if errors.As(err, &external) && external.ExitCode() == 1 {
+			return containerState{}, false, nil
+		}
 		var exit *engineError
 		if errors.As(err, &exit) && exit.code == 1 {
 			return containerState{}, false, nil
@@ -131,12 +140,13 @@ func (w *Worker) Ready(ctx context.Context) error {
 		Host struct {
 			OS       string `json:"os"`
 			Security struct {
-				Rootless bool `json:"rootless"`
+				Rootless  bool `json:"rootless"`
+				Sandboxed bool `json:"sandboxed"`
 			}
 		}
 	}
-	if json.Unmarshal(raw, &info) != nil || info.Host.OS != "linux" || !info.Host.Security.Rootless {
-		return fmt.Errorf("generation requires a rootless Linux OCI engine")
+	if json.Unmarshal(raw, &info) != nil || info.Host.OS != "linux" || (!info.Host.Security.Rootless && !info.Host.Security.Sandboxed) {
+		return fmt.Errorf("generation requires a rootless or sandboxed Linux OCI runner")
 	}
 	w.mu.Lock()
 	target, frozen := w.image, w.imageID
@@ -158,6 +168,9 @@ func (w *Worker) Ready(ctx context.Context) error {
 	id := imageID(images[0].ID)
 	if frozen != "" && id != frozen {
 		return fmt.Errorf("frozen generation image identity changed")
+	}
+	if frozen != "" {
+		return nil
 	}
 	args := append([]string{"run", "--rm"}, w.sandbox("atg-generation-probe-"+strconv.FormatInt(time.Now().UnixNano(), 36), "readiness", "readiness", "probe", "none", 30)...)
 	args = append(args, id, "probe")
