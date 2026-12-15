@@ -76,7 +76,7 @@ func loadProductionConfig(getenv func(string) string) (productionConfig, error) 
 	required := func(key string) (string, error) {
 		value := getenv(key)
 		if value == "" || strings.TrimSpace(value) != value {
-			return "", fmt.Errorf("production configuration requires %s", key)
+			return "", fmt.Errorf("cluster runtime configuration requires %s", key)
 		}
 		return value, nil
 	}
@@ -254,7 +254,7 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 	}
 	connection, err := rest.InClusterConfig()
 	if err != nil {
-		return fail(errors.New("production runtime requires in-cluster Kubernetes credentials"))
+		return fail(errors.New("OpenShift lab runtime requires in-cluster Kubernetes credentials"))
 	}
 	connection.Timeout = 5 * time.Second
 	kubeClient, err := kubernetes.NewForConfig(connection)

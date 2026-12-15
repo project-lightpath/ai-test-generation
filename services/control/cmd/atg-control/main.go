@@ -51,7 +51,7 @@ func main() {
 		production, productionErr := newProductionRuntime(startupCtx, os.Getenv, logger)
 		cancel()
 		if productionErr != nil {
-			logger.Error("production execution startup failed", "error", productionErr)
+			logger.Error("OpenShift lab startup failed", "error", productionErr)
 			os.Exit(2)
 		}
 		handler = production.handler
