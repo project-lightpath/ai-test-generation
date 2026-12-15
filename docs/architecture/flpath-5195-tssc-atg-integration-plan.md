@@ -1,9 +1,8 @@
 # FLPATH-5195: ATG on OpenShift and the TSSC unit pipeline
 
-Status: the staged Kubernetes Jobs backend, production controller composition,
-container image, and standalone Helm release are implemented. Model-free and
-disposable-PostgreSQL lanes pass. Direct production-mode execution on OpenShift
-with retained end-to-end evidence remains the demoability gate; TSSC is unchanged.
+Status: standalone execution and restart recovery passed on OpenShift with a
+synthetic Spring pair. The deployed profile executes already-approved artifacts;
+it does not expose live generation for new TSSC requests. TSSC is unchanged.
 
 ## Fresh Demo Observations
 
@@ -154,9 +153,8 @@ preserve; it does not gate standalone ATG deployment work.
    and does not perform cleanup. The production composition now wires the
    reconciliation loop, staged Jobs provider, PostgreSQL stage/evidence ledgers,
    S3 artifact storage, approved execution catalog, TokenReview and
-   SubjectAccessReview, and provisional/final result processing. Model-free and
-   disposable-PostgreSQL checks pass; production-mode OpenShift execution remains
-   unverified.
+    SubjectAccessReview, and provisional/final result processing. Model-free and
+    disposable-PostgreSQL checks pass. The OpenShift result is recorded below.
    The offline verifier Job launcher uses a deterministic name and checks the
    persisted UID on recovery. Job completion means `awaiting_receipt`, not
    verified input acquisition or successful test execution. The receipt collector
@@ -178,7 +176,7 @@ preserve; it does not gate standalone ATG deployment work.
    admission under `restricted-v2`, receipt retention before Job and Pod removal,
    and recovery from RGW without relaunching. This validates the verifier with
    disposable bucket-claim credentials, not production identity or execution.
-   Prove this lane by submitting directly to ATG, without TSSC. No host-side
+   The smoke test submitted directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 
    **Standalone packaging (FLPATH-5054):** The Helm release at
@@ -191,23 +189,53 @@ preserve; it does not gate standalone ATG deployment work.
    SCC privileges. Rolling upgrades retain the controller while replacing Pods;
    uninstall does not delete external state. Stop new submissions and drain
    in-flight tasks before uninstalling because the controller and worker service
-   accounts are release-managed. Direct production deployment still requires
-   cluster configuration and an end-to-end retained-evidence run. Demo GitOps
-   may consume a separate release or an existing ATG endpoint.
-2. **Replace the legacy unit-generation path.** Map the existing tasks to the
-   replacement in the same pipeline. Submit broad unit intent with an
-   idempotency key and bind the resolved checkout to an approved ATG profile.
-   The current admission path derives source from the server-owned profile;
-   fail closed on a repository or revision mismatch rather than substituting a
-   different subject. Retain the run, result, and evidence references.
-3. **Consume only a verified result.** Check terminal status, manifest and
-   patch digests, source identity, and the declared test-only changes before
-   applying anything. Emit a nonzero `TESTS_ADDED` only after successful patch
-   application. No tests means no rerun or PR; failure or mismatch means no
-   partial edits or PR, with diagnostics retained. ATG's final verification
-   establishes its result; TSSC's existing Maven rerun checks the actual demo
-   workspace before publication. Do not add another equivalent verification
-   step or let a downstream rerun substitute for ATG's gate.
+   accounts are release-managed. Demo GitOps may consume a separate release
+   or an existing ATG endpoint.
+2. **Wire ATG generation before switching TSSC.** The production release
+   currently exposes catalog-backed execution pairs, not a generation API for
+   a new checkout. Wire the existing Analyze/Plan/Code lifecycle and verified
+   patch-only publication into a standalone deployment profile for the approved
+   TSSC repository. Bind the requested commit to a server-approved profile and
+   prove ATG can acquire that exact source; reject a repository or revision
+   mismatch. Do not use the synthetic smoke catalog or fixture review metadata
+   as admission for a demo request. Make review policy explicit: automated
+   approvals only where authorized for the demo profile, with decision identity
+   and attribution preserved. Prove the direct generation-to-patch flow before
+   routing the live issue trigger to it.
+3. **Replace `ai-generate-tests-unit` in place.** Preserve the trigger, clone
+   `commit` result, source PVC, Maven settings and issue context. Give the task
+   a least-privilege caller identity and a trusted ATG endpoint. Submit broad
+   unit-test intent with the resolved commit, approved profile, and an
+   idempotency key stable across retries of the same submission. Use bounded
+   polling for the durable run and retain run, result, and evidence references.
+   ATG owns review and execution retries; Tekton does not launch ATG workers.
+4. **Verify and apply only the published patch.** Require a terminal usable
+   result. Check manifest and patch digests, source identity against the clone,
+   and declared test-only paths before touching the workspace. Apply without
+   leaving partial edits on rejection. Emit `TESTS_ADDED` as a string count of
+   distinct added test files only after successful application, otherwise `"0"`.
+   Treat a successful no-tests response separately from failure, timeout,
+   unknown outcome, or mismatch: neither opens a PR, but failures retain
+   diagnostics. Preserve the existing Maven rerun and issue-linked PR gate;
+   the rerun verifies the demo workspace, not ATG's publication decision.
+5. **Validate and cut over at a pinned revision.** Run the stubbed Tekton
+   cases below first, then use the existing issue-comment trigger against the
+   approved Spring demo and standalone ATG endpoint. Retain PipelineRun and
+   TaskRun identities, ATG references, test results, and PR URL before GC.
+   Keep the last known-good TSSC revision available for rollback; rollback
+   changes the consumer, not ATG's durable run and evidence state.
+
+## Standalone OpenShift Result (2026-12-15)
+
+On `ocp-edge94`, direct API pair `demo-pair` (`demo-run`) used a pinned public
+Spring checkout and a synthetic same-subject test. Both tasks reached
+`completed` at revision 7 with one attempt each. The controller recovered the
+original Maven Jobs across rollouts, published digest-verified JUnit and final
+result artifacts, and removed the attempt Jobs, PVCs, and NetworkPolicies.
+The release used disposable PostgreSQL and Ceph RGW. Evidence is retained
+locally under `results/standalone-spring-smoke-small-20261215/` (Git-ignored).
+This proves execution and recovery of approved artifacts, not live generation,
+canonical quality evaluation, or TSSC consumer behavior.
 
 ## Validation
 
@@ -215,12 +243,10 @@ preserve; it does not gate standalone ATG deployment work.
   execution regression lanes. No demo-specific bypass for typed Analyze
   outcomes, review, source binding, or final verification. Preserve both
   single-revision and differential behavior.
-- **Standalone OpenShift:** On the fresh cluster, submit an approved run directly
-  to ATG and verify execution, evidence, and terminal output. Exercise failure
-  and cancellation with attributable observations and cleanup. Verify restart
-  reconciliation recovers the existing attempt without duplicate dispatch and
-  that evidence remains available after Job cleanup. No demo install should be
-  required for this check.
+- **Standalone OpenShift:** The direct successful pair and restart recovery
+  passed. Still exercise failure and cancellation with attributable
+  observations and cleanup. For the TSSC generation gate, prove a new direct
+  request can produce a verified patch without installing the demo.
 - **TSSC consumer:** Use the existing focused Tekton test setup with stubbed
   ATG responses for usable patch, no tests, and failure or mismatch. Assert no
   partial changes, Maven rerun before PR on success, and preservation of the
