@@ -424,7 +424,10 @@ func (e *Engine) activateJob(ctx context.Context, logical string) error {
 	if job.Annotations[logicalNameAnnotation] != logical {
 		return errors.New("refusing to start a foreign worker Job")
 	}
-	if job.Spec.Suspend == nil || !*job.Spec.Suspend {
+	if job.Spec.Suspend == nil {
+		return errors.New("refusing to start a worker Job without the suspended-create protocol")
+	}
+	if !*job.Spec.Suspend {
 		return nil
 	}
 	job.Spec.Suspend = boolptr(false)

@@ -204,6 +204,20 @@ func TestWorkerJobCreationIsSuspendedUntilExplicitStart(t *testing.T) {
 	}
 }
 
+func TestActivateJobRejectsJobWithoutSuspendedCreateProtocol(t *testing.T) {
+	engine := newTestEngine(t)
+	const logical = "legacy-worker"
+	_, err := engine.client.BatchV1().Jobs("workers").Create(t.Context(), &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: resourceName(logical), Annotations: map[string]string{logicalNameAnnotation: logical}},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.activateJob(t.Context(), logical); err == nil || !strings.Contains(err.Error(), "suspended-create protocol") {
+		t.Fatalf("activate legacy Job error = %v, want fail-closed protocol rejection", err)
+	}
+}
+
 func TestGenerationWorkJobMountsModelCredentialReadOnly(t *testing.T) {
 	engine := newTestEngine(t)
 	engine.config.ModelCredentialSecret = "atg-model-credentials"
