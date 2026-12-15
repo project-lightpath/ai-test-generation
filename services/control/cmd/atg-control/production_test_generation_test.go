@@ -34,8 +34,8 @@ func generationConfigValues() map[string]string {
 		"ATG_TESTGEN_ADMISSION_REQUESTER_ID":        "lab-demo-service",
 		"ATG_TESTGEN_ADMISSION_TENANT_ID":           "lab-demo",
 		"ATG_TESTGEN_ADMISSION_AUTHORIZATION_REF":   "lab-admission-policy-v1",
-		"ATG_TESTGEN_EXECUTION_EGRESS_RULES_JSON":   `[{"to":[{"ipBlock":{"cidr":"198.51.100.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
-		"ATG_TESTGEN_MODEL_EGRESS_RULES_JSON":       `[{"to":[{"ipBlock":{"cidr":"203.0.113.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
+		"ATG_TESTGEN_EXECUTION_EGRESS_RULES_JSON":   `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"ipBlock":{"cidr":"198.51.100.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
+		"ATG_TESTGEN_MODEL_EGRESS_RULES_JSON":       `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"ipBlock":{"cidr":"203.0.113.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
 	}
 }
 
@@ -56,7 +56,7 @@ func TestLoadProductionTestGenerationConfigRequiresBoundedProfileAndEgress(t *te
 	if err != nil {
 		t.Fatalf("load valid test-generation configuration: %v", err)
 	}
-	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 1 || len(config.executionEgress) != 1 {
+	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 2 || len(config.executionEgress) != 2 {
 		t.Fatalf("test-generation configuration not resolved: %#v", config)
 	}
 	delete(values, "ATG_TESTGEN_QUALITY_PROFILE_APPROVAL_FILE")

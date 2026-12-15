@@ -36,14 +36,14 @@ func TestLoadProductionConfigRequiresPinnedCatalogAndRestrictedEgressInputs(t *t
 		"ATG_ENVIRONMENT_ID":                     "ocp-edge94",
 		"ATG_ENVIRONMENT_VERSION":                "4.18",
 		"ATG_ENVIRONMENT_SHA256":                 "sha256:" + strings.Repeat("e", 64),
-		"ATG_PREPARATION_EGRESS_RULES_JSON":      `[{"to":[{"ipBlock":{"cidr":"198.51.100.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
+		"ATG_PREPARATION_EGRESS_RULES_JSON":      `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-storage"}}}],"ports":[{"protocol":"TCP","port":443}]},{"to":[{"ipBlock":{"cidr":"20.217.135.5/32"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
 	}
 	getenv := func(key string) string { return values[key] }
 	config, err := loadProductionConfig(getenv)
 	if err != nil {
 		t.Fatalf("load valid production config: %v", err)
 	}
-	if config.claimLease <= config.pollInterval || len(config.egress) != 1 || config.environment.ID != "ocp-edge94" {
+	if config.claimLease <= config.pollInterval || len(config.egress) != 3 || config.environment.ID != "ocp-edge94" {
 		t.Fatalf("production config was not fully resolved: %#v", config)
 	}
 	values["ATG_EXECUTION_CATALOG_ALLOW_EMPTY"] = "true"
