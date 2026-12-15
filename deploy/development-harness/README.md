@@ -45,6 +45,23 @@ durable report/evidence references, cleans up its Jobs/PVCs, and remains
 recoverable from PostgreSQL and S3 after restart. Keep this separate from the
 live-model differential lane and the deferred TSSC consumer change.
 
+For a local preflight of the standalone catalog, use the published, digest-pinned
+offline Maven fixture image and a **new** bundle directory under `results/`:
+
+```bash
+ATG_TEST_MAVEN_FIXTURE_IMAGE='<registry>/<offline-maven-fixture>@sha256:<digest>' \
+  ATG_TEST_CONTAINER_ENGINE=podman \
+  ATG_TEST_SMOKE_BUNDLE="$PWD/results/standalone-spring-smoke-$(date -u +%Y%m%dT%H%M%SZ)" \
+  make -C services/control test
+```
+
+`TestSpringSmokeCatalogOffline` verifies the pinned Spring source, materializes
+one synthetic test, and runs it offline. The retained bundle contains the raw
+catalog, API request, content-addressed inputs, and the local JUnit report. The
+24-hour catalog is for a disposable smoke environment only; its reviewer fields
+are fixture metadata, not human approval. This test does not exercise OpenShift
+admission, storage or the controller's scheduler.
+
 Requirements differ by lane. Go checks use the toolchain declared in
 `services/control/go.mod`; standalone contract checks use a separate virtualenv. Real
 workers require rootless Linux Podman with cgroup v2 (a running Linux Podman VM

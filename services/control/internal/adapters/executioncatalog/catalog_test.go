@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
@@ -136,8 +137,16 @@ func newCatalogFixture(t *testing.T, store *catalogArtifactStore) (catalogDocume
 	identity := execution.Identity{Kind: "source-tree", ID: "spring-tree", Version: "1", Digest: testDigest('1')}
 	source := execution.Source{Identity: execution.Identity{Kind: "git-commit", ID: strings.Repeat("a", 40), Digest: testDigest('2')},
 		Locator: "https://github.com/example/spring-fixture"}
-	patch := []byte("diff --git a/src/test/java/com/example/SmokeTest.java b/src/test/java/com/example/SmokeTest.java\nnew file mode 100644\n--- /dev/null\n+++ b/src/test/java/com/example/SmokeTest.java\n@@ -0,0 +1,6 @@\n+package com.example;\n+import org.junit.jupiter.api.Test;\n+import static org.junit.jupiter.api.Assertions.assertTrue;\n+class SmokeTest {\n+@Test void reportsHealthy() { assertTrue(true); }\n+}\n")
-	files := map[string]string{"src/test/java/com/example/SmokeTest.java": "package com.example;\nimport org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.assertTrue;\nclass SmokeTest {\n@Test void reportsHealthy() { assertTrue(true); }\n}\n"}
+	return buildCatalogFixture(t, store, execution.Subject{Source: source, Identity: identity}, fixtureProfile(source.Locator),
+		"src/test/java/com/example/SmokeTest.java", "package com.example;\nimport org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.assertTrue;\nclass SmokeTest {\n@Test void reportsHealthy() { assertTrue(true); }\n}\n",
+		"com.example.SmokeTest#reportsHealthy", time.Date(2026, 12, 14, 23, 0, 0, 0, time.UTC))
+}
+
+func buildCatalogFixture(t *testing.T, store *catalogArtifactStore, subject execution.Subject, profile execution.ExecutionProfile, path, content, testID string, created time.Time) (catalogDocument, httpapi.CreatePairRequest, []byte, []byte) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	patch := fmt.Appendf(nil, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n+%s\n", path, path, path, len(lines), strings.Join(lines, "\n+"))
+	files := map[string]string{path: content}
 	tests, err := json.Marshal(files)
 	if err != nil {
 		t.Fatal(err)
@@ -146,14 +155,14 @@ func newCatalogFixture(t *testing.T, store *catalogArtifactStore) (catalogDocume
 	patchRef := store.put("patch", "text/x-diff", patch)
 	testsRef := store.put("tests", "application/vnd.atg.materialized-tests+json", tests)
 	baseRef := store.put("base-files", "application/vnd.atg.base-files+json", baseFiles)
-	changedFiles, allowedPaths := []string{"src/test/java/com/example/SmokeTest.java"}, []string{"src/test/java/"}
+	changedFiles, allowedPaths := []string{path}, []string{"src/test/java/"}
 	patchDigest, testsDigest := patchRef.Digest, testsRef.Digest
-	subjects := []catalogSubjectMaterialization{{Subject: identity, TestDigest: testsDigest}, {Subject: identity, TestDigest: testsDigest}}
+	subjects := []catalogSubjectMaterialization{{Subject: subject.Identity, TestDigest: testsDigest}, {Subject: subject.Identity, TestDigest: testsDigest}}
 	planDigest := testDigest('3')
 	manifest := catalogManifest{
 		Contract: "atg.generation", Version: "1.0", GenerationID: "demo-generation", RunID: "demo-run",
 		PlanID: "demo-plan", PlanRevision: 1, PlanArtifactDigest: planDigest, PlanCheckpointID: "plan-checkpoint", PlanDecisionID: "plan-decision",
-		Base: identity, Candidate: identity, PatchDigest: patchDigest, MaterializedTestDigest: testsDigest,
+		Base: subject.Identity, Candidate: subject.Identity, PatchDigest: patchDigest, MaterializedTestDigest: testsDigest,
 		SubjectMaterializations: subjects, ChangedFiles: changedFiles, Status: "verified",
 		Attempts: []catalogGenerationAttempt{{PatchArtifactID: patchRef.ArtifactID, MaterializedArtifactID: testsRef.ArtifactID,
 			BaseArtifactID: baseRef.ArtifactID, OutputDigest: patchDigest, ChangedFiles: changedFiles, Status: "verified"}},
@@ -170,21 +179,24 @@ func newCatalogFixture(t *testing.T, store *catalogArtifactStore) (catalogDocume
 		t.Fatal(err)
 	}
 	manifestRef := store.put("manifest", "application/vnd.atg.generation+json", manifestBytes)
-	profileBytes := executionProfileBytes(t, source.Locator)
+	profileBytes, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	profileRef := store.put("profile", "application/vnd.atg.execution-profile+json", profileBytes)
-	reviewer := execution.Reviewer{Identity: execution.Identity{Kind: "person", ID: "catalog-fixture-reviewer"}, Role: "test-reviewer", AuthorizationRef: "catalog-fixture-authorization"}
+	reviewer := execution.Reviewer{Identity: execution.Identity{Kind: "test-fixture", ID: "catalog-fixture-reviewer"}, Role: "test-reviewer", AuthorizationRef: "catalog-fixture-authorization"}
 	makeSpec := func(id, role string) execution.TaskSpec {
 		return execution.TaskSpec{
 			Contract: "atg.execution_task_spec", Version: "1.0", TaskSpecID: id, RunID: "demo-run", ExpectedRunRevision: 1,
 			PairID: "demo-pair", GenerationID: "demo-generation", SubjectRole: role, ComparisonMode: "same_subject_control",
-			Subject:         execution.Subject{Source: source, Identity: identity},
+			Subject:         subject,
 			Generation:      execution.GenerationRefs{Manifest: manifestRef, Patch: patchRef, Tests: testsRef},
 			CodeApproval:    execution.CodeApproval{CheckpointID: "code-checkpoint", DecisionID: "code-decision", Reviewer: reviewer, ReviewedGenerationDigest: manifestRef.Digest},
-			Profile:         execution.ProfileRef{ProfileID: "demo-spring-profile", ProfileVersion: "1.0.0", Artifact: profileRef},
+			Profile:         execution.ProfileRef{ProfileID: profile.ProfileID, ProfileVersion: profile.ProfileVersion, Artifact: profileRef},
 			ProfileApproval: execution.ProfileApproval{DecisionID: "profile-decision", Reviewer: reviewer, ApprovedProfileDigest: profileRef.Digest},
-			ExpectedTestIDs: []string{"com.example.SmokeTest#reportsHealthy"},
-			RetryPolicy:     execution.RetryPolicy{PolicyID: "demo-retry", MaxAttempts: 1, DeadlineAt: "2030-01-01T00:00:00Z"},
-			CreatedAt:       "2026-12-14T23:00:00Z",
+			ExpectedTestIDs: []string{testID},
+			RetryPolicy:     execution.RetryPolicy{PolicyID: "demo-retry", MaxAttempts: 1, DeadlineAt: created.Add(24 * time.Hour).Format(time.RFC3339)},
+			CreatedAt:       created.Format(time.RFC3339),
 		}
 	}
 	base, candidate := makeSpec("demo-task-base", "base"), makeSpec("demo-task-candidate", "candidate")
@@ -197,20 +209,20 @@ func newCatalogFixture(t *testing.T, store *catalogArtifactStore) (catalogDocume
 		t.Fatal(err)
 	}
 	entry := catalogEntryJSON{
-		RunID: "demo-run", ExpectedRunRevision: 1, GenerationID: "demo-generation", ProfileID: "demo-spring-profile",
-		ProfileVersion: "1.0.0", SelectionID: "demo-selection", ComparisonMode: "same_subject_control",
+		RunID: "demo-run", ExpectedRunRevision: 1, GenerationID: "demo-generation", ProfileID: profile.ProfileID,
+		ProfileVersion: profile.ProfileVersion, SelectionID: "demo-selection", ComparisonMode: "same_subject_control",
 		BaseTaskSpec: baseBytes, BaseTaskSpecDigest: artifact.Digest(baseBytes), CandidateTaskSpec: candidateBytes,
 		CandidateTaskSpecDigest: artifact.Digest(candidateBytes),
 	}
 	return catalogDocument{Version: 1, Entries: []catalogEntryJSON{entry}}, httpapi.CreatePairRequest{
-		RunID: "demo-run", ExpectedRunRevision: 1, GenerationID: "demo-generation", ProfileID: "demo-spring-profile",
-		ProfileVersion: "1.0.0", SelectionID: "demo-selection", ComparisonMode: "same_subject_control",
+		Contract: "atg.execution_pair_request", Version: "1.0",
+		RunID: "demo-run", ExpectedRunRevision: 1, GenerationID: "demo-generation", ProfileID: profile.ProfileID,
+		ProfileVersion: profile.ProfileVersion, SelectionID: "demo-selection", ComparisonMode: "same_subject_control",
 	}, baseBytes, candidateBytes
 }
 
-func executionProfileBytes(t *testing.T, repository string) []byte {
-	t.Helper()
-	profile := execution.ExecutionProfile{
+func fixtureProfile(repository string) execution.ExecutionProfile {
+	return execution.ExecutionProfile{
 		Contract: "atg.execution_profile", Version: "1.0", ProfileID: "demo-spring-profile", ProfileVersion: "1.0.0",
 		Application:  execution.Identity{Kind: "application", ID: "spring-fixture", Version: "1"},
 		SourcePolicy: execution.ProfileSourcePolicy{Repository: repository, RevisionPolicy: "immutable", AllowedSourceRoots: []string{"src/main", "src/test"}},
@@ -224,11 +236,6 @@ func executionProfileBytes(t *testing.T, repository string) []byte {
 		NetworkPolicy:    execution.ProfileNetworkPolicy{Mode: "disabled", AllowedHosts: []string{}},
 		CredentialPolicy: execution.ProfileCredentialPolicy{WorkloadCredentials: "none", AcquisitionCredentialRefs: []string{}},
 	}
-	encoded, err := json.Marshal(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return encoded
 }
 
 type catalogArtifactStore struct {
@@ -267,7 +274,7 @@ func (s *catalogArtifactStore) Resolve(mediaType, digest string, size int64) (ar
 	if !ok || size != int64(len(content)) {
 		return artifact.Reference{}, errors.New("catalog artifact reference is invalid")
 	}
-	return artifact.Reference{URI: fmt.Sprintf("s3://demo-artifacts/sha256/%s", digest[7:]), Digest: digest, MediaType: mediaType, SizeBytes: size}, nil
+	return artifact.Reference{URI: fmt.Sprintf("s3://demo-artifacts/sha256/%s/%s", digest[7:9], digest[9:]), Digest: digest, MediaType: mediaType, SizeBytes: size}, nil
 }
 
 func testDigest(character byte) string { return "sha256:" + strings.Repeat(string(character), 64) }
