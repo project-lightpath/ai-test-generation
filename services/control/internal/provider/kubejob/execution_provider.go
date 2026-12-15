@@ -18,6 +18,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,7 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-const preparationLogLimit = 64 << 10
+const preparationMessageLimit = 4096 // Kubernetes' per-container termination message limit.
 
 var ErrKubernetesCleanupPending = errors.New("Kubernetes execution cleanup is pending")
 
@@ -44,7 +45,6 @@ type ExecutionAPI interface {
 	ListPolicies(context.Context) ([]networkingv1.NetworkPolicy, error)
 	DeletePolicy(context.Context, string, types.UID, string) error
 	ListPodsForJob(context.Context, string) ([]corev1.Pod, error)
-	ReadPodLog(context.Context, string, string, int64) ([]byte, error)
 }
 
 type ProviderClock interface {
@@ -736,14 +736,16 @@ func (p *KubernetesProvider) readPreparationHandoff(ctx context.Context, request
 	if err != nil || len(pods) != 1 || pods[0].UID == "" || pods[0].Status.Phase != corev1.PodSucceeded {
 		return provider.PreparedHandoff{}, errors.New("preparation Job did not have one successful Pod")
 	}
-	if !podOwnedBy(pods[0], job.UID) || !containerSucceeded(pods[0], "prepare-workspace") {
+	statuses := pods[0].Status.ContainerStatuses
+	if !podOwnedBy(pods[0], job.UID) || len(statuses) != 1 || statuses[0].Name != "prepare-workspace" ||
+		statuses[0].State.Terminated == nil || statuses[0].State.Terminated.ExitCode != 0 {
 		return provider.PreparedHandoff{}, errors.New("preparation Pod result is not owned or successful")
 	}
-	log, err := p.api.ReadPodLog(ctx, pods[0].Name, "prepare-workspace", preparationLogLimit)
-	if err != nil || int64(len(log)) > preparationLogLimit {
-		return provider.PreparedHandoff{}, errors.New("preparation handoff log is unavailable or oversized")
+	message := statuses[0].State.Terminated.Message
+	if message == "" || len(message) > preparationMessageLimit {
+		return provider.PreparedHandoff{}, errors.New("preparation termination message is unavailable or oversized")
 	}
-	decoder := json.NewDecoder(strings.NewReader(string(log)))
+	decoder := json.NewDecoder(strings.NewReader(message))
 	decoder.DisallowUnknownFields()
 	var handoff provider.PreparedHandoff
 	if err := decoder.Decode(&handoff); err != nil {
@@ -948,7 +950,7 @@ func matchExecutionJob(want, got *batchv1.Job) error {
 		got.Spec.Completions == nil || want.Spec.Completions == nil || *got.Spec.Completions != *want.Spec.Completions ||
 		got.Spec.Parallelism == nil || want.Spec.Parallelism == nil || *got.Spec.Parallelism != *want.Spec.Parallelism ||
 		got.Spec.ActiveDeadlineSeconds == nil || want.Spec.ActiveDeadlineSeconds == nil || *got.Spec.ActiveDeadlineSeconds != *want.Spec.ActiveDeadlineSeconds ||
-		!reflect.DeepEqual(got.Spec.Template.Labels, want.Spec.Template.Labels) || !reflect.DeepEqual(got.Spec.Template.Annotations, want.Spec.Template.Annotations) {
+		!matchExecutionJobLabels(want, got) || !reflect.DeepEqual(got.Spec.Template.Annotations, want.Spec.Template.Annotations) {
 		return provider.ErrAttemptConflict
 	}
 	a, b := got.Spec.Template.Spec, want.Spec.Template.Spec
@@ -962,12 +964,38 @@ func matchExecutionJob(want, got *batchv1.Job) error {
 		actual, expected := a.Containers[i], b.Containers[i]
 		if actual.Name != expected.Name || actual.Image != expected.Image || !reflect.DeepEqual(actual.Command, expected.Command) ||
 			!reflect.DeepEqual(actual.Args, expected.Args) || !reflect.DeepEqual(actual.Env, expected.Env) ||
-			!reflect.DeepEqual(actual.SecurityContext, expected.SecurityContext) || !reflect.DeepEqual(actual.Resources, expected.Resources) ||
+			!reflect.DeepEqual(actual.SecurityContext, expected.SecurityContext) || !apiequality.Semantic.DeepEqual(actual.Resources, expected.Resources) ||
 			!reflect.DeepEqual(actual.VolumeMounts, expected.VolumeMounts) {
 			return provider.ErrAttemptConflict
 		}
 	}
 	return nil
+}
+
+func matchExecutionJobLabels(want, got *batchv1.Job) bool {
+	for key, value := range want.Spec.Template.Labels {
+		if actual, ok := got.Spec.Template.Labels[key]; !ok || actual != value {
+			return false
+		}
+	}
+	for key, value := range got.Spec.Template.Labels {
+		if _, ok := want.Spec.Template.Labels[key]; ok {
+			continue
+		}
+		switch key {
+		case batchv1.ControllerUidLabel, "controller-uid":
+			if value != string(got.UID) {
+				return false
+			}
+		case batchv1.JobNameLabel, "job-name":
+			if value != got.Name {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func sameVolumes(actual, expected []corev1.Volume) bool {
@@ -1017,15 +1045,6 @@ func executionJobStatus(job *batchv1.Job) (provider.Status, string) {
 func podOwnedBy(pod corev1.Pod, uid types.UID) bool {
 	for _, owner := range pod.OwnerReferences {
 		if owner.UID == uid && owner.Controller != nil && *owner.Controller {
-			return true
-		}
-	}
-	return false
-}
-
-func containerSucceeded(pod corev1.Pod, name string) bool {
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == name && status.State.Terminated != nil && status.State.Terminated.ExitCode == 0 {
 			return true
 		}
 	}
