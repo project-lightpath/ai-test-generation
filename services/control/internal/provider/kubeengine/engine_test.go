@@ -159,7 +159,7 @@ func TestStopDeletesActiveOwnedJobAndNetworkPolicy(t *testing.T) {
 	}
 }
 
-func TestGenerationProbeDoesNotMountModelCredential(t *testing.T) {
+func TestGenerationProbeMountsCredentialReadOnlyForReadinessValidation(t *testing.T) {
 	engine := newTestEngine(t)
 	engine.config.ModelCredentialSecret = "atg-model-credentials"
 	engine.config.ModelCredentialKey = "credential"
@@ -171,10 +171,24 @@ func TestGenerationProbeDoesNotMountModelCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var foundSecret, foundReadOnlyMount, foundCredentialPath bool
 	for _, volume := range job.Spec.Template.Spec.Volumes {
-		if volume.Name == "model-credential" || volume.Secret != nil && volume.Secret.SecretName == "atg-model-credentials" {
-			t.Fatal("readiness probe mounted model credentials")
+		if volume.Name == "model-credential" && volume.Secret != nil && volume.Secret.SecretName == "atg-model-credentials" && volume.Secret.DefaultMode != nil && *volume.Secret.DefaultMode == 0o440 {
+			foundSecret = true
 		}
+	}
+	for _, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if mount.Name == "model-credential" && mount.MountPath == "/run/atg-secret" && mount.ReadOnly {
+			foundReadOnlyMount = true
+		}
+	}
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "ATG_MODEL_CREDENTIAL_FILE" && env.Value == "/run/atg-secret/credential" {
+			foundCredentialPath = true
+		}
+	}
+	if !foundSecret || !foundReadOnlyMount || !foundCredentialPath {
+		t.Fatalf("readiness credential mount is incomplete: secret=%t readOnly=%t path=%t", foundSecret, foundReadOnlyMount, foundCredentialPath)
 	}
 }
 

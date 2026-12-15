@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/adapters/executioncatalog"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/adapters/kubeauth"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/application"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/evidence"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/execution"
@@ -58,13 +60,16 @@ type productionConfig struct {
 }
 
 type productionRuntime struct {
-	handler      http.Handler
-	controller   *execution.Controller
-	controllerID string
-	pollInterval time.Duration
-	logger       *slog.Logger
-	store        *postgres.Store
-	transport    *http.Transport
+	handler         http.Handler
+	controller      *execution.Controller
+	generation      *application.Service
+	generationAPI   *httpapi.ExecutionAPI
+	generationToken string
+	controllerID    string
+	pollInterval    time.Duration
+	logger          *slog.Logger
+	store           *postgres.Store
+	transport       *http.Transport
 }
 
 func loadProductionConfig(getenv func(string) string) (productionConfig, error) {
@@ -202,6 +207,10 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 	if err != nil {
 		return nil, err
 	}
+	generationConfig, err := loadProductionTestGenerationConfig(getenv)
+	if err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -322,18 +331,52 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 		_, err := kubeClient.Discovery().ServerVersion()
 		return err
 	}
+	generation, generationAPI, generationToken, err := newProductionTestGeneration(ctx, getenv, generationConfig, database, store, connection, kubeClient)
+	if err != nil {
+		return fail(err)
+	}
 	runtime := &productionRuntime{
 		controller: controller, controllerID: config.controllerID, pollInterval: config.pollInterval,
+		generation: generation, generationAPI: generationAPI, generationToken: generationToken,
 		logger: logger, store: database, transport: transport,
 	}
-	runtime.handler = httpapi.NewHandler(httpapi.Dependencies{
-		Postgres: true, ArtifactStore: true, Provider: true, Execution: api,
-		QualityOptional: true, ApplicationReady: ready,
-	})
+	if generation == nil {
+		runtime.handler = httpapi.NewHandler(httpapi.Dependencies{
+			Postgres: true, ArtifactStore: true, Provider: true, Execution: api,
+			QualityOptional: true, ApplicationReady: ready,
+		})
+	} else {
+		if err := generation.Ready(ctx); err != nil {
+			return fail(fmt.Errorf("test-generation application readiness failed: %w", err))
+		}
+		runtime.generation = generation
+		runtime.handler = runtime.generationHandler(api, ready)
+	}
 	return runtime, nil
 }
 
 func (r *productionRuntime) Run(ctx context.Context) error {
+	if r.generation != nil {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		results := make(chan error, 2)
+		go func() { results <- r.runExecutionController(runCtx) }()
+		go func() { results <- r.generation.Run(runCtx) }()
+		first := <-results
+		cancel()
+		<-results
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if first != nil && !errors.Is(first, context.Canceled) {
+			return first
+		}
+		return errors.New("OpenShift lab runtime stopped unexpectedly")
+	}
+	return r.runExecutionController(ctx)
+}
+
+func (r *productionRuntime) runExecutionController(ctx context.Context) error {
 	for ctx.Err() == nil {
 		worked, err := r.controller.ProcessNext(ctx, r.controllerID)
 		if err != nil {
@@ -350,6 +393,49 @@ func (r *productionRuntime) Run(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func (r *productionRuntime) generationHandler(executionAPI *httpapi.ExecutionAPI, ready func(context.Context) error) http.Handler {
+	generationHandler := r.generation.Handler()
+	executionHandler := httpapi.NewHandler(httpapi.Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: executionAPI,
+		QualityOptional: true, ApplicationReady: ready,
+	})
+	generationReady := func(ctx context.Context) error {
+		if !r.generation.Running() {
+			return errors.New("OpenShift lab test-generation controller is not running")
+		}
+		return ready(ctx)
+	}
+	qualityHealth := httpapi.NewHandler(httpapi.Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: r.generationAPI,
+		ExecutionOptional: true, QualityOptional: true, ApplicationReady: generationReady,
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		path := request.URL.Path
+		if path == "/health/live" || path == "/health/ready" || path == "/readiness" {
+			qualityHealth.ServeHTTP(w, request)
+			return
+		}
+		if strings.HasPrefix(path, "/test-generation-runs") || path == "/test-artifacts" || strings.HasPrefix(path, "/artifacts/") {
+			generationHandler.ServeHTTP(w, request)
+			return
+		}
+		if strings.HasPrefix(path, "/execution-pairs") || strings.HasPrefix(path, "/executions/") {
+			if hasBearer(request, r.generationToken) {
+				generationHandler.ServeHTTP(w, request)
+			} else {
+				executionHandler.ServeHTTP(w, request)
+			}
+			return
+		}
+		executionHandler.ServeHTTP(w, request)
+	})
+}
+
+func hasBearer(request *http.Request, token string) bool {
+	values := request.Header.Values("Authorization")
+	return token != "" && len(values) == 1 && subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) == 1
 }
 
 func (r *productionRuntime) Close() error {

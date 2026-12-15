@@ -2,7 +2,7 @@
 
 Status: standalone execution and restart recovery passed on OpenShift with a
 synthetic Spring pair. The deployed profile executes already-approved artifacts;
-it does not expose live generation for new TSSC requests. TSSC is unchanged.
+it does not yet meet the standalone ATG acceptance gate below. TSSC is unchanged.
 
 ## Fresh Demo Observations
 
@@ -88,6 +88,30 @@ ATG client uses the same API without TSSC or Tekton.
 
 ## Implementation Sequence
 
+**Standalone ATG acceptance gate:** Every supported local one-shot scenario
+must work on OpenShift from a fresh request. Run each scenario against both
+deployments with the same verifier and require the same capabilities, review
+behavior, outcomes, and evidence guarantees. Start with `creditcheck` if it
+supports attributed automatic review; otherwise start with another supported
+scenario that does. The first passing scenario is a milestone, not parity.
+
+The run must exercise the real ATG flow: admission, Analyze, Plan, Code,
+configured review, execution, verified test-only patch publication, and retained
+evidence, including quality evaluation wherever the local scenario supports it.
+No fake workers or model responses, injected checkpoints, pre-seeded run state,
+or substitution of pre-generated artifacts for generation. Fixtures and model-free
+checks remain useful during development but do not count as parity evidence.
+Keep the local Podman path working. Backend mechanics may differ; externally
+observable behavior must not. Prove parity without TSSC before switching the
+TSSC consumer.
+
+**Bring your own infrastructure:** ATG must be deployable against existing
+PostgreSQL-compatible and S3-compatible services, with operator-supplied
+configuration and credentials. The one-shot may target an existing ATG deployment
+or deploy ATG against those dependencies; it must not require provisioning the
+dependencies or using a specific vendor. Disposable infrastructure is a validation
+convenience, not a production prerequisite or a parity requirement.
+
 **Replacement seam confirmed:** Replace `ai-generate-tests-unit` in place. Keep
 the existing trigger parameters, workspace split, clone `commit` result,
 `TESTS_ADDED` contract, Maven rerun, and issue-linked PR flow. The replacement
@@ -149,10 +173,10 @@ preserve; it does not gate standalone ATG deployment work.
    reader with a local evidence store; it checks policy creation, not CNI
    enforcement. The Maven checkpoint records the verified evidence reference
    on the completed attempt in PostgreSQL and can recover it from the artifact
-   store without the Job. The checkpoint is not a provisional or final result
-   and does not perform cleanup. The production composition now wires the
+    store without the Job. The checkpoint is not a provisional or final result
+    and does not perform cleanup. The current cluster runtime wires the
    reconciliation loop, staged Jobs provider, PostgreSQL stage/evidence ledgers,
-   S3 artifact storage, approved execution catalog, TokenReview and
+    S3 artifact storage, approved execution catalog, TokenReview and
     SubjectAccessReview, and provisional/final result processing. Model-free and
     disposable-PostgreSQL checks pass. The OpenShift result is recorded below.
    The offline verifier Job launcher uses a deterministic name and checks the
@@ -170,31 +194,32 @@ preserve; it does not gate standalone ATG deployment work.
    recovery from S3 without relaunching. OpenShift preflight on `ocp-edge94`
    confirmed verifier startup under `restricted-v2` and conditional writes over
    TLS against ODF Ceph RGW. A separate disposable-bucket probe confirmed that
-   a worker identity granted only `GetObject` on the fixture input could read
-   it but could not overwrite it or write evidence. The opt-in OpenShift RGW
+    a worker identity granted only `GetObject` on the fixture input could read
+    it but could not overwrite it or write evidence. The opt-in OpenShift RGW
    smoke test combines these checks in a valid verifier Job: it verifies
    admission under `restricted-v2`, receipt retention before Job and Pod removal,
-   and recovery from RGW without relaunching. This validates the verifier with
-   disposable bucket-claim credentials, not production identity or execution.
+    and recovery from RGW without relaunching. This validates the verifier with
+    disposable bucket-claim credentials, not the full lab generation identity
+    or execution flow.
    The smoke test submitted directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 
-   **Standalone packaging (FLPATH-5054):** The Helm release at
+   **Standalone lab packaging (FLPATH-5054):** The Helm chart at
    `deploy/standalone-atg/` installs
    ATG without TSSC or Tekton. Own the controller, Service, namespaced RBAC,
    and service accounts; make the OpenShift Route optional. Reference existing
    PostgreSQL, ODF buckets, separate input and evidence credentials, and TLS
    trust rather than provisioning them by default. The controller creates
-   attempt Jobs at runtime; Helm does not template individual attempts or grant
-   SCC privileges. Rolling upgrades retain the controller while replacing Pods;
-   uninstall does not delete external state. Stop new submissions and drain
-   in-flight tasks before uninstalling because the controller and worker service
-   accounts are release-managed. Demo GitOps may consume a separate release
-   or an existing ATG endpoint.
-2. **Wire ATG generation before switching TSSC.** The production release
-   currently exposes catalog-backed execution pairs, not a generation API for
-   a new checkout. Wire the existing Analyze/Plan/Code lifecycle and verified
-   patch-only publication into a standalone deployment profile for the approved
+    attempt Jobs at runtime; Helm does not template individual attempts or grant
+    SCC privileges. The ATG namespace can be destroyed and recreated without
+    deleting external state. Retain evidence before teardown and stop in-flight
+    tasks before removing the controller. Demo GitOps may consume a separate
+    lab deployment or an existing ATG endpoint.
+2. **Wire ATG generation before switching TSSC.** The current standalone lab
+   deployment exposes catalog-backed execution pairs by default, not a
+   generation API for a new checkout. Wire the existing Analyze/Plan/Code
+   lifecycle and verified patch-only publication into an opt-in lab profile for
+   the approved TSSC repository. Bind the requested commit to a server-approved profile and
    TSSC repository. Bind the requested commit to a server-approved profile and
    prove ATG can acquire that exact source; reject a repository or revision
    mismatch. Do not use the synthetic smoke catalog or fixture review metadata
@@ -232,10 +257,54 @@ Spring checkout and a synthetic same-subject test. Both tasks reached
 `completed` at revision 7 with one attempt each. The controller recovered the
 original Maven Jobs across rollouts, published digest-verified JUnit and final
 result artifacts, and removed the attempt Jobs, PVCs, and NetworkPolicies.
-The release used disposable PostgreSQL and Ceph RGW. Evidence is retained
+The lab deployment used disposable PostgreSQL and Ceph RGW. Evidence is retained
 locally under `results/standalone-spring-smoke-small-20261215/` (Git-ignored).
 This proves execution and recovery of approved artifacts, not live generation,
 canonical quality evaluation, or TSSC consumer behavior.
+
+## OpenShift Lab Demo Path
+
+The first demo must be a fresh real test-generation request, not the synthetic
+execution catalog smoke above. `creditcheck` is first if its configured review
+policy supports attributed automatic review; otherwise use the first supported
+scenario that does. The current supported scenarios and objective/review modes
+are defined by `scripts/deploy_test_atg.py`.
+
+The worker adapter checkpoint `8811f62` preserves the local OCI protocol over
+Kubernetes Jobs: Jobs remain suspended until explicit `start`, cancellation
+deletes the bound active Job, per-worker egress is checked against overlapping
+namespace NetworkPolicies, and generation credentials are mounted only into
+generation worker Pods. The readiness probe validates the mounted file without
+printing it or calling the model. Worker-side collection redacts the mounted
+credential before evidence reaches the controller. The standalone chart now has an
+execution-only default and an opt-in generation configuration. The existing
+test-generation application is composed with separate Kubernetes generation and
+Maven worker adapters, durable PostgreSQL/S3 services, attributed caller,
+admission and review identities, and optional profile-bound quality projection.
+Model-free Go checks, worker-image probe/SDK tests, credential-redaction checks,
+and both chart profiles render locally. This composition has not yet been
+deployed or verified on OpenShift, and the first real generation run has not
+occurred.
+
+The first lab run uses existing PostgreSQL-compatible and S3-compatible
+services. ATG may be redeployed freely; it must not provision or own those
+dependencies. The generation config supplies the scenario profile, policy,
+caller and model Secrets, attributed admission/review identities, digest-pinned
+workers, and separate restricted execution/model egress. Different supported
+scenarios may require replacing the single active profile configuration and
+redeploying the disposable ATG service.
+
+Before a live request, consult the Git-ignored local approval record at
+`.kilo/local-context.md`. Reuse approvals that explicitly cover the configured
+endpoint/model, resource budget, and scope; request one consolidated approval
+only when the requested run falls outside or is not covered by a recorded scope.
+The current local record contains no endpoint/model/budget approval, so
+model-free implementation and validation may continue, but no live generation
+request may be submitted yet. Once approved, use
+`scripts/deploy_test_atg_ocp.py --allow-model-calls --scenario creditcheck`
+against a freshly deployed generation-enabled lab and retain the complete run
+bundle before tearing down ATG. This is a demo gate, not TSSC cutover or full
+scenario-matrix parity.
 
 ## Validation
 

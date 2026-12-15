@@ -161,6 +161,8 @@ func (s *Service) Handler() http.Handler {
 	})
 }
 
+func (s *Service) Running() bool { return s.running.Load() }
+
 func (s *Service) Ready(ctx context.Context) error {
 	if err := s.config.Repository.Ping(ctx); err != nil {
 		return fmt.Errorf("state repository unavailable: %w", err)

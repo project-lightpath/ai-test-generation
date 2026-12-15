@@ -46,7 +46,7 @@ func main() {
 		driverDone := make(chan struct{})
 		go func() { defer close(driverDone); _ = local.service.Run(driverCtx) }()
 		defer func() { cancelDriver(); <-driverDone; local.Close() }()
-	} else if os.Getenv("ATG_MODE") == "production" {
+	} else if os.Getenv("ATG_MODE") == "openshift-lab" || os.Getenv("ATG_MODE") == "production" {
 		startupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		production, productionErr := newProductionRuntime(startupCtx, os.Getenv, logger)
 		cancel()
@@ -98,7 +98,7 @@ func serverConfiguration(mode, configuredAddress string) (http.Handler, string, 
 		}
 		return httpapi.NewHandler(httpapi.Dependencies{}), address, nil
 	}
-	if mode == "production" {
+	if mode == "openshift-lab" || mode == "production" {
 		address := configuredAddress
 		if address == "" {
 			address = ":8080"
@@ -106,7 +106,7 @@ func serverConfiguration(mode, configuredAddress string) (http.Handler, string, 
 		return httpapi.NewHandler(httpapi.Dependencies{}), address, nil
 	}
 	if mode != "offline-simulation" && mode != "local-development" {
-		return nil, "", errors.New("ATG_MODE must be empty, offline-simulation, local-development, or production")
+		return nil, "", errors.New("ATG_MODE must be empty, offline-simulation, local-development, openshift-lab, or production")
 	}
 	address := configuredAddress
 	if address == "" {

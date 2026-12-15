@@ -376,7 +376,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "GIT_CONFIG", "SCM_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "OPENAI_API_KEY"} {
 		env = append(env, corev1.EnvVar{Name: key, Value: ""})
 	}
-	if e.config.ModelCredentialSecret != "" && e.config.WorkerLabel == "generation-v8" && !isProbe(options.command) {
+	if e.config.ModelCredentialSecret != "" && e.config.WorkerLabel == "generation-v8" {
 		volumes = append(volumes, corev1.Volume{Name: "model-credential", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: e.config.ModelCredentialSecret, Items: []corev1.KeyToPath{{Key: e.config.ModelCredentialKey, Path: "credential"}}, DefaultMode: int32ptr(0o440)}}})
 		mounts = append(mounts, corev1.VolumeMount{Name: "model-credential", MountPath: "/run/atg-secret", ReadOnly: true})
 		env = append(env, corev1.EnvVar{Name: "ATG_MODEL_CREDENTIAL_FILE", Value: "/run/atg-secret/credential"})
@@ -409,10 +409,6 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 		return nil, err
 	}
 	return created, nil
-}
-
-func isProbe(command []string) bool {
-	return len(command) == 1 && command[0] == "probe"
 }
 
 func (e *Engine) activateJob(ctx context.Context, logical string) error {

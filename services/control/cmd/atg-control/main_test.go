@@ -40,6 +40,9 @@ func TestOfflineSimulationConfigurationIsLoopbackOnlyAndFailsClosed(t *testing.T
 	if _, address, err := serverConfiguration("production", ""); err != nil || address != ":8080" {
 		t.Fatalf("serverConfiguration production mode = %q, %v", address, err)
 	}
+	if _, address, err := serverConfiguration("openshift-lab", ""); err != nil || address != ":8080" {
+		t.Fatalf("serverConfiguration OpenShift lab mode = %q, %v", address, err)
+	}
 
 	handler, address, err := serverConfiguration("offline-simulation", "")
 	if err != nil {

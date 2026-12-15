@@ -5,11 +5,11 @@ Deployment files compose the ATG service with external environments. They do not
 - `local/`: temporary local development composition.
 - `development-harness/`: development-hosted test-generation integration guidance.
 - `final-demo/`: separately approved final-demo composition for A&P/VPE and ATG.
-- `standalone-atg/`: Helm release for the direct Kubernetes/OpenShift ATG execution API.
+- `standalone-atg/`: disposable Kubernetes/OpenShift lab deployment for direct ATG execution and opt-in test generation.
 
 Use GitOps for shared environments. Keep credentials in approved secret references, not source. Record environment-specific workarounds separately from portable service configuration.
 
-## Standalone ATG
+## Standalone ATG Lab
 
 The `standalone-atg` chart installs the controller Deployment and Service,
 namespace-scoped Job/PVC/NetworkPolicy permissions, TokenReview and
@@ -29,7 +29,7 @@ make -C services/control control-image \
   CONTROL_ARCH=amd64
 ```
 
-Provide a release values file outside source control. It must reference a
+Provide a lab values file outside source control. It must reference a
 PostgreSQL connection Secret (`connection-url` by default, using
 `sslmode=verify-full`), an approved catalog
 ConfigMap (`catalog.json`, pinned by its SHA-256), a pre-provisioned bucket, a
@@ -59,11 +59,21 @@ The install identity needs namespaced controller permissions and cluster-level
 permission to create TokenReview/SubjectAccessReview bindings. The chart creates
 a namespaced `*-execution-client` Role for direct callers but does not bind it
 automatically; create a RoleBinding only for approved API clients. Tokens must
-be minted for `authentication.apiAudience`. Quality evaluation is not wired in
-this production profile and remains unavailable rather than silently succeeding.
+be minted for `authentication.apiAudience`.
 
-After provisioning the external dependencies and reviewing the rendered
-permissions, install or upgrade the release with:
+Test generation is disabled by default. To exercise the full ATG workflow in the
+lab, set `testGeneration.enabled=true` and explicitly set
+`testGeneration.allowModelCalls=true`. Supply a ConfigMap with the pinned worker
+profile and generation policy, Secrets for the ATG caller and model credential,
+attributed caller/requester/reviewer fields, separate digest-pinned generation
+and Maven worker images/service accounts, and restricted egress rules for model
+and execution workers. The model Secret is mounted only into generation Jobs.
+PostgreSQL and S3 remain BYOI dependencies; the chart creates neither. A
+profile-bound quality approval file is optional and enables the same approved
+differential quality projection as the local path.
+
+After the external services and namespace-local configuration are available,
+review the rendered permissions and install the disposable lab deployment with:
 
 ```bash
 helm upgrade --install atg deploy/standalone-atg \
@@ -71,9 +81,8 @@ helm upgrade --install atg deploy/standalone-atg \
   --values /path/to/approved-atg-values.yaml
 ```
 
-For upgrades, keep the external database, bucket, catalog, and credentials
-stable. Before uninstall, stop new submissions and wait for in-flight tasks to
-reach terminal state; uninstall removes the controller and worker service
-accounts but does not delete external state. See
+The lab ATG deployment may be destroyed and recreated. Before teardown, retain
+run IDs, operation/evidence artifacts, and reports; uninstall does not delete the
+external database or bucket. See
 [`services/control/README.md`](../services/control/README.md) for runtime
 configuration and verification details.

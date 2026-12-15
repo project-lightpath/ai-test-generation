@@ -18,6 +18,18 @@ case "${1:-}" in
     test ! -e /var/run/docker.sock
     test ! -e /run/podman/podman.sock
     touch /work/probe
+    if test -n "${ATG_MODEL_CREDENTIAL_FILE:-}"; then
+      python -c '
+import os,stat
+path=os.environ["ATG_MODEL_CREDENTIAL_FILE"]
+fd=os.open(path,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+st=os.fstat(fd)
+assert stat.S_ISREG(st.st_mode) and not st.st_mode & 0o022 and 0<st.st_size<=8192
+with os.fdopen(fd,"rb") as f: raw=f.read(8193)
+key=raw.decode("utf-8").strip()
+assert 0<len(raw)<=8192 and 0<len(key)<=4096 and not any(c in key for c in "\r\n\x00")
+'
+    fi
     exec python -m atg_generation_worker probe ;;
   status)
     if test -f /work/out/exit; then printf 'complete\n'

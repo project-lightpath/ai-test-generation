@@ -37,6 +37,7 @@ artifacts:
 
 catalog:
   configMapName: ""
+  qualityProfileApprovalEnabled: false
   sha256: ""
 
 execution:
@@ -53,6 +54,34 @@ execution:
   pollInterval: 2s
   # Set explicit addresses for source acquisition and the approved artifact endpoint.
   preparationEgressRules: []
+
+testGeneration:
+  enabled: false
+  allowModelCalls: false
+  configMapName: ""
+  bearerSecretName: ""
+  bearerSecretKey: token
+  generationImage: ""
+  generationServiceAccount: ""
+  modelCredentialSecret: ""
+  modelCredentialKey: credential
+  modelEgressRules: []
+  executionImage: ""
+  executionServiceAccount: ""
+  executionEgressRules: []
+  maxAttempts: 2
+  reviewTTL: 1h
+  reviewerID: ""
+  reviewerRole: ""
+  reviewAuthorizationRef: ""
+  reviewGateMode: automatic
+  callerID: ""
+  callerRole: execution-operator
+  callerAuthorizationRef: ""
+  requesterID: ""
+  tenantID: ""
+  admissionAuthorizationRef: ""
+  baseBranch: main
 
 authentication:
   apiAudience: atg-api

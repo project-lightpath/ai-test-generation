@@ -92,7 +92,17 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/linux-amd64/helm" lint deploy/standalone-atg --values tests/component/standalone-atg-ci-values.yaml
           "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml > "$RUNNER_TEMP/atg-rendered.yaml"
+          "$RUNNER_TEMP/linux-amd64/helm" lint deploy/standalone-atg --values tests/component/standalone-atg-generation-ci-values.yaml
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml > "$RUNNER_TEMP/atg-generation-rendered.yaml"
           "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml --set route.enabled=true --show-only templates/route.yaml > /dev/null
+          if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set testGeneration.allowModelCalls=false > /dev/null 2>&1; then
+            echo "chart enabled generation without explicit model-call authorization"
+            exit 1
+          fi
+          if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set-json 'testGeneration.modelEgressRules=[]' > /dev/null 2>&1; then
+            echo "chart accepted empty generation egress"
+            exit 1
+          fi
           if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml --set-json 'execution.preparationEgressRules=[]' > /dev/null 2>&1; then
             echo "chart accepted unrestricted or empty preparation egress"
             exit 1
