@@ -313,7 +313,8 @@ spec:
                 path: profile.json
               - key: policy.json
                 path: policy.json
+              {{- if .Values.testGeneration.qualityProfileApprovalEnabled }}
               - key: profile-approval.json
                 path: profile-approval.json
-                optional: true
+              {{- end }}
         {{- end }}

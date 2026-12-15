@@ -94,6 +94,7 @@ jobs:
           "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml > "$RUNNER_TEMP/atg-rendered.yaml"
           "$RUNNER_TEMP/linux-amd64/helm" lint deploy/standalone-atg --values tests/component/standalone-atg-generation-ci-values.yaml
           "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml > "$RUNNER_TEMP/atg-generation-rendered.yaml"
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set testGeneration.qualityProfileApprovalEnabled=true > "$RUNNER_TEMP/atg-generation-quality-rendered.yaml"
           "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml --set route.enabled=true --show-only templates/route.yaml > /dev/null
           if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set testGeneration.allowModelCalls=false > /dev/null 2>&1; then
             echo "chart enabled generation without explicit model-call authorization"
