@@ -75,6 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           make -C services/control control-image CONTAINER_ENGINE=docker CONTROL_IMAGE=atg-control:ci CONTROL_ARCH=amd64
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' atg-control:ci)" = "linux/amd64"
           test "$(docker image inspect --format '{{.Config.User}}' atg-control:ci)" = "65532:65532"
           set +e
           output="$(docker run --rm --env ATG_MODE=production atg-control:ci 2>&1)"

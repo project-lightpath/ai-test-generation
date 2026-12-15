@@ -59,7 +59,7 @@ control-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(CONTROL_ARCH) $(GO) build -trimpath -o bin/control-image/atg-control ./cmd/atg-control
 
 control-image: control-linux
-	$(CONTAINER_ENGINE) build --file Containerfile --tag $(CONTROL_IMAGE) .
+	$(CONTAINER_ENGINE) build --platform linux/$(CONTROL_ARCH) --file Containerfile --tag $(CONTROL_IMAGE) .
 
 worker-inputs-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(WORKER_INPUTS_ARCH) $(GO) build -trimpath -o bin/worker-inputs-image/atg-worker-inputs ./cmd/atg-worker-inputs
