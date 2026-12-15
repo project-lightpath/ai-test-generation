@@ -22,7 +22,7 @@ type CompletionTaskReader interface {
 }
 
 type MavenEvidenceCheckpointer interface {
-	CheckpointMavenEvidence(context.Context, MavenEvidenceLedger, artifact.Store, provider.SubmitRequest, []byte, []byte, func(context.Context, string) (io.ReadCloser, error)) (artifact.Ref, error)
+	CheckpointMavenEvidence(context.Context, MavenEvidenceLedger, artifact.Store, provider.SubmitRequest, string, []byte, []byte, func(context.Context, string) (io.ReadCloser, error)) (artifact.Ref, error)
 	OpenMavenReport(context.Context, string, string, string, string, string, int64) (io.ReadCloser, error)
 }
 
@@ -37,6 +37,7 @@ type MavenCompletionConfig struct {
 
 type MavenCompletionProcessor struct {
 	client    MavenEvidenceCheckpointer
+	stages    provider.ExecutionStageStore
 	tasks     CompletionTaskReader
 	store     artifact.Store
 	ledger    MavenEvidenceLedger
@@ -45,15 +46,15 @@ type MavenCompletionProcessor struct {
 	config    MavenCompletionConfig
 }
 
-func NewMavenCompletionProcessor(client MavenEvidenceCheckpointer, tasks CompletionTaskReader, store artifact.Store, ledger MavenEvidenceLedger,
+func NewMavenCompletionProcessor(client MavenEvidenceCheckpointer, stages provider.ExecutionStageStore, tasks CompletionTaskReader, store artifact.Store, ledger MavenEvidenceLedger,
 	publisher *evidence.Publisher, cleaner ExecutionCleaner, config MavenCompletionConfig,
 ) (*MavenCompletionProcessor, error) {
-	if client == nil || tasks == nil || store == nil || ledger == nil || publisher == nil || cleaner == nil ||
+	if client == nil || stages == nil || tasks == nil || store == nil || ledger == nil || publisher == nil || cleaner == nil ||
 		!pinnedImage.MatchString(config.ReaderImage) || len(validation.IsDNS1123Subdomain(config.ReaderServiceAccount)) != 0 ||
 		(config.RequiredSCC != "" && len(validation.IsDNS1123Subdomain(config.RequiredSCC)) != 0) {
 		return nil, errors.New("Maven completion requires task, evidence, cleanup, and pinned report-reader dependencies")
 	}
-	return &MavenCompletionProcessor{client: client, tasks: tasks, store: store, ledger: ledger, publisher: publisher, cleaner: cleaner, config: config}, nil
+	return &MavenCompletionProcessor{client: client, stages: stages, tasks: tasks, store: store, ledger: ledger, publisher: publisher, cleaner: cleaner, config: config}, nil
 }
 
 func (p *MavenCompletionProcessor) Process(ctx context.Context, claim execution.Claim, request provider.SubmitRequest, now time.Time) error {
@@ -65,11 +66,18 @@ func (p *MavenCompletionProcessor) Process(ctx context.Context, claim execution.
 	if err != nil {
 		return err
 	}
+	stage, err := p.stages.GetExecutionStage(ctx, request)
+	if err != nil {
+		return err
+	}
+	if stage.ProviderJob != request.KnownJob || stage.State != "completed" || stage.MavenJob.ID == "" {
+		return provider.ErrAttemptConflict
+	}
 	var published evidence.Published
 	if task.ExecutionResult != nil {
-		published, err = p.loadPublished(ctx, claim, request, task)
+		published, err = p.loadPublished(ctx, claim, request, stage.MavenJob.ID, task)
 	} else {
-		published, err = p.publishProvisional(ctx, claim, request, task, now)
+		published, err = p.publishProvisional(ctx, claim, request, stage.MavenJob.ID, task, now)
 	}
 	if err != nil {
 		return err
@@ -82,7 +90,7 @@ func (p *MavenCompletionProcessor) Process(ctx context.Context, claim execution.
 }
 
 func (p *MavenCompletionProcessor) publishProvisional(ctx context.Context, claim execution.Claim, request provider.SubmitRequest,
-	task execution.TaskRecord, now time.Time,
+	mavenJobUID string, task execution.TaskRecord, now time.Time,
 ) (evidence.Published, error) {
 	if task.Status != "collecting" || task.Revision != claim.TaskRevision || claim.StartedAt.IsZero() || now.Before(claim.StartedAt) ||
 		task.ActiveAttemptID != claim.AttemptID {
@@ -111,7 +119,7 @@ func (p *MavenCompletionProcessor) publishProvisional(ctx context.Context, claim
 		return p.client.OpenMavenReport(ctx, p.config.ReaderImage, p.config.ReaderServiceAccount,
 			p.config.RequiredSCC, claimName, profile.TestSelection.Selector, maxReportBytes)
 	}
-	evidenceRef, err := p.client.CheckpointMavenEvidence(ctx, p.ledger, p.store, request, claim.TaskSpec, profileBytes, openReport)
+	evidenceRef, err := p.client.CheckpointMavenEvidence(ctx, p.ledger, p.store, request, mavenJobUID, claim.TaskSpec, profileBytes, openReport)
 	if err != nil {
 		return evidence.Published{}, err
 	}
@@ -123,7 +131,7 @@ func (p *MavenCompletionProcessor) publishProvisional(ctx context.Context, claim
 		return evidence.Published{}, artifact.ErrCorrupt
 	}
 	retained, err := DecodeMavenEvidence(evidenceBytes)
-	if err != nil || retained.AttemptID != claim.AttemptID || retained.JobUID != request.KnownJob.ID ||
+	if err != nil || retained.AttemptID != claim.AttemptID || retained.JobUID != mavenJobUID ||
 		retained.TaskSpecDigest != request.TaskSpecDigest || retained.ProfileDigest != request.ProfileDigest {
 		return evidence.Published{}, provider.ErrAttemptConflict
 	}
@@ -149,7 +157,7 @@ func (p *MavenCompletionProcessor) publishProvisional(ctx context.Context, claim
 		SubjectRole: spec.SubjectRole, Source: spec.Subject.Source.Identity, Subject: spec.Subject.Identity,
 		Profile:     execution.ResultProfile{ProfileID: spec.Profile.ProfileID, ProfileVersion: spec.Profile.ProfileVersion, Digest: request.ProfileDigest},
 		Provider:    execution.Identity{Kind: claim.Provider.Kind, ID: claim.Provider.ID, Version: claim.Provider.Version, Digest: claim.Provider.Digest},
-		ProviderJob: execution.Identity{Kind: "kubernetes-job", ID: request.KnownJob.ID},
+		ProviderJob: execution.Identity{Kind: "kubernetes-job", ID: mavenJobUID},
 		Worker:      profile.WorkerImage, Environment: p.config.Environment,
 		Status: execution.ResultProvisional, ObservedOutcome: execution.ResultCompleted,
 		Phases: []execution.ExecutionPhase{{
@@ -171,7 +179,7 @@ func (p *MavenCompletionProcessor) publishProvisional(ctx context.Context, claim
 }
 
 func (p *MavenCompletionProcessor) loadPublished(ctx context.Context, claim execution.Claim, request provider.SubmitRequest,
-	task execution.TaskRecord,
+	mavenJobUID string, task execution.TaskRecord,
 ) (evidence.Published, error) {
 	if task.Status != "collecting" || task.ExecutionResult == nil || task.ActiveAttemptID != claim.AttemptID {
 		return evidence.Published{}, execution.ErrResultNotReady
@@ -199,7 +207,7 @@ func (p *MavenCompletionProcessor) loadPublished(ctx context.Context, claim exec
 	}
 	if err := result.Validate(); err != nil || result.Status != execution.ResultProvisional || result.ResultID != reference.ArtifactID ||
 		result.TaskID != claim.TaskID || result.AttemptID != claim.AttemptID || result.TaskSpecDigest != claim.TaskSpecDigest ||
-		result.ProviderJob.ID != request.KnownJob.ID || result.ExpectedTaskRevision > claim.TaskRevision ||
+		result.ProviderJob.ID != mavenJobUID || result.ExpectedTaskRevision > claim.TaskRevision ||
 		claim.TaskRevision > result.ExpectedTaskRevision+1 {
 		return evidence.Published{}, execution.ErrResultConflict
 	}

@@ -150,7 +150,7 @@ func (v *Verifier) job(request provider.SubmitRequest) (*batchv1.Job, error) {
 	name := fmt.Sprintf("atg-inputs-%x", sha256.Sum256([]byte(request.SubmissionToken)))[:63]
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{bindingAnnotation: fmt.Sprintf("%x", sha256.Sum256(envelope))}},
-		Spec: batchv1.JobSpec{BackoffLimit: new(int32), ActiveDeadlineSeconds: new(int64(120)),
+		Spec: batchv1.JobSpec{BackoffLimit: new(int32), Completions: new(int32(1)), Parallelism: new(int32(1)), ActiveDeadlineSeconds: new(int64(120)),
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 				RestartPolicy: corev1.RestartPolicyNever, ServiceAccountName: v.config.ServiceAccount,
 				AutomountServiceAccountToken: new(false),

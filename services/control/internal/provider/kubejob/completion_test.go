@@ -57,7 +57,7 @@ func TestMavenCompletionPersistsProvisionalBeforeCleanupAndRecovers(t *testing.T
 		t.Fatal(err)
 	}
 	if err := result.Validate(); err != nil || result.Status != execution.ResultCompleted || result.Cleanup.Status != "succeeded" ||
-		len(result.Tests.ExecutedTestIDs) != 1 || result.Tests.ExecutedTestIDs[0] != "fixture.SmokeTest#works" {
+		result.ProviderJob.ID != fixture.stages.record.MavenJob.ID || len(result.Tests.ExecutedTestIDs) != 1 || result.Tests.ExecutedTestIDs[0] != "fixture.SmokeTest#works" {
 		t.Fatalf("final result = %#v, validation error %v", result, err)
 	}
 }
@@ -84,6 +84,7 @@ type mavenCompletionFixture struct {
 	store        *artifact.FileStore
 	ledger       *mavenLedgerStub
 	checkpointer *completionCheckpointerStub
+	stages       *completionStageStoreStub
 	tasks        *completionTaskReaderStub
 	recorder     *completionResultRecorder
 }
@@ -124,7 +125,7 @@ func newMavenCompletionFixture(t *testing.T, junit string) *mavenCompletionFixtu
 	request.ProfileID, request.ProfileVersion, request.ProfileDigest = spec.Profile.ProfileID, spec.Profile.ProfileVersion, spec.Profile.Artifact.Digest
 	request.TaskSpecArtifact.Digest, request.TaskSpecArtifact.SizeBytes = request.TaskSpecDigest, int64(len(taskBytes))
 	request.ProfileArtifact.Digest, request.ProfileArtifact.SizeBytes = request.ProfileDigest, int64(len(profileBytes))
-	request.KnownJob = provider.JobRef{ID: "maven-job-uid"}
+	request.KnownJob = provider.JobRef{ID: "logical-attempt-1"}
 	store, err := artifact.NewFileStore(t.TempDir(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -139,13 +140,23 @@ func newMavenCompletionFixture(t *testing.T, junit string) *mavenCompletionFixtu
 		TaskSpecDigest: request.TaskSpecDigest, TaskSpec: taskBytes, TaskRevision: 4, StartedAt: now.Add(-time.Minute),
 		Action: execution.ActionCollect, Provider: provider.Identity{Kind: "kubernetes", ID: "test-provider"}, ProviderJob: request.KnownJob,
 	}
+	stages := &completionStageStoreStub{record: provider.ExecutionStageRecord{
+		Version: 1, AttemptID: claim.AttemptID, SubmissionToken: request.SubmissionToken, TaskSpecDigest: claim.TaskSpecDigest,
+		ProviderJob: request.KnownJob, State: "completed", WorkspaceClaim: "inputs-attempt", WorkspaceClaimUID: "workspace-claim-uid",
+		ResultsClaim: "results-attempt", ResultsClaimUID: "results-claim-uid",
+		PreparationJob: provider.JobRef{ID: "preparation-job-uid"}, PreparationPolicy: provider.JobRef{ID: "prep-policy-uid"},
+		MavenJob:    provider.JobRef{ID: "maven-job-uid"},
+		MavenPolicy: provider.JobRef{ID: "maven-policy-uid"},
+		PreparedHandoff: &provider.PreparedHandoff{Status: "workspace_prepared", AttemptID: claim.AttemptID, TaskSpecDigest: claim.TaskSpecDigest,
+			Workspace: "/work/atg-checkout-1", MaterializedDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	}}
 	tasks := &completionTaskReaderStub{task: execution.TaskRecord{
 		TaskID: request.TaskID, RunID: spec.RunID, PairID: spec.PairID, Status: "collecting", Revision: claim.TaskRevision,
 		ActiveAttemptID: claim.AttemptID, Specification: taskBytes, SpecificationDigest: request.TaskSpecDigest,
 	}}
 	return &mavenCompletionFixture{
 		claim: claim, request: request, taskBytes: taskBytes, profileBytes: profileBytes, now: now, store: store,
-		ledger: &mavenLedgerStub{}, checkpointer: &completionCheckpointerStub{junit: []byte(junit)}, tasks: tasks,
+		ledger: &mavenLedgerStub{}, checkpointer: &completionCheckpointerStub{junit: []byte(junit)}, stages: stages, tasks: tasks,
 		recorder: &completionResultRecorder{tasks: tasks},
 	}
 }
@@ -165,7 +176,7 @@ func (f *mavenCompletionFixture) processor(t *testing.T, cleaner *completionClea
 			cleaner.originalBeforeCall()
 		}
 	}
-	processor, err := NewMavenCompletionProcessor(f.checkpointer, f.tasks, f.store, f.ledger, publisher, cleaner,
+	processor, err := NewMavenCompletionProcessor(f.checkpointer, f.stages, f.tasks, f.store, f.ledger, publisher, cleaner,
 		MavenCompletionConfig{
 			ReaderImage: "example.invalid/reader@sha256:" + strings.Repeat("d", 64), ReaderServiceAccount: "reader",
 			Environment: execution.Identity{Kind: "cluster-namespace", ID: "fixture/atg", Digest: "sha256:" + strings.Repeat("e", 64)},
@@ -182,6 +193,22 @@ type completionTaskReaderStub struct {
 
 func (s *completionTaskReaderStub) GetTask(context.Context, string) (execution.TaskRecord, error) {
 	return s.task, nil
+}
+
+type completionStageStoreStub struct {
+	record provider.ExecutionStageRecord
+}
+
+func (s *completionStageStoreStub) GetExecutionStage(context.Context, provider.SubmitRequest) (provider.ExecutionStageRecord, error) {
+	return s.record, nil
+}
+
+func (*completionStageStoreStub) CreateExecutionStage(context.Context, provider.SubmitRequest, provider.ExecutionStageRecord) error {
+	return nil
+}
+
+func (*completionStageStoreStub) UpdateExecutionStage(context.Context, provider.SubmitRequest, int64, provider.ExecutionStageRecord) error {
+	return nil
 }
 
 type completionResultRecorder struct {
@@ -211,10 +238,10 @@ type completionCheckpointerStub struct {
 }
 
 func (s *completionCheckpointerStub) CheckpointMavenEvidence(ctx context.Context, ledger MavenEvidenceLedger, store artifact.Store,
-	request provider.SubmitRequest, taskBytes, profileBytes []byte, open func(context.Context, string) (io.ReadCloser, error),
+	request provider.SubmitRequest, mavenJobUID string, taskBytes, profileBytes []byte, open func(context.Context, string) (io.ReadCloser, error),
 ) (artifact.Ref, error) {
 	s.calls++
-	if ref, err := ledger.MavenEvidence(ctx, request); err != nil || ref != (artifact.Ref{}) {
+	if ref, err := ledger.MavenEvidence(ctx, request, mavenJobUID); err != nil || ref != (artifact.Ref{}) {
 		return ref, err
 	}
 	reader, err := open(ctx, "results")
@@ -227,7 +254,7 @@ func (s *completionCheckpointerStub) CheckpointMavenEvidence(ctx context.Context
 	}
 	s.reportOpens++
 	data, err := json.Marshal(MavenEvidence{
-		Version: 1, Namespace: "fixture", JobUID: request.KnownJob.ID, PodUID: "maven-pod-uid", AttemptID: request.AttemptID,
+		Version: 1, Namespace: "fixture", JobUID: mavenJobUID, PodUID: "maven-pod-uid", AttemptID: request.AttemptID,
 		TaskSpecDigest: request.TaskSpecDigest, ProfileDigest: request.ProfileDigest,
 		Image: "example.invalid/maven@sha256:" + strings.Repeat("c", 64), ResultsClaim: "results",
 		ReportDigest: artifact.Digest(s.junit), JUnit: s.junit,
@@ -239,7 +266,7 @@ func (s *completionCheckpointerStub) CheckpointMavenEvidence(ctx context.Context
 	if err != nil {
 		return artifact.Ref{}, err
 	}
-	if err := ledger.RecordMavenEvidence(ctx, request, ref); err != nil {
+	if err := ledger.RecordMavenEvidence(ctx, request, mavenJobUID, ref); err != nil {
 		return artifact.Ref{}, err
 	}
 	return ref, nil

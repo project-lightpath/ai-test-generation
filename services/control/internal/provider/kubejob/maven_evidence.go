@@ -20,8 +20,8 @@ import (
 )
 
 type MavenEvidenceLedger interface {
-	MavenEvidence(context.Context, provider.SubmitRequest) (artifact.Ref, error)
-	RecordMavenEvidence(context.Context, provider.SubmitRequest, artifact.Ref) error
+	MavenEvidence(context.Context, provider.SubmitRequest, string) (artifact.Ref, error)
+	RecordMavenEvidence(context.Context, provider.SubmitRequest, string, artifact.Ref) error
 }
 
 type MavenEvidence struct {
@@ -43,9 +43,9 @@ type MavenEvidence struct {
 // evidence. It returns a reference only after the attempt ledger records it.
 // It does not authorize deletion or change the attempt's result status.
 func (c *Client) CheckpointMavenEvidence(ctx context.Context, ledger MavenEvidenceLedger, store artifact.Store,
-	request provider.SubmitRequest, taskBytes, profileBytes []byte, openReport func(context.Context, string) (io.ReadCloser, error),
+	request provider.SubmitRequest, mavenJobUID string, taskBytes, profileBytes []byte, openReport func(context.Context, string) (io.ReadCloser, error),
 ) (artifact.Ref, error) {
-	if ledger == nil || store == nil || openReport == nil || request.KnownJob.ID == "" {
+	if ledger == nil || store == nil || openReport == nil || request.KnownJob.ID == "" || mavenJobUID == "" {
 		return artifact.Ref{}, provider.ErrInvalidSubmission
 	}
 	if err := request.ValidateForDispatch(); err != nil {
@@ -54,7 +54,7 @@ func (c *Client) CheckpointMavenEvidence(ctx context.Context, ledger MavenEviden
 	if _, _, err := decodeMavenInputs(request, taskBytes, profileBytes); err != nil {
 		return artifact.Ref{}, err
 	}
-	ref, err := ledger.MavenEvidence(ctx, request)
+	ref, err := ledger.MavenEvidence(ctx, request, mavenJobUID)
 	if err != nil {
 		return artifact.Ref{}, err
 	}
@@ -72,18 +72,20 @@ func (c *Client) CheckpointMavenEvidence(ctx context.Context, ledger MavenEviden
 	if err != nil {
 		return artifact.Ref{}, err
 	}
-	if string(job.UID) != request.KnownJob.ID {
+	if string(job.UID) != mavenJobUID {
 		return artifact.Ref{}, provider.ErrAttemptConflict
 	}
 	pods, err := c.pods.List(ctx, metav1.ListOptions{LabelSelector: labels.Set{batchv1.ControllerUidLabel: request.KnownJob.ID}.String()})
 	if err != nil {
 		return artifact.Ref{}, err
 	}
-	ref, err = RetainMavenEvidence(ctx, store, request, taskBytes, profileBytes, job, pods.Items, openReport)
+	evidenceRequest := request
+	evidenceRequest.KnownJob.ID = mavenJobUID
+	ref, err = RetainMavenEvidence(ctx, store, evidenceRequest, taskBytes, profileBytes, job, pods.Items, openReport)
 	if err != nil {
 		return artifact.Ref{}, err
 	}
-	if err := ledger.RecordMavenEvidence(ctx, request, ref); err != nil {
+	if err := ledger.RecordMavenEvidence(ctx, request, mavenJobUID, ref); err != nil {
 		return artifact.Ref{}, fmt.Errorf("record Maven evidence checkpoint: %w", err)
 	}
 	return ref, nil

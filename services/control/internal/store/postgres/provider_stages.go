@@ -47,7 +47,7 @@ func (s *Store) GetExecutionStage(ctx context.Context, request provider.SubmitRe
 		return provider.ExecutionStageRecord{}, provider.ErrStageConflict
 	}
 	if err := record.ValidateFor(request); err != nil {
-		return provider.ExecutionStageRecord{}, fmt.Errorf("validate durable Kubernetes execution stage: %w", err)
+		return provider.ExecutionStageRecord{}, fmt.Errorf("%w: validate durable Kubernetes execution stage", provider.ErrStageConflict)
 	}
 	return record, nil
 }

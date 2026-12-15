@@ -31,34 +31,73 @@ func TestPostgresMavenEvidenceCheckpoint(t *testing.T) {
 	request := provider.SubmitRequest{TaskID: claim.TaskID, AttemptID: claim.AttemptID, SubmissionToken: claim.SubmissionToken,
 		TaskSpecDigest: task.Digest, TaskSpecArtifact: task, ProfileID: spec.Profile.ProfileID, ProfileVersion: spec.Profile.ProfileVersion,
 		ProfileDigest: profile.Digest, ProfileArtifact: profile, KnownJob: claim.ProviderJob}
+	mavenJobUID := "maven-job-uid"
+	stage := provider.ExecutionStageRecord{
+		Version: 1, AttemptID: claim.AttemptID, SubmissionToken: claim.SubmissionToken, TaskSpecDigest: claim.TaskSpecDigest,
+		ProviderJob: claim.ProviderJob, State: "preparing", WorkspaceClaim: "workspace-evidence", ResultsClaim: "results-evidence",
+	}
+	if err := store.CreateExecutionStage(ctx, request, stage); err != nil {
+		t.Fatal(err)
+	}
+	withPreparation := stage
+	withPreparation.Version++
+	withPreparation.WorkspaceClaimUID, withPreparation.ResultsClaimUID = "workspace-uid", "results-uid"
+	withPreparation.PreparationJob, withPreparation.PreparationPolicy = provider.JobRef{ID: "preparation-uid"}, provider.JobRef{ID: "preparation-policy-uid"}
+	if err := store.UpdateExecutionStage(ctx, request, stage.Version, withPreparation); err != nil {
+		t.Fatal(err)
+	}
+	prepared := withPreparation
+	prepared.Version++
+	prepared.State = "prepared"
+	prepared.PreparedHandoff = &provider.PreparedHandoff{Status: "workspace_prepared", AttemptID: claim.AttemptID,
+		TaskSpecDigest: claim.TaskSpecDigest, Workspace: "/work/atg-checkout-123", MaterializedDigest: spec.Generation.Tests.Digest}
+	if err := store.UpdateExecutionStage(ctx, request, withPreparation.Version, prepared); err != nil {
+		t.Fatal(err)
+	}
+	executing := prepared
+	executing.Version++
+	executing.State = "executing"
+	executing.MavenJob, executing.MavenPolicy = provider.JobRef{ID: mavenJobUID}, provider.JobRef{ID: "maven-policy-uid"}
+	if err := store.UpdateExecutionStage(ctx, request, prepared.Version, executing); err != nil {
+		t.Fatal(err)
+	}
+	completedStage := executing
+	completedStage.Version++
+	completedStage.State = "completed"
+	if err := store.UpdateExecutionStage(ctx, request, executing.Version, completedStage); err != nil {
+		t.Fatal(err)
+	}
 	ref := artifact.Ref{Digest: artifact.Digest([]byte("evidence")), SizeBytes: 8}
-	if err := store.RecordMavenEvidence(ctx, request, ref); !errors.Is(err, execution.ErrResultNotReady) {
+	if err := store.RecordMavenEvidence(ctx, request, mavenJobUID, ref); !errors.Is(err, execution.ErrResultNotReady) {
 		t.Fatalf("checkpoint before completion: %v", err)
 	}
 	completed := testObservation(t, claim, uint64(claim.FencingToken), provider.StatusCompleted, claim.ProviderJob, now)
 	if err := store.RecordObservation(ctx, claim, completed, now, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordMavenEvidence(ctx, request, ref); err != nil {
+	if err := store.RecordMavenEvidence(ctx, request, mavenJobUID, ref); err != nil {
 		t.Fatal(err)
 	}
 	restarted := integrationStore(t)
-	if got, err := restarted.MavenEvidence(ctx, request); err != nil || got != ref {
+	if got, err := restarted.MavenEvidence(ctx, request, mavenJobUID); err != nil || got != ref {
 		t.Fatalf("recovered evidence = %v, %v; want %v", got, err, ref)
 	}
-	if err := restarted.RecordMavenEvidence(ctx, request, ref); err != nil {
+	if err := restarted.RecordMavenEvidence(ctx, request, mavenJobUID, ref); err != nil {
 		t.Fatalf("identical replay: %v", err)
 	}
-	if err := restarted.RecordMavenEvidence(ctx, request, artifact.Ref{Digest: artifact.Digest([]byte("other")), SizeBytes: 5}); !errors.Is(err, execution.ErrResultConflict) {
+	if err := restarted.RecordMavenEvidence(ctx, request, mavenJobUID, artifact.Ref{Digest: artifact.Digest([]byte("other")), SizeBytes: 5}); !errors.Is(err, execution.ErrResultConflict) {
 		t.Fatalf("conflicting replay: %v", err)
 	}
 	wrong := request
 	wrong.KnownJob.ID = "replacement"
-	if got, err := restarted.MavenEvidence(ctx, wrong); !errors.Is(err, provider.ErrAttemptConflict) || got != (artifact.Ref{}) {
+	if got, err := restarted.MavenEvidence(ctx, wrong, mavenJobUID); !errors.Is(err, provider.ErrAttemptConflict) || got != (artifact.Ref{}) {
 		t.Fatalf("replacement lookup = %v, %v", got, err)
 	}
-	if err := restarted.RecordMavenEvidence(ctx, wrong, ref); !errors.Is(err, provider.ErrAttemptConflict) {
+	if err := restarted.RecordMavenEvidence(ctx, wrong, mavenJobUID, ref); !errors.Is(err, provider.ErrAttemptConflict) {
 		t.Fatalf("replacement write: %v", err)
+	}
+	if got, err := restarted.MavenEvidence(ctx, request, "replacement-maven-uid"); !errors.Is(err, provider.ErrAttemptConflict) || got != (artifact.Ref{}) {
+		t.Fatalf("replacement Maven Job lookup = %v, %v", got, err)
 	}
 	current, err := restarted.GetTask(ctx, claim.TaskID)
 	if err != nil || current.ExecutionResult != nil || current.Status != "collecting" {

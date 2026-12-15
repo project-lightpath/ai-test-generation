@@ -74,7 +74,7 @@ func MavenJob(config MavenConfig, request provider.SubmitRequest, taskBytes, pro
 	}
 	job := &batchv1.Job{
 		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"}, ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{bindingAnnotation: mavenDispatchDigest(request)}},
-		Spec: batchv1.JobSpec{BackoffLimit: new(int32), ActiveDeadlineSeconds: new(int64(command.TimeoutSeconds)), Template: corev1.PodTemplateSpec{
+		Spec: batchv1.JobSpec{BackoffLimit: new(int32), Completions: new(int32(1)), Parallelism: new(int32(1)), ActiveDeadlineSeconds: new(int64(command.TimeoutSeconds)), Template: corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{
 				ServiceAccountName: config.ServiceAccount, AutomountServiceAccountToken: new(false), EnableServiceLinks: new(false), RestartPolicy: corev1.RestartPolicyNever,
 				SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: new(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
@@ -94,7 +94,7 @@ func MavenJob(config MavenConfig, request provider.SubmitRequest, taskBytes, pro
 	if config.RequiredSCC != "" {
 		job.Spec.Template.Annotations = map[string]string{requiredSCCAnnotation: config.RequiredSCC}
 	}
-	policy := &networkingv1.NetworkPolicy{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"}, ObjectMeta: metav1.ObjectMeta{Name: name},
+	policy := &networkingv1.NetworkPolicy{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"}, ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{bindingAnnotation: mavenDispatchDigest(request)}},
 		Spec: networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{MatchLabels: labels}, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}}}
 	return job, policy, nil
 }

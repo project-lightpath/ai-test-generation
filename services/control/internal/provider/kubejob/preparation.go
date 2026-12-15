@@ -28,6 +28,7 @@ func PreparationJob(config Config, request provider.SubmitRequest, executionImag
 	}
 	job.Name = "atg-prep-" + strings.TrimPrefix(job.Name, "atg-inputs-")
 	job.TypeMeta.APIVersion, job.TypeMeta.Kind = "batch/v1", "Job"
+	job.Spec.Template.Labels = map[string]string{"atg.lightpath.io/preparation-job": job.Name}
 	job.Spec.ActiveDeadlineSeconds = new(int64(150))
 	pod := &job.Spec.Template.Spec
 	pod.EnableServiceLinks = new(false)

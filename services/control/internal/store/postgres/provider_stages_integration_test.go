@@ -34,7 +34,8 @@ func TestPostgresExecutionProviderStagesAreFencedAndRecoverable(t *testing.T) {
 	}
 	stage := provider.ExecutionStageRecord{
 		AttemptID: claim.AttemptID, SubmissionToken: claim.SubmissionToken, TaskSpecDigest: claim.TaskSpecDigest,
-		ProviderJob: claim.ProviderJob, State: "preparing", WorkspaceClaim: "inputs-attempt", ResultsClaim: "results-attempt",
+		ProviderJob: claim.ProviderJob, State: "preparing", WorkspaceClaim: "inputs-attempt", WorkspaceClaimUID: "workspace-claim-uid",
+		ResultsClaim: "results-attempt", ResultsClaimUID: "results-claim-uid", PreparationPolicy: provider.JobRef{ID: "prep-policy-uid"},
 	}
 	if err := store.CreateExecutionStage(ctx, request, stage); err != nil {
 		t.Fatal(err)
@@ -70,6 +71,7 @@ func TestPostgresExecutionProviderStagesAreFencedAndRecoverable(t *testing.T) {
 	executing.Version++
 	executing.State = "executing"
 	executing.MavenJob = provider.JobRef{ID: "maven-uid"}
+	executing.MavenPolicy = provider.JobRef{ID: "maven-policy-uid"}
 	if err := store.UpdateExecutionStage(ctx, request, prepared.Version, executing); err != nil {
 		t.Fatal(err)
 	}
