@@ -87,6 +87,26 @@ func TestReadinessSucceedsOnlyWhenEveryDependencyIsReady(t *testing.T) {
 	}
 }
 
+func TestReadinessAllowsOptionalExecutionAPIWithoutQualityAdapter(t *testing.T) {
+	response := httptest.NewRecorder()
+	NewHandler(Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: &ExecutionAPI{}, ExecutionOptional: true,
+	}).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("optional execution capability blocked core readiness: status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Status string            `json:"status"`
+		Checks map[string]string `json:"checks"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Status != "ready" || body.Checks["execution_api"] != "" || body.Checks["quality_api"] != "" {
+		t.Fatalf("optional execution checks = %#v", body.Checks)
+	}
+}
+
 func TestReadinessAllowsQualityOnlyExecutionAPIWhenExecutionIsOptional(t *testing.T) {
 	api := readyExecutionAPI()
 	api.Resolver = nil
