@@ -1,7 +1,9 @@
 # FLPATH-5195: ATG on OpenShift and the TSSC unit pipeline
 
-Status: implementation plan. FLPATH-5051 selected Kubernetes Jobs for ATG
-workers; no live ATG Job backend or cluster integration has been validated.
+Status: the staged Kubernetes Jobs backend, production controller composition,
+container image, and standalone Helm release are implemented. Model-free and
+disposable-PostgreSQL lanes pass. Direct production-mode execution on OpenShift
+with retained end-to-end evidence remains the demoability gate; TSSC is unchanged.
 
 ## Fresh Demo Observations
 
@@ -149,8 +151,12 @@ preserve; it does not gate standalone ATG deployment work.
    enforcement. The Maven checkpoint records the verified evidence reference
    on the completed attempt in PostgreSQL and can recover it from the artifact
    store without the Job. The checkpoint is not a provisional or final result
-   and does not perform cleanup. Calling it from the controller's reconciliation
-   loop and combining preparation and execution on OpenShift remain separate gates.
+   and does not perform cleanup. The production composition now wires the
+   reconciliation loop, staged Jobs provider, PostgreSQL stage/evidence ledgers,
+   S3 artifact storage, approved execution catalog, TokenReview and
+   SubjectAccessReview, and provisional/final result processing. Model-free and
+   disposable-PostgreSQL checks pass; production-mode OpenShift execution remains
+   unverified.
    The offline verifier Job launcher uses a deterministic name and checks the
    persisted UID on recovery. Job completion means `awaiting_receipt`, not
    verified input acquisition or successful test execution. The receipt collector
@@ -175,16 +181,19 @@ preserve; it does not gate standalone ATG deployment work.
    Prove this lane by submitting directly to ATG, without TSSC. No host-side
    Podman or TSSC workspace dependency belongs in this deployment.
 
-   **Standalone packaging (FLPATH-5054):** Plan a Helm release that installs
+   **Standalone packaging (FLPATH-5054):** The Helm release at
+   `deploy/standalone-atg/` installs
    ATG without TSSC or Tekton. Own the controller, Service, namespaced RBAC,
    and service accounts; make the OpenShift Route optional. Reference existing
    PostgreSQL, ODF buckets, separate input and evidence credentials, and TLS
    trust rather than provisioning them by default. The controller creates
    attempt Jobs at runtime; Helm does not template individual attempts or grant
-   SCC privileges. Upgrades must preserve in-flight attempts and retained
-   evidence; uninstall must not remove external state. Implement the chart
-   after the execution Job path is wired. Demo GitOps may consume a separate
-   release or an existing ATG endpoint.
+   SCC privileges. Rolling upgrades retain the controller while replacing Pods;
+   uninstall does not delete external state. Stop new submissions and drain
+   in-flight tasks before uninstalling because the controller and worker service
+   accounts are release-managed. Direct production deployment still requires
+   cluster configuration and an end-to-end retained-evidence run. Demo GitOps
+   may consume a separate release or an existing ATG endpoint.
 2. **Replace the legacy unit-generation path.** Map the existing tasks to the
    replacement in the same pipeline. Submit broad unit intent with an
    idempotency key and bind the resolved checkout to an approved ATG profile.

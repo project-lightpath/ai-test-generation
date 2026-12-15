@@ -6,14 +6,13 @@ the demo's existing test-generation pipeline and generation task. The available
 playground does not select Tekton as the production provider or make that
 environment an integration prerequisite.
 
-The immediate goal is a development-only modularity proof against the existing
-demo flow, not the VPE-driven ATG MVP. VPE/VEX context is still in active
-development and is not a prerequisite for this demo. The current development
-integration target is Go control plus replaceable workers. The implemented first
-real slice is standalone local execution, described below; it does not require
-Tekton or the cluster. Eventual Tekton execution stays behind the provider
-boundary and subject to FLPATH-5051 findings. Do not deploy the replacement to
-the live cluster until the new demo is aligned and its environment is confirmed.
+The development harness keeps the local execution lane available without
+Tekton, VPE/VEX, or a cluster. A separately composed production execution API
+and Helm release are also available for standalone Kubernetes/OpenShift
+deployment; production-mode execution is not yet verified end to end on
+OpenShift. Neither lane makes VPE/VEX a prerequisite. Do not replace or mutate
+the live TSSC pipeline until its integration target and environment are aligned
+and approved.
 
 ## Choose a Test Lane
 
@@ -32,10 +31,19 @@ example output.
 | Shared contracts | [Contract checks](../../tests/README.md#local-contract-validation) | Versioned schemas and fixtures, not Go service integration |
 | Go component checks | `env -u ATG_TEST_DATABASE_URL -u ATG_TEST_LOCALWORKER_OCI make -C services/control check race` | Model-free components; database and real OCI tests are not established |
 | PostgreSQL integration | [Disposable database recipe](#postgresql-integration-tests) | Persistence, claims, HTTP decisions, and replay with test adapters; no model calls |
+| Standalone production deployment | [Standalone ATG Helm release](../README.md#standalone-atg) | Production composition and release templates; direct OpenShift execution still needs a retained end-to-end run |
 | Generation-worker SDK tests | [Image and SDK checks](#generation-verification-gates) | Pinned SDK/protocol behavior against mocks, not provider availability |
 | Artifact-input execution | [Standalone execution](#standalone-local-execution) | Supplied tests executed in real workers; no model generation |
 | Live differential execution | [One-shot CreditCheck demo](#standalone-atg-demo-with-admission) or [step-by-step differential workflow](#live-differential-execution) | Fresh Analyze/Plan/Code plus real pinned-source execution and verified reports |
 | Canonical quality decision | [Quality smoke](#benign-differential-quality-smoke) | Six quality checks, persisted decision, and replay over approved evidence |
+
+The standalone production lane uses already approved execution artifacts and
+does not call a model. A successful chart render or readiness probe is not
+end-to-end execution evidence. The demoability gate is a direct ATG API request
+against an approved catalog entry that reaches terminal execution, publishes
+durable report/evidence references, cleans up its Jobs/PVCs, and remains
+recoverable from PostgreSQL and S3 after restart. Keep this separate from the
+live-model differential lane and the deferred TSSC consumer change.
 
 Requirements differ by lane. Go checks use the toolchain declared in
 `services/control/go.mod`; standalone contract checks use a separate virtualenv. Real

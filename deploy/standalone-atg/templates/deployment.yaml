@@ -1,0 +1,208 @@
+{{- $image := required "image.reference must be pinned by digest" .Values.image.reference -}}
+{{- if not (regexMatch ".+@sha256:[a-f0-9]{64}$" $image) -}}
+{{- fail "image.reference must end with @sha256:<64 lowercase hex characters>" -}}
+{{- end -}}
+{{- if eq (len .Values.execution.preparationEgressRules) 0 -}}
+{{- fail "execution.preparationEgressRules must contain explicit restricted destinations" -}}
+{{- end -}}
+{{- range $imageName := list "inputsImage" "preparationImage" "executionImage" "reportReaderImage" -}}
+{{- $workerImage := required (printf "workers.%s is required" $imageName) (index $.Values.workers $imageName) -}}
+{{- if not (regexMatch ".+@sha256:[a-f0-9]{64}$" $workerImage) -}}
+{{- fail (printf "workers.%s must be pinned by digest" $imageName) -}}
+{{- end -}}
+{{- end -}}
+{{- $catalogDigest := required "catalog.sha256 is required" .Values.catalog.sha256 -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $catalogDigest) -}}
+{{- fail "catalog.sha256 must be a lowercase SHA-256 digest" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "standalone-atg.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "standalone-atg.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ include "standalone-atg.controllerServiceAccount" . }}
+      automountServiceAccountToken: true
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: ATG_MODE
+              value: production
+            - name: ATG_LISTEN_ADDR
+              value: {{ .Values.controller.listenAddress | quote }}
+            - name: ATG_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.secretName is required" .Values.database.secretName }}
+                  key: {{ .Values.database.secretKey }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "artifacts.controllerCredentialsSecret is required" .Values.artifacts.controllerCredentialsSecret }}
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.artifacts.controllerCredentialsSecret }}
+                  key: AWS_SECRET_ACCESS_KEY
+            - name: AWS_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.artifacts.controllerCredentialsSecret }}
+                  key: AWS_SESSION_TOKEN
+                  optional: true
+            - name: ATG_S3_ENDPOINT
+              value: {{ required "artifacts.endpoint is required" .Values.artifacts.endpoint | quote }}
+            - name: ATG_S3_BUCKET
+              value: {{ required "artifacts.bucket is required" .Values.artifacts.bucket | quote }}
+            - name: ATG_AWS_REGION
+              value: {{ required "artifacts.region is required" .Values.artifacts.region | quote }}
+            - name: ATG_S3_CA_FILE
+              value: /etc/atg-s3-ca/ca.crt
+            - name: ATG_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ATG_EXECUTION_CATALOG_FILE
+              value: /etc/atg/catalog.json
+            - name: ATG_EXECUTION_CATALOG_SHA256
+              value: {{ $catalogDigest | quote }}
+            - name: ATG_WORKER_INPUTS_IMAGE
+              value: {{ required "workers.inputsImage is required" .Values.workers.inputsImage | quote }}
+            - name: ATG_WORKER_INPUTS_SERVICE_ACCOUNT
+              value: {{ include "standalone-atg.inputsServiceAccount" . | quote }}
+            - name: ATG_WORKER_PREPARATION_IMAGE
+              value: {{ required "workers.preparationImage is required" .Values.workers.preparationImage | quote }}
+            - name: ATG_WORKER_PREPARATION_SERVICE_ACCOUNT
+              value: {{ include "standalone-atg.preparationServiceAccount" . | quote }}
+            - name: ATG_WORKER_EXECUTION_IMAGE
+              value: {{ required "workers.executionImage is required" .Values.workers.executionImage | quote }}
+            - name: ATG_WORKER_EXECUTION_SERVICE_ACCOUNT
+              value: {{ include "standalone-atg.executionServiceAccount" . | quote }}
+            - name: ATG_REPORT_READER_IMAGE
+              value: {{ required "workers.reportReaderImage is required" .Values.workers.reportReaderImage | quote }}
+            - name: ATG_REPORT_READER_SERVICE_ACCOUNT
+              value: {{ include "standalone-atg.reportServiceAccount" . | quote }}
+            - name: ATG_WORKER_S3_CREDENTIALS_SECRET
+              value: {{ required "workers.credentialsSecret is required" .Values.workers.credentialsSecret | quote }}
+            - name: ATG_WORKER_S3_CA_CONFIGMAP
+              value: {{ required "workers.caConfigMap is required" .Values.workers.caConfigMap | quote }}
+            - name: ATG_EXECUTION_STORAGE_CLASS
+              value: {{ required "execution.storageClass is required" .Values.execution.storageClass | quote }}
+            - name: ATG_WORKSPACE_PVC_SIZE
+              value: {{ .Values.execution.workspaceSize | quote }}
+            - name: ATG_RESULTS_PVC_SIZE
+              value: {{ .Values.execution.resultsSize | quote }}
+            - name: ATG_REQUIRED_SCC
+              value: {{ .Values.workers.requiredSCC | quote }}
+            - name: ATG_API_AUDIENCE
+              value: {{ .Values.authentication.apiAudience | quote }}
+            - name: ATG_AUTHORIZATION_REF
+              value: {{ .Values.authentication.authorizationRef | quote }}
+            - name: ATG_PROVIDER_ID
+              value: {{ required "execution.providerID is required" .Values.execution.providerID | quote }}
+            - name: ATG_CONTROLLER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ATG_ENVIRONMENT_KIND
+              value: {{ .Values.execution.environment.kind | quote }}
+            - name: ATG_ENVIRONMENT_ID
+              value: {{ required "execution.environment.id is required" .Values.execution.environment.id | quote }}
+            - name: ATG_ENVIRONMENT_VERSION
+              value: {{ required "execution.environment.version is required" .Values.execution.environment.version | quote }}
+            - name: ATG_ENVIRONMENT_SHA256
+              value: {{ required "execution.environment.sha256 is required" .Values.execution.environment.sha256 | quote }}
+            - name: ATG_PREPARATION_EGRESS_RULES_JSON
+              value: {{ required "execution.preparationEgressRules must define explicit destinations" (toJson .Values.execution.preparationEgressRules) | quote }}
+            - name: ATG_ROLE_GROUPS_JSON
+              value: {{ toJson .Values.authentication.roleGroups | quote }}
+            - name: ATG_EXECUTION_CLAIM_LEASE
+              value: {{ .Values.execution.claimLease | quote }}
+            - name: ATG_EXECUTION_POLL_INTERVAL
+              value: {{ .Values.execution.pollInterval | quote }}
+          volumeMounts:
+            - name: catalog
+              mountPath: /etc/atg
+              readOnly: true
+            {{- with .Values.database.caConfigMap }}
+            - name: database-ca
+              mountPath: /etc/atg-database-ca
+              readOnly: true
+            {{- end }}
+            - name: s3-ca
+              mountPath: /etc/atg-s3-ca
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 8
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.controller.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: catalog
+          configMap:
+            name: {{ required "catalog.configMapName is required" .Values.catalog.configMapName }}
+            items:
+              - key: catalog.json
+                path: catalog.json
+        {{- with .Values.database.caConfigMap }}
+        - name: database-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        - name: s3-ca
+          configMap:
+            name: {{ required "artifacts.caConfigMap is required" .Values.artifacts.caConfigMap }}
+            items:
+              - key: ca.crt
+                path: ca.crt

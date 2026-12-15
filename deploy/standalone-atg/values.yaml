@@ -1,0 +1,78 @@
+replicaCount: 1
+
+image:
+  reference: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+serviceAccount:
+  name: ""
+  annotations: {}
+
+workers:
+  inputsServiceAccount: ""
+  preparationServiceAccount: ""
+  executionServiceAccount: ""
+  reportServiceAccount: ""
+  imagePullSecrets: []
+  credentialsSecret: ""
+  caConfigMap: ""
+  inputsImage: ""
+  preparationImage: ""
+  executionImage: ""
+  reportReaderImage: ""
+  requiredSCC: restricted-v2
+
+database:
+  secretName: ""
+  secretKey: connection-url
+  caConfigMap: ""
+
+artifacts:
+  endpoint: ""
+  bucket: ""
+  region: ""
+  caConfigMap: ""
+  controllerCredentialsSecret: ""
+
+catalog:
+  configMapName: ""
+  sha256: ""
+
+execution:
+  providerID: ""
+  environment:
+    kind: openshift
+    id: ""
+    version: ""
+    sha256: ""
+  storageClass: ""
+  workspaceSize: 4Gi
+  resultsSize: 2Gi
+  claimLease: 5m
+  pollInterval: 2s
+  # Set explicit addresses for source acquisition and the approved artifact endpoint.
+  preparationEgressRules: []
+
+authentication:
+  apiAudience: atg-api
+  authorizationRef: atg-execution-rbac-v1
+  roleGroups: {}
+
+controller:
+  listenAddress: ":8080"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+route:
+  enabled: false
+  host: ""
+  tlsTermination: edge
+
+authorization:
+  createExampleRole: true

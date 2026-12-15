@@ -5,6 +5,8 @@ WORKER_INPUTS_IMAGE ?= localhost/atg-worker-inputs:local
 WORKER_INPUTS_ARCH ?= $(shell $(GO) env GOARCH)
 WORKER_PREPARE_IMAGE ?= localhost/atg-worker-prepare:local
 WORKER_MAVEN_FIXTURE_IMAGE ?= localhost/atg-maven-offline-fixture:local
+CONTROL_IMAGE ?= localhost/atg-control:local
+CONTROL_ARCH ?= $(shell $(GO) env GOARCH)
 GOFILES := $(shell $(GO) list -f '{{.Dir}}/*.go' ./...)
 
 # Use repository fixtures by default when running from a full checkout.
@@ -12,7 +14,7 @@ ifneq ($(wildcard ../../workers/generation/policy-pydantic.example.json),)
 export ATG_TEST_REPOSITORY_ASSETS ?= $(abspath ../..)
 endif
 
-.PHONY: check fmt test test-integration test-s3-integration test-prepare-container test-kind-verifier test-kind-maven test-offline-maven-fixture race vet build package worker-inputs-image worker-prepare-image worker-inputs-linux worker-maven-fixture-image clean
+.PHONY: check fmt test test-integration test-s3-integration test-prepare-container test-kind-verifier test-kind-maven test-offline-maven-fixture race vet build package control-linux control-image worker-inputs-image worker-prepare-image worker-inputs-linux worker-maven-fixture-image clean
 
 check: fmt test vet build package
 
@@ -51,6 +53,13 @@ package: build
 	mkdir -p dist
 	tar -czf dist/atg-control.tar.gz -C bin atg-control
 	tar -czf dist/atg-worker-inputs.tar.gz -C bin atg-worker-inputs
+
+control-linux:
+	mkdir -p bin/control-image
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(CONTROL_ARCH) $(GO) build -trimpath -o bin/control-image/atg-control ./cmd/atg-control
+
+control-image: control-linux
+	$(CONTAINER_ENGINE) build --file Containerfile --tag $(CONTROL_IMAGE) .
 
 worker-inputs-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(WORKER_INPUTS_ARCH) $(GO) build -trimpath -o bin/worker-inputs-image/atg-worker-inputs ./cmd/atg-worker-inputs

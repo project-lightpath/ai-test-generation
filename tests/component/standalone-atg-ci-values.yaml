@@ -1,0 +1,40 @@
+image:
+  reference: quay.io/example/atg-control@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+database:
+  secretName: atg-database
+  caConfigMap: atg-database-ca
+
+artifacts:
+  endpoint: https://s3.example.invalid
+  bucket: atg-artifacts
+  region: us-east-1
+  caConfigMap: atg-s3-ca
+  controllerCredentialsSecret: atg-controller-s3
+
+catalog:
+  configMapName: atg-approved-catalog
+  sha256: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+workers:
+  credentialsSecret: atg-worker-s3
+  caConfigMap: atg-s3-ca
+  inputsImage: quay.io/example/atg-inputs@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+  preparationImage: quay.io/example/atg-prepare@sha256:1212121212121212121212121212121212121212121212121212121212121212
+  executionImage: quay.io/example/atg-maven@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+  reportReaderImage: quay.io/example/atg-reader@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+
+execution:
+  providerID: ci-kubernetes
+  environment:
+    id: ci-cluster
+    version: "1.31"
+    sha256: sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+  storageClass: ci-storage
+  preparationEgressRules:
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/24
+      ports:
+        - protocol: TCP
+          port: 443

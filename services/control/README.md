@@ -8,9 +8,10 @@ make check
 make race
 ```
 
-`make package` creates a local binary archive. OCI image composition is deferred
-until the deployment platform and target architecture are selected; the module
-does not depend on the Docker daemon to build or test.
+`make package` creates local binary archives. `make control-image` cross-builds a
+static Linux controller and packages it as a non-root `scratch` image using the
+repository's digest-pinned certificate layer. Set `CONTROL_ARCH` and
+`CONTAINER_ENGINE` for the target cluster and build engine.
 
 The default executable exposes liveness and fail-closed production execution
 routes. Default-mode readiness remains blocked until its production dependencies
@@ -21,19 +22,24 @@ development FileStore artifacts, and isolated local OCI workers. Local readiness
 does not claim production readiness or live generation.
 
 Run locally with `go run ./cmd/atg-control`. `GET /health/live` reports process
-liveness; `GET /health/ready` reports runtime dependency initialization and returns
-503 while any required dependency is unavailable. The service does not execute
-repository commands in its own process.
+liveness; `GET /health/ready` returns 503 while any required runtime dependency
+is unavailable. `ATG_MODE=production` composes PostgreSQL, S3, the approved
+execution catalog, Kubernetes Jobs, TokenReview/SubjectAccessReview access
+control, and the durable execution reconciler. It requires in-cluster
+credentials and the complete fail-closed configuration described by the
+[standalone Helm release](../../deploy/README.md#standalone-atg). Quality
+evaluation remains optional and unavailable in this execution profile. The
+controller does not execute repository commands in its own process.
 
 The `internal/provider` package defines the normalized provider boundary, and
 `internal/store/postgres` contains the durable ledger/migration implementation.
 The HTTP component defines `POST /execution-pairs`, `GET /execution-pairs/{id}`,
 `GET /executions/{id}`, and revision-checked `POST /execution-pairs/{id}/cancel`.
-Creation accepts run/generation/profile/selection references only; an injected
-resolver must produce matching approved task specifications. Authentication,
-authorization, resolution, and audit are required ports, and unconfigured
-operations return 503. The executable deliberately wires none of these adapters
-until their production implementations are selected. PostgreSQL integration tests
+Creation accepts run/generation/profile/selection references only; the pinned
+catalog resolves them to matching approved task specifications. Kubernetes
+TokenReview authenticates caller tokens and SubjectAccessReview authorizes each
+operation; authorization decisions are durably audited in PostgreSQL.
+PostgreSQL integration tests
 run when `ATG_TEST_DATABASE_URL` is set. Run all database-backed control flows,
 including the HTTP quality decision/persistence/replay path, with
 `ATG_TEST_DATABASE_URL=<disposable PostgreSQL URL> make test-integration`; the
@@ -42,11 +48,10 @@ target fails instead of silently skipping when the variable is unset. The
 includes startup, readiness, CI profile/asset settings, and cleanup. The quality
 flow uses test-only authorization and evidence adapters and seeds terminal task
 records, so it verifies the API and durable decision boundary without claiming a
-production adapter composition. `internal/testkit` contains only
-deterministic development/test substitutes; the production executable does not
-import or select them. Kubernetes Jobs are the selected worker primitive, but
-workload identity, the concrete cluster API client, and runtime wiring remain
-unimplemented. `internal/provider/tekton`
+production quality adapter. `internal/testkit` contains only deterministic
+development/test substitutes; the production executable does not import or
+select them. Kubernetes Jobs are the selected worker primitive.
+`internal/provider/tekton`
 is retained as an offline historical adapter fixture, not the selected backend.
 See [`flpath-5048-runtime.md`](../../docs/architecture/flpath-5048-runtime.md)
 for the selected control boundary and
@@ -72,8 +77,9 @@ reference used by reconciliation. `internal/artifact.S3Store` implements both
 artifact interfaces with a pre-provisioned bucket and an AWS SDK client supplied
 by the caller. The endpoint must enforce conditional `PutObject` (`If-None-Match:
 *`). The adapter checks existing bytes before accepting a repeated publication
-and checks SHA-256 on bounded reads. Endpoint and workload identity configuration
-are not yet wired into the executable.
+and checks SHA-256 on bounded reads. Production loads the AWS credential chain
+with EC2 metadata disabled, supports a separately mounted S3 CA bundle, and
+checks PostgreSQL, the bucket, and the Kubernetes API during readiness.
 `internal/evidence.Publisher` verifies stored evidence bytes, records a provisional
 result before cleanup, then publishes and records a final result only after cleanup
 and termination are known. The PostgreSQL ledger binds both deliveries to their
@@ -130,16 +136,13 @@ The verifier image does not include Maven and is not a substitute for the
 execution worker image.
 
 `kubejob.NewClient` binds Job submission, observation, and Pod receipt lookup
-to an explicit API connection and a single namespace. It needs `create` and
-`get` on Jobs and `list` on Pods there. The optional cleanup path additionally
-needs `delete` on Jobs, and requests foreground deletion by recorded UID only
-after successfully retaining the receipt in a trusted evidence store. The caller
-must retain the dispatch and UID across restarts; a successful cleanup request
-does not itself confirm removal. On OpenShift, set `RequiredSCC` to the approved
-policy name (for example, `restricted-v2`) to pin it on the Job's Pod template.
-This does not grant permission to use the SCC. Leave it empty on plain Kubernetes.
-The client is not wired into the control
-executable. The model-free Kind one-shot is a separate verification gate:
+to an explicit API connection and a single namespace. The production Role grants
+only the Job, Pod/log, PVC, and NetworkPolicy operations used by staged execution.
+Cleanup requests foreground deletion by recorded UID only after evidence is
+durably retained; a successful cleanup request does not itself confirm removal.
+On OpenShift, `restricted-v2` is pinned on worker Pods but the chart does not
+grant SCC privileges. The production chart wires this client; the model-free
+Kind one-shot remains a separate verification gate:
 
 ```bash
 make -C services/control test-kind-verifier

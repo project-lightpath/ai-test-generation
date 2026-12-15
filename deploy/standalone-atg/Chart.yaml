@@ -1,0 +1,6 @@
+apiVersion: v2
+name: standalone-atg
+description: Standalone AI Test Generation controller for Kubernetes and OpenShift
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
