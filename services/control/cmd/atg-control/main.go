@@ -46,6 +46,19 @@ func main() {
 		driverDone := make(chan struct{})
 		go func() { defer close(driverDone); _ = local.service.Run(driverCtx) }()
 		defer func() { cancelDriver(); <-driverDone; local.Close() }()
+	} else if os.Getenv("ATG_MODE") == "production" {
+		startupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		production, productionErr := newProductionRuntime(startupCtx, os.Getenv, logger)
+		cancel()
+		if productionErr != nil {
+			logger.Error("production execution startup failed", "error", productionErr)
+			os.Exit(2)
+		}
+		handler = production.handler
+		driverCtx, cancelDriver := context.WithCancel(ctx)
+		driverDone := make(chan struct{})
+		go func() { defer close(driverDone); _ = production.Run(driverCtx) }()
+		defer func() { cancelDriver(); <-driverDone; _ = production.Close() }()
 	}
 
 	server := &http.Server{
@@ -85,8 +98,15 @@ func serverConfiguration(mode, configuredAddress string) (http.Handler, string, 
 		}
 		return httpapi.NewHandler(httpapi.Dependencies{}), address, nil
 	}
+	if mode == "production" {
+		address := configuredAddress
+		if address == "" {
+			address = ":8080"
+		}
+		return httpapi.NewHandler(httpapi.Dependencies{}), address, nil
+	}
 	if mode != "offline-simulation" && mode != "local-development" {
-		return nil, "", errors.New("ATG_MODE must be empty, offline-simulation, or local-development; production composition is not available")
+		return nil, "", errors.New("ATG_MODE must be empty, offline-simulation, local-development, or production")
 	}
 	address := configuredAddress
 	if address == "" {

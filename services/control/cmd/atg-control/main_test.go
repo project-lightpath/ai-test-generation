@@ -37,8 +37,8 @@ func TestOfflineSimulationConfigurationIsLoopbackOnlyAndFailsClosed(t *testing.T
 			t.Errorf("serverConfiguration accepted non-loopback or invalid address %q", address)
 		}
 	}
-	if _, _, err := serverConfiguration("production", "127.0.0.1:8080"); err == nil {
-		t.Fatal("serverConfiguration accepted an unavailable production mode")
+	if _, address, err := serverConfiguration("production", ""); err != nil || address != ":8080" {
+		t.Fatalf("serverConfiguration production mode = %q, %v", address, err)
 	}
 
 	handler, address, err := serverConfiguration("offline-simulation", "")

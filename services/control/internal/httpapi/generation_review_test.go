@@ -130,7 +130,7 @@ func TestCanonicalAdmissionRetainsReadinessDecisionAcrossReplay(t *testing.T) {
 	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
 	repoReady := false
 	probes := 0
-	handler := NewHandler(Dependencies{Postgres: true, ArtifactStore: true, Provider: true, ExecutionOptional: true,
+	handler := NewHandler(Dependencies{Postgres: true, ArtifactStore: true, Provider: true, ExecutionOptional: true, QualityOptional: true,
 		TestGeneration: f.api, ApplicationReady: func(context.Context) error {
 			probes++
 			if !repoReady {

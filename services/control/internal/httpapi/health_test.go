@@ -90,7 +90,7 @@ func TestReadinessSucceedsOnlyWhenEveryDependencyIsReady(t *testing.T) {
 func TestReadinessAllowsOptionalExecutionAPIWithoutQualityAdapter(t *testing.T) {
 	response := httptest.NewRecorder()
 	NewHandler(Dependencies{
-		Postgres: true, ArtifactStore: true, Provider: true, Execution: &ExecutionAPI{}, ExecutionOptional: true,
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: &ExecutionAPI{}, ExecutionOptional: true, QualityOptional: true,
 	}).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 	if response.Code != http.StatusOK {
 		t.Fatalf("optional execution capability blocked core readiness: status=%d body=%s", response.Code, response.Body.String())
@@ -112,7 +112,7 @@ func TestReadinessAllowsQualityOnlyExecutionAPIWhenExecutionIsOptional(t *testin
 	api.Resolver = nil
 	response := httptest.NewRecorder()
 	NewHandler(Dependencies{
-		Postgres: true, ArtifactStore: true, Provider: true, Execution: api, ExecutionOptional: true,
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: api, ExecutionOptional: true, QualityOptional: true,
 	}).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
 
 	if response.Code != http.StatusOK {
@@ -126,6 +126,29 @@ func TestReadinessAllowsQualityOnlyExecutionAPIWhenExecutionIsOptional(t *testin
 	}
 	if body.Checks["quality_api"] != "ready" {
 		t.Fatalf("quality_api = %q, want ready", body.Checks["quality_api"])
+	}
+}
+
+func TestReadinessRequiresExecutionButAllowsOptionalQuality(t *testing.T) {
+	api := readyExecutionAPI()
+	api.QualityRepository = nil
+	api.QualityResolver = nil
+	api.QualityAnalyzer = nil
+	response := httptest.NewRecorder()
+	NewHandler(Dependencies{
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: api, QualityOptional: true,
+	}).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("optional quality capability blocked execution readiness: status=%d body=%s", response.Code, response.Body.String())
+	}
+	var body struct {
+		Checks map[string]string `json:"checks"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Checks["execution_api"] != "ready" || body.Checks["quality_api"] != "" {
+		t.Fatalf("execution/quality readiness checks = %#v", body.Checks)
 	}
 }
 

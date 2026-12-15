@@ -42,3 +42,10 @@ func New(db *sql.DB) *Store {
 func (s *Store) Close() error {
 	return s.db.Close()
 }
+
+func (s *Store) Ready(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("PostgreSQL store is unavailable")
+	}
+	return s.db.PingContext(ctx)
+}
