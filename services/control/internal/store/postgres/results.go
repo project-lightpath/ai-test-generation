@@ -275,7 +275,8 @@ func lockExecutionResult(ctx context.Context, tx *sql.Tx, result execution.Execu
 	var attempt resultAttempt
 	var providerBytes []byte
 	if err := tx.QueryRowContext(ctx, `
-		SELECT status, attempt_number, task_spec_digest, provider_identity_bytes, COALESCE(provider_job_id, ''), termination_confirmed
+		SELECT status, attempt_number, task_spec_digest, provider_identity_bytes,
+		       COALESCE(maven_evidence_job_uid, provider_job_id, ''), termination_confirmed
 		FROM execution_attempts WHERE attempt_id = $1 AND task_id = $2 FOR UPDATE`, result.AttemptID, result.TaskID).Scan(
 		&attempt.status, &attempt.attemptNumber, &attempt.taskSpecDigest, &providerBytes, &attempt.providerJobID, &attempt.terminationConfirmed,
 	); errors.Is(err, sql.ErrNoRows) {

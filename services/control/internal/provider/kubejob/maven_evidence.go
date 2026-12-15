@@ -75,7 +75,7 @@ func (c *Client) CheckpointMavenEvidence(ctx context.Context, ledger MavenEviden
 	if string(job.UID) != mavenJobUID {
 		return artifact.Ref{}, provider.ErrAttemptConflict
 	}
-	pods, err := c.pods.List(ctx, metav1.ListOptions{LabelSelector: labels.Set{batchv1.ControllerUidLabel: request.KnownJob.ID}.String()})
+	pods, err := c.pods.List(ctx, metav1.ListOptions{LabelSelector: labels.Set{batchv1.ControllerUidLabel: mavenJobUID}.String()})
 	if err != nil {
 		return artifact.Ref{}, err
 	}

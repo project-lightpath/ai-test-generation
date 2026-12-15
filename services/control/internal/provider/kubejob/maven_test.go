@@ -93,13 +93,19 @@ func TestMavenJobAndEvidence(t *testing.T) {
 			Name: "maven", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
 		}}}}
 		t.Run("checkpoint retry and recovery", func(t *testing.T) {
+			request := request
+			request.KnownJob.ID = "logical-attempt-job"
+			mavenJobUID := string(job.UID)
 			files, err := artifact.NewFileStore(t.TempDir(), 4096)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer files.Close()
 			jobs := &fakeJobs{job: job}
-			client := &Client{Verifier: &Verifier{jobs: jobs}, pods: podListFunc(func(metav1.ListOptions) (*corev1.PodList, error) {
+			client := &Client{Verifier: &Verifier{jobs: jobs}, pods: podListFunc(func(options metav1.ListOptions) (*corev1.PodList, error) {
+				if options.LabelSelector != batchv1.ControllerUidLabel+"="+mavenJobUID {
+					t.Fatalf("selector = %q, want the physical Maven Job UID", options.LabelSelector)
+				}
 				return &corev1.PodList{Items: []corev1.Pod{finished}}, nil
 			})}
 			ledger := &mavenLedgerStub{writeErr: errors.New("ledger unavailable")}
@@ -108,17 +114,17 @@ func TestMavenJobAndEvidence(t *testing.T) {
 				reads++
 				return io.NopCloser(strings.NewReader(passing)), nil
 			}
-			if got, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, request.KnownJob.ID, taskBytes, profileBytes, open); !errors.Is(err, ledger.writeErr) || got != (artifact.Ref{}) {
+			if got, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, mavenJobUID, taskBytes, profileBytes, open); !errors.Is(err, ledger.writeErr) || got != (artifact.Ref{}) {
 				t.Fatalf("failed checkpoint returned %v, %v", got, err)
 			}
 			ledger.writeErr = nil
-			retained, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, request.KnownJob.ID, taskBytes, profileBytes, open)
+			retained, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, mavenJobUID, taskBytes, profileBytes, open)
 			if err != nil || retained.Digest == "" || reads != 2 {
 				t.Fatalf("checkpoint retry returned %v, %v (reads=%d)", retained, err, reads)
 			}
 			jobs.job = nil
 			gets := jobs.gets
-			if got, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, request.KnownJob.ID, taskBytes, profileBytes, open); err != nil || got != retained || jobs.gets != gets || reads != 2 || jobs.deletes != 0 {
+			if got, err := client.CheckpointMavenEvidence(t.Context(), ledger, files, request, mavenJobUID, taskBytes, profileBytes, open); err != nil || got != retained || jobs.gets != gets || reads != 2 || jobs.deletes != 0 {
 				t.Fatalf("checkpoint recovery returned %v, %v; gets=%d, reads=%d, deletes=%d", got, err, jobs.gets-gets, reads, jobs.deletes)
 			}
 		})
