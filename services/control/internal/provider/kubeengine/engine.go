@@ -43,6 +43,10 @@ const (
 	workerNetworkLabel      = "atg.lightpath.io/network-scope"
 	logicalNameAnnotation   = "atg.lightpath.io/logical-worker-name"
 	logicalLabelsAnnotation = "atg.lightpath.io/logical-worker-labels"
+	workerPIDsAnnotation    = "atg.lightpath.io/crio-worker-pids-v1"
+	crioUnifiedPIDsWorker   = "io.kubernetes.cri-o.UnifiedCgroup.worker"
+	workerContainerName     = "worker"
+	PIDLimitModeCRIOLab     = "crio-unified-cgroup-v2"
 )
 
 var imageReference = regexp.MustCompile(`^.+@sha256:[a-f0-9]{64}$`)
@@ -61,6 +65,8 @@ type Config struct {
 	ModelCredentialSecret string
 	ModelCredentialKey    string
 	PodPIDsLimit          int
+	PIDLimitMode          string
+	NodeSelector          map[string]string
 	MaxMemory             string
 	MaxCPU                string
 	CPURequest            string
@@ -86,6 +92,17 @@ func New(config Config, executor Executor) (*Engine, error) {
 		config.PodPIDsLimit < 1 || config.PodPIDsLimit > 32768 {
 		return nil, errors.New("Kubernetes worker requires pinned image, namespace, identity and verified pod PID limit")
 	}
+	if config.PIDLimitMode != PIDLimitModeCRIOLab || len(config.NodeSelector) == 0 {
+		return nil, errors.New("Kubernetes worker requires an explicit CRI-O PID enforcer and worker node selector")
+	}
+	if _, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: config.NodeSelector}); err != nil {
+		return nil, errors.New("invalid Kubernetes worker node selector")
+	}
+	nodeSelector := make(map[string]string, len(config.NodeSelector))
+	for key, value := range config.NodeSelector {
+		nodeSelector[key] = value
+	}
+	config.NodeSelector = nodeSelector
 	if config.Client == nil {
 		client, err := kubernetes.NewForConfig(config.RESTConfig)
 		if err != nil {
@@ -249,8 +266,8 @@ func (e *Engine) parseJobArgs(args []string, mode string) (jobOptions, error) {
 			o.network = strings.TrimPrefix(value, "--network=")
 		case strings.HasPrefix(value, "--pids-limit="):
 			n, err := strconv.Atoi(strings.TrimPrefix(value, "--pids-limit="))
-			if err != nil || n < 1 || n > e.config.PodPIDsLimit {
-				return o, errors.New("worker PID request exceeds cluster limit")
+			if err != nil || n != e.config.PodPIDsLimit {
+				return o, errors.New("worker PID limit differs from the configured profile")
 			}
 			o.pids = n
 		case strings.HasPrefix(value, "--memory="):
@@ -367,6 +384,14 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	if options.network == "bridge" && len(e.config.Egress) == 0 {
 		return nil, errors.New("worker egress policy is required")
 	}
+	if options.pids != e.config.PodPIDsLimit {
+		return nil, errors.New("worker PID limit differs from the configured profile")
+	}
+	for _, variable := range options.env {
+		if variable.Name == "ATG_EXPECTED_PIDS_MAX" {
+			return nil, errors.New("worker environment cannot override the enforced PID limit")
+		}
+	}
 	name := resourceName(options.name)
 	workerHash := shortHash(options.name)
 	labels := map[string]string{"app.kubernetes.io/name": "atg-worker", workerKindLabel: safeLabel(e.config.WorkerLabel), workerHashLabel: workerHash}
@@ -400,7 +425,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 		mounts = append(mounts, corev1.VolumeMount{Name: "model-credential", MountPath: "/run/atg-secret", ReadOnly: true})
 		env = append(env, corev1.EnvVar{Name: "ATG_MODEL_CREDENTIAL_FILE", Value: "/run/atg-secret/credential"})
 	}
-	env = append(env, corev1.EnvVar{Name: "ATG_EXPECTED_PIDS_MAX", Value: strconv.Itoa(e.config.PodPIDsLimit)})
+	env = append(env, corev1.EnvVar{Name: "ATG_EXPECTED_PIDS_MAX", Value: strconv.Itoa(options.pids)})
 	backoff := int32(0)
 	parallelism, completions := int32(1), int32(1)
 	completionMode := batchv1.NonIndexedCompletion
@@ -411,13 +436,18 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 		}
 		cpuRequest = *e.cpuRequest
 	}
+	workerAnnotations := map[string]string{
+		"openshift.io/required-scc": e.config.RequiredSCC,
+		workerPIDsAnnotation:        "enabled",
+		crioUnifiedPIDsWorker:       fmt.Sprintf("pids.max=%d", options.pids),
+	}
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations}, Spec: batchv1.JobSpec{
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &deadline, Parallelism: &parallelism, Completions: &completions,
 		CompletionMode: &completionMode, Suspend: boolptr(true),
-		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: map[string]string{"openshift.io/required-scc": e.config.RequiredSCC}}, Spec: corev1.PodSpec{
+		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: workerAnnotations}, Spec: corev1.PodSpec{
 			ServiceAccountName: e.config.ServiceAccount, AutomountServiceAccountToken: boolptr(false), RestartPolicy: corev1.RestartPolicyNever, TerminationGracePeriodSeconds: int64ptr(10),
-			ImagePullSecrets: e.config.ImagePullSecrets, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: boolptr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Volumes: volumes,
-			Containers: []corev1.Container{{Name: "worker", Image: e.config.Image, ImagePullPolicy: corev1.PullAlways, Args: options.command, Env: env, VolumeMounts: mounts,
+			ImagePullSecrets: e.config.ImagePullSecrets, NodeSelector: e.config.NodeSelector, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: boolptr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Volumes: volumes,
+			Containers: []corev1.Container{{Name: workerContainerName, Image: e.config.Image, ImagePullPolicy: corev1.PullAlways, Args: options.command, Env: env, VolumeMounts: mounts,
 				SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: boolptr(false), ReadOnlyRootFilesystem: boolptr(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
 				Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: cpuRequest, corev1.ResourceMemory: options.memory}, Limits: corev1.ResourceList{corev1.ResourceCPU: options.cpu, corev1.ResourceMemory: options.memory}},
 			}},
@@ -426,7 +456,11 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	created, err := e.client.BatchV1().Jobs(e.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		got, getErr := e.client.BatchV1().Jobs(e.config.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if getErr != nil || got.Annotations[logicalNameAnnotation] != options.name || got.Spec.Template.Spec.Containers[0].Image != e.config.Image {
+		if getErr != nil || got.Annotations[logicalNameAnnotation] != options.name || len(got.Spec.Template.Spec.Containers) != 1 ||
+			got.Spec.Template.Spec.Containers[0].Image != e.config.Image ||
+			!apiequality.Semantic.DeepEqual(got.Spec.Template.Spec.NodeSelector, e.config.NodeSelector) ||
+			got.Spec.Template.Annotations[workerPIDsAnnotation] != "enabled" ||
+			got.Spec.Template.Annotations[crioUnifiedPIDsWorker] != fmt.Sprintf("pids.max=%d", options.pids) {
 			return nil, errors.New("existing worker Job identity conflicts")
 		}
 		return got, nil

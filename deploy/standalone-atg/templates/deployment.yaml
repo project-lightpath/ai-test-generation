@@ -24,6 +24,12 @@
 {{- if or (eq (len .Values.testGeneration.modelEgressRules) 0) (eq (len .Values.testGeneration.executionEgressRules) 0) -}}
 {{- fail "testGeneration model and execution egress rules must be explicit" -}}
 {{- end -}}
+{{- if ne .Values.testGeneration.pidLimitMode "crio-unified-cgroup-v2" -}}
+{{- fail "testGeneration requires the explicit crio-unified-cgroup-v2 PID enforcer" -}}
+{{- end -}}
+{{- if or (eq (len .Values.testGeneration.workerNodeSelector) 0) (lt (int .Values.testGeneration.executionPIDsLimit) 1) (gt (int .Values.testGeneration.executionPIDsLimit) 32768) (lt (int .Values.testGeneration.generationPIDsLimit) 1) (gt (int .Values.testGeneration.generationPIDsLimit) 32768) -}}
+{{- fail "testGeneration requires a worker node selector and bounded execution/generation PID limits" -}}
+{{- end -}}
 {{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.generationServiceAccount)) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.executionServiceAccount)) -}}
 {{- fail "testGeneration worker service accounts must be DNS labels" -}}
 {{- end -}}
@@ -222,6 +228,14 @@ spec:
               value: {{ toJson .Values.testGeneration.executionEgressRules | quote }}
             - name: ATG_TESTGEN_GENERATION_CPU_REQUEST
               value: {{ .Values.testGeneration.generationCPURequest | quote }}
+            - name: ATG_TESTGEN_PID_LIMIT_MODE
+              value: {{ .Values.testGeneration.pidLimitMode | quote }}
+            - name: ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON
+              value: {{ toJson .Values.testGeneration.workerNodeSelector | quote }}
+            - name: ATG_TESTGEN_EXECUTION_PIDS_LIMIT
+              value: {{ .Values.testGeneration.executionPIDsLimit | quote }}
+            - name: ATG_TESTGEN_GENERATION_PIDS_LIMIT
+              value: {{ .Values.testGeneration.generationPIDsLimit | quote }}
             - name: ATG_TESTGEN_MAX_ATTEMPTS
               value: {{ .Values.testGeneration.maxAttempts | quote }}
             - name: ATG_TESTGEN_REVIEW_TTL

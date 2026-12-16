@@ -1,0 +1,63 @@
+{{- if and .Values.testGeneration.enabled (eq .Values.testGeneration.pidLimitMode "crio-unified-cgroup-v2") }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}-worker-pids
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  validations:
+    - expression: >-
+        !has(object.metadata.annotations) ||
+        object.metadata.annotations.all(k, v,
+          !(k == "atg.lightpath.io/crio-worker-pids-v1" ||
+            k.startsWith("io.kubernetes.cri-o.UnifiedCgroup") ||
+            k.startsWith("unified-cgroup.crio.io") ||
+            k == "io.kubernetes.cri-o.cgroup2-mount-hierarchy-rw") ||
+          (namespaceObject.metadata.name == {{ .Release.Namespace | quote }} &&
+           size(object.spec.containers) == 1 &&
+           object.spec.containers[0].name == "worker" &&
+           (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) &&
+           object.spec.nodeSelector == {{ toJson .Values.testGeneration.workerNodeSelector }} &&
+           ((object.spec.serviceAccountName == {{ .Values.testGeneration.executionServiceAccount | quote }} &&
+             ((k == "atg.lightpath.io/crio-worker-pids-v1" && v == "enabled") ||
+              (k == "io.kubernetes.cri-o.UnifiedCgroup.worker" && v == {{ printf "pids.max=%d" (int .Values.testGeneration.executionPIDsLimit) | quote }}))) ||
+            (object.spec.serviceAccountName == {{ .Values.testGeneration.generationServiceAccount | quote }} &&
+             ((k == "atg.lightpath.io/crio-worker-pids-v1" && v == "enabled") ||
+              (k == "io.kubernetes.cri-o.UnifiedCgroup.worker" && v == {{ printf "pids.max=%d" (int .Values.testGeneration.generationPIDsLimit) | quote }})))))
+        )
+      message: Only the configured ATG workers may set their exact CRI-O PID limit.
+    - expression: >-
+        (object.spec.serviceAccountName != {{ .Values.testGeneration.executionServiceAccount | quote }} &&
+         object.spec.serviceAccountName != {{ .Values.testGeneration.generationServiceAccount | quote }}) ||
+        (namespaceObject.metadata.name == {{ .Release.Namespace | quote }} &&
+         has(object.metadata.annotations) &&
+         object.metadata.annotations["atg.lightpath.io/crio-worker-pids-v1"] == "enabled" &&
+         object.spec.containers.size() == 1 &&
+         object.spec.containers[0].name == "worker" &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.size() == 0) &&
+         object.spec.nodeSelector == {{ toJson .Values.testGeneration.workerNodeSelector }} &&
+         ((object.spec.serviceAccountName == {{ .Values.testGeneration.executionServiceAccount | quote }} &&
+           object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup.worker"] == {{ printf "pids.max=%d" (int .Values.testGeneration.executionPIDsLimit) | quote }}) ||
+          (object.spec.serviceAccountName == {{ .Values.testGeneration.generationServiceAccount | quote }} &&
+           object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup.worker"] == {{ printf "pids.max=%d" (int .Values.testGeneration.generationPIDsLimit) | quote }})))
+      message: ATG worker Pods require the configured per-profile CRI-O PID limit.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}-worker-pids
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ include "standalone-atg.fullname" . }}-worker-pids
+  validationActions: [Deny]
+{{- end }}

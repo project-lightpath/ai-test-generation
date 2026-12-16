@@ -7,6 +7,7 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/agentworker"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/localworker"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider/kubeengine"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
 )
 
@@ -38,6 +39,10 @@ func generationConfigValues() map[string]string {
 		"ATG_TESTGEN_MODEL_EGRESS_RULES_JSON":       `[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"openshift-dns"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]},{"to":[{"ipBlock":{"cidr":"203.0.113.0/24"}}],"ports":[{"protocol":"TCP","port":443}]}]`,
 		"ATG_TESTGEN_EXECUTION_CPU_REQUEST":         "500m",
 		"ATG_TESTGEN_GENERATION_CPU_REQUEST":        "250m",
+		"ATG_TESTGEN_PID_LIMIT_MODE":                kubeengine.PIDLimitModeCRIOLab,
+		"ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON":     `{"node-role.kubernetes.io/atg-worker":""}`,
+		"ATG_TESTGEN_EXECUTION_PIDS_LIMIT":          "256",
+		"ATG_TESTGEN_GENERATION_PIDS_LIMIT":         "128",
 	}
 }
 
@@ -58,7 +63,7 @@ func TestLoadProductionTestGenerationConfigRequiresBoundedProfileAndEgress(t *te
 	if err != nil {
 		t.Fatalf("load valid test-generation configuration: %v", err)
 	}
-	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 2 || len(config.executionEgress) != 2 || config.executionCPURequest != "500m" || config.generationCPURequest != "250m" {
+	if !config.enabled || config.reviewGateMode != "automatic" || config.maxAttempts != 2 || len(config.generationEgress) != 2 || len(config.executionEgress) != 2 || config.executionCPURequest != "500m" || config.generationCPURequest != "250m" || config.pidLimitMode != kubeengine.PIDLimitModeCRIOLab || config.workerNodeSelector["node-role.kubernetes.io/atg-worker"] != "" || config.executionPIDsLimit != 256 || config.generationPIDsLimit != 128 {
 		t.Fatalf("test-generation configuration not resolved: %#v", config)
 	}
 	delete(values, "ATG_TESTGEN_QUALITY_PROFILE_APPROVAL_FILE")
@@ -74,6 +79,21 @@ func TestLoadProductionTestGenerationConfigRequiresBoundedProfileAndEgress(t *te
 	values["ATG_TESTGEN_REVIEW_GATE_MODE"] = "implicit"
 	if _, err := loadProductionTestGenerationConfig(func(key string) string { return values[key] }); err == nil {
 		t.Fatal("unsupported review mode was accepted")
+	}
+	values = generationConfigValues()
+	delete(values, "ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON")
+	if _, err := loadProductionTestGenerationConfig(func(key string) string { return values[key] }); err == nil {
+		t.Fatal("worker configuration without an enforced-node selector was accepted")
+	}
+	values = generationConfigValues()
+	values["ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON"] = `[]`
+	if _, err := loadProductionTestGenerationConfig(func(key string) string { return values[key] }); err == nil {
+		t.Fatal("non-map worker node selector was accepted")
+	}
+	values = generationConfigValues()
+	values["ATG_TESTGEN_GENERATION_PIDS_LIMIT"] = "0"
+	if _, err := loadProductionTestGenerationConfig(func(key string) string { return values[key] }); err == nil {
+		t.Fatal("unbounded generation PID limit was accepted")
 	}
 }
 
@@ -94,6 +114,16 @@ func TestFirstCreditCheckProfileSupportsProductionGenerationContract(t *testing.
 	mode, err := generationContextMode(profile, policy)
 	if err != nil || mode != testgenflow.ContextModeProfileDiscovery {
 		t.Fatalf("creditcheck generation context mode = %q, %v", mode, err)
+	}
+	config, err := loadProductionTestGenerationConfig(func(key string) string { return generationConfigValues()[key] })
+	if err != nil {
+		t.Fatalf("load generation config for profile consistency check: %v", err)
+	}
+	config.profileFile = filepath.Join(root, "workers/java17-maven/profile-quality-credit-check-online.json")
+	config.policyFile = filepath.Join(root, "workers/generation/policy-pydantic.example.json")
+	config.executionPIDsLimit--
+	if _, _, _, err := newProductionTestGeneration(t.Context(), func(string) string { return "" }, config, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched profile PID limit error = %v", err)
 	}
 
 	singleRevision, err := localworker.LoadProfile(filepath.Join(root, "workers/java17-maven/profile-unit-online.json"))

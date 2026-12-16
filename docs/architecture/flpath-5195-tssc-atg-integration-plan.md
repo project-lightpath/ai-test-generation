@@ -306,18 +306,30 @@ probes require `pids.max` of 256 and 128 respectively, while the OpenShift
 container reports `max`. The Job builder cannot set this through the standard
 Pod API, and the worker namespace has no custom `KubeletConfig` or
 `ContainerRuntimeConfig`. Kubernetes' kubelet PID limit is node-configured and
-Pod-wide, so it cannot provide the two distinct profile limits. A test of
-CRI-O's per-container `UnifiedCgroup` annotation was ignored by the current
-runtime. The shell probes now include the expected and observed PID limits in
-their failure output. The diagnostic deployment was scaled to zero to stop the
-startup retry loop; the live verifier did not submit a scenario request.
+Pod-wide, so it cannot provide the two distinct profile limits. The earlier
+CRI-O annotation experiment was not a valid support check: it used JSON instead
+of CRI-O's `key=value` syntax and omitted the workload activation annotation.
+CRI-O 1.33.8 supports per-container `pids.max` through an experimental,
+allowlisted workload annotation. The committed lab path now makes that choice
+explicit in kubeengine, derives the annotation and probe expectation from the
+exact profile limit, pins Jobs to the configured worker pool, and renders a
+cluster-wide admission policy that permits only the two configured worker
+service accounts, exact limits, container name, namespace, and node selector.
 
-The OpenShift demo remains gated on trusted per-container PID enforcement being
-enabled and verified for the worker Jobs (for example, by cluster-admin
-configuration of a CRI-O workload annotation for cgroup-v2 `pids.max`). Do not
-relax either profile limit or claim parity without that enforcement. Failed
-Helm attempts were atomically rolled back; the approved fresh `creditcheck` run
-has not been submitted.
+`deploy/standalone-atg/openshift-lab/worker-pids.yaml` defines a custom pool that
+inherits worker MachineConfigs and installs the CRI-O workload drop-in. The
+planned pool targets only worker 1; worker 0 (NooBaa primary) and worker 2
+(stateful lab and platform services) remain in the default pool. The
+server-side drain dry-run for worker 1 passed, and the custom pool caps updates
+at one node. The manifest and admission policy passed OpenShift server-side
+dry-run, but have not been applied. The diagnostic deployment remains scaled to
+zero, and no scenario request was submitted.
+
+This CRI-O mechanism is an experimental OpenShift-lab adapter, not a claim that
+Kubernetes provides a portable per-container PID resource. Do not weaken either
+profile limit. After the scoped worker pool is configured, verify visible
+`pids.max` values of exactly 256 and 128 before submitting the approved fresh
+`creditcheck` run. Failed Helm attempts were atomically rolled back.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those

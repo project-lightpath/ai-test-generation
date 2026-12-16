@@ -69,6 +69,10 @@ testGeneration:
   modelEgressRules: []
   executionImage: ""
   executionServiceAccount: ""
+  pidLimitMode: ""
+  workerNodeSelector: {}
+  executionPIDsLimit: 0
+  generationPIDsLimit: 128
   executionCPURequest: 500m
   executionEgressRules: []
   generationCPURequest: 250m

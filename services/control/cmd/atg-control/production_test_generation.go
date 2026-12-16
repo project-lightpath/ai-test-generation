@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -55,6 +56,10 @@ type productionTestGenerationConfig struct {
 	executionEgress      []networkingv1.NetworkPolicyEgressRule
 	executionCPURequest  string
 	generationCPURequest string
+	pidLimitMode         string
+	workerNodeSelector   map[string]string
+	executionPIDsLimit   int
+	generationPIDsLimit  int
 }
 
 func loadProductionTestGenerationConfig(getenv func(string) string) (productionTestGenerationConfig, error) {
@@ -80,20 +85,35 @@ func loadProductionTestGenerationConfig(getenv func(string) string) (productionT
 	config.executionService = getenv("ATG_TESTGEN_EXECUTION_SERVICE_ACCOUNT")
 	config.executionCPURequest = getenv("ATG_TESTGEN_EXECUTION_CPU_REQUEST")
 	config.generationCPURequest = getenv("ATG_TESTGEN_GENERATION_CPU_REQUEST")
+	config.pidLimitMode = getenv("ATG_TESTGEN_PID_LIMIT_MODE")
+	var err error
+	if raw := getenv("ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &config.workerNodeSelector); err != nil {
+			return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_WORKER_NODE_SELECTOR_JSON must be a JSON label map")
+		}
+	}
 	if config.executionCPURequest == "" {
 		config.executionCPURequest = "500m"
 	}
 	if config.generationCPURequest == "" {
 		config.generationCPURequest = "250m"
 	}
+	config.executionPIDsLimit, err = strconv.Atoi(getenv("ATG_TESTGEN_EXECUTION_PIDS_LIMIT"))
+	if err != nil || config.executionPIDsLimit < 1 || config.executionPIDsLimit > 32768 {
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_EXECUTION_PIDS_LIMIT must be a bounded positive integer")
+	}
+	config.generationPIDsLimit, err = strconv.Atoi(getenv("ATG_TESTGEN_GENERATION_PIDS_LIMIT"))
+	if err != nil || config.generationPIDsLimit < 1 || config.generationPIDsLimit > 32768 {
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_GENERATION_PIDS_LIMIT must be a bounded positive integer")
+	}
 	if config.profileFile == "" || config.policyFile == "" ||
 		len(config.bearerToken) < 24 || strings.ContainsAny(config.bearerToken, "\x00\r\n") ||
 		!kubernetesName.MatchString(config.generationService) || !kubernetesName.MatchString(config.executionService) ||
 		!credentialKey.MatchString(config.generationKey) || !kubernetesName.MatchString(config.generationCredential) ||
+		config.pidLimitMode != kubeengine.PIDLimitModeCRIOLab || len(config.workerNodeSelector) == 0 ||
 		!productionImage.MatchString(config.generationImage) || !productionImage.MatchString(config.executionImage) {
-		return productionTestGenerationConfig{}, errors.New("test-generation worker, profile, policy, credential, or caller configuration is incomplete")
+		return productionTestGenerationConfig{}, errors.New("test-generation worker, profile, policy, credential, caller, or PID enforcement configuration is incomplete")
 	}
-	var err error
 	config.maxAttempts = 2
 	if raw := getenv("ATG_TESTGEN_MAX_ATTEMPTS"); raw != "" {
 		config.maxAttempts, err = strconv.Atoi(raw)
@@ -144,6 +164,9 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	if err != nil || profile.GenerationAdapter != localworker.JavaJUnitGenerationAdapter {
 		return nil, nil, "", errors.New("test-generation profile is invalid or lacks the Java/JUnit contract")
 	}
+	if profile.Sandbox.PIDs != config.executionPIDsLimit {
+		return nil, nil, "", errors.New("test-generation execution PID limit does not match the loaded profile")
+	}
 	policy, err := agentworker.LoadPolicy(config.policyFile)
 	if err != nil {
 		return nil, nil, "", errors.New("test-generation policy is invalid")
@@ -157,6 +180,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.executionService,
 		Image: config.executionImage, WorkerLabel: profile.WorkerRecipe, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.executionEgress, PodPIDsLimit: profile.Sandbox.PIDs,
+		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
 		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
 		MaxWork: fmt.Sprintf("%dMi", profile.Sandbox.WorkspaceMiB), MaxTemp: fmt.Sprintf("%dMi", profile.Sandbox.TemporaryMiB),
 	}, nil)
@@ -176,7 +200,8 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.generationService,
 		Image: config.generationImage, WorkerLabel: "generation-v8", RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.generationEgress, ModelCredentialSecret: config.generationCredential, ModelCredentialKey: config.generationKey,
-		PodPIDsLimit: 128, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",
+		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
+		PodPIDsLimit: config.generationPIDsLimit, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes generation worker: %w", err)

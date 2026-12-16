@@ -50,6 +50,11 @@ testGeneration:
   modelCredentialSecret: atg-model-credential
   executionImage: quay.io/example/atg-maven@sha256:2222222222222222222222222222222222222222222222222222222222222222
   executionServiceAccount: atg-maven-worker
+  pidLimitMode: crio-unified-cgroup-v2
+  workerNodeSelector:
+    node-role.kubernetes.io/atg-worker: ""
+  executionPIDsLimit: 256
+  generationPIDsLimit: 128
   executionCPURequest: 500m
   generationCPURequest: 250m
   modelEgressRules:

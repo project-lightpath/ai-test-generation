@@ -30,7 +30,8 @@ func newTestEngine(t *testing.T, policies ...*networkingv1.NetworkPolicy) *Engin
 	engine, err := New(Config{
 		RESTConfig: &rest.Config{}, Client: client, Namespace: "workers", ServiceAccount: "worker",
 		Image: "registry.example/worker@sha256:" + strings.Repeat("a", 64), WorkerLabel: "generation-v8",
-		RequiredSCC: "restricted-v2", PodPIDsLimit: 128,
+		RequiredSCC: "restricted-v2", PodPIDsLimit: 128, PIDLimitMode: PIDLimitModeCRIOLab,
+		NodeSelector: map[string]string{"node-role.kubernetes.io/atg-worker": ""},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +42,23 @@ func newTestEngine(t *testing.T, policies ...*networkingv1.NetworkPolicy) *Engin
 func TestNewAcceptsGenerationPIDProfile(t *testing.T) {
 	if got := newTestEngine(t); got.config.PodPIDsLimit != 128 {
 		t.Fatalf("configured PID limit = %d, want 128", got.config.PodPIDsLimit)
+	}
+}
+
+func TestNewRequiresExplicitCRIOLimitAndNodeSelector(t *testing.T) {
+	base := newTestEngine(t)
+	for name, mutate := range map[string]func(*Config){
+		"missing enforcement":   func(config *Config) { config.PIDLimitMode = "" },
+		"missing node selector": func(config *Config) { config.NodeSelector = nil },
+		"invalid node selector": func(config *Config) { config.NodeSelector = map[string]string{"bad label key!": "atg"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := base.config
+			mutate(&config)
+			if _, err := New(config, nil); err == nil {
+				t.Fatal("unsupported PID enforcement configuration was accepted")
+			}
+		})
 	}
 }
 
@@ -72,6 +90,7 @@ func TestParseJobArgumentsRejectsProfileEscapes(t *testing.T) {
 	e := newTestEngine(t)
 	for name, args := range map[string][]string{
 		"excessive pid limit":        {"create", "--name", "worker", "--pids-limit=129", e.imageID, "probe"},
+		"reduced pid limit":          {"create", "--name", "worker", "--pids-limit=96", e.imageID, "probe"},
 		"unsupported command option": {"create", "--name", "worker", "--privileged", e.imageID, "probe"},
 		"mutable image":              {"create", "--name", "worker", "registry.example/worker:latest", "probe"},
 	} {
@@ -320,6 +339,44 @@ func TestWorkerJobsSeparateSchedulerRequestFromCPUQuota(t *testing.T) {
 	}
 	if got := resources.Limits.Cpu().String(); got != "2" {
 		t.Fatalf("CPU quota = %s, want 2", got)
+	}
+}
+
+func TestWorkerJobSetsTrustedCRIOLimitAndNodeSelector(t *testing.T) {
+	engine := newTestEngine(t)
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "bounded-pids", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	annotations := job.Spec.Template.Annotations
+	if annotations[workerPIDsAnnotation] != "enabled" || annotations[crioUnifiedPIDsWorker] != "pids.max=128" {
+		t.Fatalf("worker PID annotations = %#v", annotations)
+	}
+	if got := job.Spec.Template.Spec.NodeSelector["node-role.kubernetes.io/atg-worker"]; got != "" {
+		t.Fatalf("worker node selector = %#v", job.Spec.Template.Spec.NodeSelector)
+	}
+	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
+		if variable.Name == "ATG_EXPECTED_PIDS_MAX" && variable.Value == "128" {
+			return
+		}
+	}
+	t.Fatal("worker probe was not given the enforced PID limit")
+}
+
+func TestWorkerEnvironmentCannotOverridePIDExpectation(t *testing.T) {
+	engine := newTestEngine(t)
+	_, err := engine.createJob(t.Context(), jobOptions{
+		name: "override-pids", network: "none", command: []string{"probe"}, pids: 128,
+		env:    []corev1.EnvVar{{Name: "ATG_EXPECTED_PIDS_MAX", Value: "max"}},
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot override") {
+		t.Fatalf("worker PID override error = %v", err)
 	}
 }
 
