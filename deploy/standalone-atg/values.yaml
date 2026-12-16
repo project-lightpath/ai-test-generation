@@ -73,6 +73,8 @@ testGeneration:
   workerNodeSelector: {}
   executionPIDsLimit: 0
   generationPIDsLimit: 128
+  tektonControllerNamespace: ""
+  tektonControllerServiceAccount: ""
   executionCPURequest: 500m
   executionEgressRules: []
   generationCPURequest: 250m

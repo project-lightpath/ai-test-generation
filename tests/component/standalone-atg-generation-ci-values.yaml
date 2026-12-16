@@ -55,6 +55,8 @@ testGeneration:
     node-role.kubernetes.io/atg-worker: ""
   executionPIDsLimit: 256
   generationPIDsLimit: 128
+  tektonControllerNamespace: openshift-pipelines
+  tektonControllerServiceAccount: tekton-pipelines-controller
   executionCPURequest: 500m
   generationCPURequest: 250m
   modelEgressRules:

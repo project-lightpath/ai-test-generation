@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const APIVersion = "tekton.dev/v1"
@@ -39,6 +40,9 @@ type Config struct {
 	DefinitionBundle   string
 	DefinitionDigest   string
 	ServiceAccountName string
+	WorkerNodeSelector map[string]string
+	WorkerPIDsLimit    int
+	PIDContainerNames  []string
 	WorkspaceName      string
 	WorkspaceSizeLimit string
 	TimeoutSeconds     int64
@@ -99,15 +103,22 @@ type taskRunSpec struct {
 	TaskRef            reference   `json:"taskRef"`
 	Params             []parameter `json:"params"`
 	ServiceAccountName string      `json:"serviceAccountName"`
+	PodTemplate        podTemplate `json:"podTemplate"`
 	Timeout            string      `json:"timeout"`
 	Workspaces         []workspace `json:"workspaces"`
+}
+
+type podTemplate struct {
+	AutomountServiceAccountToken bool              `json:"automountServiceAccountToken"`
+	NodeSelector                 map[string]string `json:"nodeSelector"`
 }
 
 type pipelineRunSpec struct {
 	PipelineRef     reference   `json:"pipelineRef"`
 	Params          []parameter `json:"params"`
 	TaskRunTemplate struct {
-		ServiceAccountName string `json:"serviceAccountName"`
+		ServiceAccountName string      `json:"serviceAccountName"`
+		PodTemplate        podTemplate `json:"podTemplate"`
 	} `json:"taskRunTemplate"`
 	Timeouts struct {
 		Pipeline string `json:"pipeline"`
@@ -140,11 +151,13 @@ func Render(config Config, request provider.SubmitRequest) (Resource, error) {
 	case TaskRunKind:
 		spec = taskRunSpec{
 			TaskRef: definitionReference(config), Params: params,
-			ServiceAccountName: config.ServiceAccountName, Timeout: timeout, Workspaces: workspaces,
+			ServiceAccountName: config.ServiceAccountName, PodTemplate: workerPodTemplate(config),
+			Timeout: timeout, Workspaces: workspaces,
 		}
 	case PipelineRunKind:
 		pipeline := pipelineRunSpec{PipelineRef: definitionReference(config), Params: params, Workspaces: workspaces}
 		pipeline.TaskRunTemplate.ServiceAccountName = config.ServiceAccountName
+		pipeline.TaskRunTemplate.PodTemplate = workerPodTemplate(config)
 		pipeline.Timeouts.Pipeline = timeout
 		spec = pipeline
 	}
@@ -156,15 +169,19 @@ func Render(config Config, request provider.SubmitRequest) (Resource, error) {
 	taskDigest := digest(request.TaskID)
 	name := resourceName(config.Kind, request.SubmissionToken)
 	annotations := map[string]string{
-		"atg-submission-token-sha256": submissionDigest,
-		"atg-task-id":                 request.TaskID,
-		"atg-attempt-id":              request.AttemptID,
-		"atg-task-spec-digest":        request.TaskSpecDigest,
-		"atg-profile-id":              request.ProfileID,
-		"atg-profile-version":         request.ProfileVersion,
-		"atg-profile-digest":          request.ProfileDigest,
-		"atg-definition-digest":       config.DefinitionDigest,
-		"atg-rendered-spec-sha256":    renderedSpecDigest(specBytes),
+		"atg-submission-token-sha256":          submissionDigest,
+		"atg-task-id":                          request.TaskID,
+		"atg-attempt-id":                       request.AttemptID,
+		"atg-task-spec-digest":                 request.TaskSpecDigest,
+		"atg-profile-id":                       request.ProfileID,
+		"atg-profile-version":                  request.ProfileVersion,
+		"atg-profile-digest":                   request.ProfileDigest,
+		"atg-definition-digest":                config.DefinitionDigest,
+		"atg-rendered-spec-sha256":             renderedSpecDigest(specBytes),
+		"atg.lightpath.io/crio-worker-pids-v1": "enabled",
+	}
+	for _, name := range config.PIDContainerNames {
+		annotations["io.kubernetes.cri-o.UnifiedCgroup."+name] = fmt.Sprintf("pids.max=%d", config.WorkerPIDsLimit)
 	}
 	return Resource{
 		APIVersion: APIVersion,
@@ -336,10 +353,46 @@ func validateConfig(config Config) error {
 		!bundleReferencePattern.MatchString(config.DefinitionBundle) || !strings.HasSuffix(config.DefinitionBundle, "@"+config.DefinitionDigest) ||
 		!validDNSLabel(config.ServiceAccountName) || !validDNSLabel(config.WorkspaceName) ||
 		!quantityPattern.MatchString(config.WorkspaceSizeLimit) || config.TimeoutSeconds < 1 ||
-		config.TimeoutSeconds > 86400 || config.NativeRetries != 0 {
+		config.TimeoutSeconds > 86400 || config.NativeRetries != 0 ||
+		config.WorkerPIDsLimit < 1 || config.WorkerPIDsLimit > 32768 ||
+		len(config.WorkerNodeSelector) == 0 || !validPIDContainerNames(config.PIDContainerNames) {
 		return ErrInvalidConfig
 	}
+	for key, value := range config.WorkerNodeSelector {
+		if len(validation.IsQualifiedName(key)) != 0 || len(validation.IsValidLabelValue(value)) != 0 {
+			return ErrInvalidConfig
+		}
+	}
 	return nil
+}
+
+func workerPodTemplate(config Config) podTemplate {
+	return podTemplate{NodeSelector: config.WorkerNodeSelector}
+}
+
+func validPIDContainerNames(names []string) bool {
+	seen := make(map[string]struct{}, len(names))
+	stepFound := false
+	prepareFound := false
+	for _, name := range names {
+		if !validDNSLabel(name) {
+			return false
+		}
+		if _, exists := seen[name]; exists {
+			return false
+		}
+		seen[name] = struct{}{}
+		switch name {
+		case "prepare", "place-scripts", "working-dir-initializer":
+			prepareFound = prepareFound || name == "prepare"
+		default:
+			if !strings.HasPrefix(name, "step-") {
+				return false
+			}
+			stepFound = true
+		}
+	}
+	return prepareFound && stepFound
 }
 
 func definitionReference(config Config) reference {

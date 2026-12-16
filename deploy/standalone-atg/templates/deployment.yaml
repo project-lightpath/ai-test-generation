@@ -33,6 +33,11 @@
 {{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.generationServiceAccount)) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.executionServiceAccount)) -}}
 {{- fail "testGeneration worker service accounts must be DNS labels" -}}
 {{- end -}}
+{{- if or (ne .Values.testGeneration.tektonControllerNamespace "") (ne .Values.testGeneration.tektonControllerServiceAccount "") -}}
+{{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.tektonControllerNamespace)) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .Values.testGeneration.tektonControllerServiceAccount)) -}}
+{{- fail "testGeneration Tekton controller identity must provide valid namespace and service-account DNS labels" -}}
+{{- end -}}
+{{- end -}}
 {{- $existingWorkerAccounts := list (include "standalone-atg.controllerServiceAccount" .) (include "standalone-atg.inputsServiceAccount" .) (include "standalone-atg.preparationServiceAccount" .) (include "standalone-atg.executionServiceAccount" .) (include "standalone-atg.reportServiceAccount" .) -}}
 {{- if or (has .Values.testGeneration.generationServiceAccount $existingWorkerAccounts) (has .Values.testGeneration.executionServiceAccount $existingWorkerAccounts) (eq .Values.testGeneration.generationServiceAccount .Values.testGeneration.executionServiceAccount) -}}
 {{- fail "testGeneration workers require distinct service accounts from the existing execution workers" -}}

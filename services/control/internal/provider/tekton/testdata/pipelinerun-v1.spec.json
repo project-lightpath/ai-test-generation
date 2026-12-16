@@ -17,7 +17,11 @@
     { "name": "profile_digest", "value": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
   ],
   "taskRunTemplate": {
-    "serviceAccountName": "atg-worker"
+    "serviceAccountName": "atg-worker",
+    "podTemplate": {
+      "automountServiceAccountToken": false,
+      "nodeSelector": { "node-role.kubernetes.io/atg-worker": "" }
+    }
   },
   "timeouts": {
     "pipeline": "45m0s"

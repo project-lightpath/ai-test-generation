@@ -59,6 +59,16 @@ func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 			if ref["resolver"] != "bundles" {
 				t.Fatalf("definition reference is not bundle-resolved: %#v", ref)
 			}
+			var podTemplate map[string]any
+			if test.kind == PipelineRunKind {
+				podTemplate = rendered["taskRunTemplate"].(map[string]any)["podTemplate"].(map[string]any)
+			} else {
+				podTemplate = rendered["podTemplate"].(map[string]any)
+			}
+			if podTemplate["automountServiceAccountToken"] != false ||
+				!reflect.DeepEqual(podTemplate["nodeSelector"], map[string]any{"node-role.kubernetes.io/atg-worker": ""}) {
+				t.Fatalf("worker PodTemplate is not isolated: %#v", podTemplate)
+			}
 			refParams := ref["params"].([]any)
 			if len(refParams) != 3 || refParams[0].(map[string]any)["value"] != config.DefinitionBundle ||
 				refParams[1].(map[string]any)["value"] != config.DefinitionName || refParams[2].(map[string]any)["value"] != test.definitionKind {
@@ -66,6 +76,14 @@ func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 			}
 			if resource.Metadata.Annotations["atg-task-id"] != "task-1" || resource.Metadata.Annotations["atg-attempt-id"] != "attempt-1" || resource.Metadata.Annotations["atg-task-spec-digest"] != validRequest().TaskSpecDigest {
 				t.Fatalf("submission identity annotations = %#v", resource.Metadata.Annotations)
+			}
+			for _, name := range config.PIDContainerNames {
+				if got := resource.Metadata.Annotations["io.kubernetes.cri-o.UnifiedCgroup."+name]; got != "pids.max=256" {
+					t.Fatalf("PID annotation for %q = %q", name, got)
+				}
+			}
+			if resource.Metadata.Annotations["atg.lightpath.io/crio-worker-pids-v1"] != "enabled" {
+				t.Fatal("CRI-O worker PID activation annotation missing from TaskRun metadata")
 			}
 			if strings.Contains(resource.Metadata.Name, validRequest().SubmissionToken) {
 				t.Fatalf("resource name exposed raw submission token %q", resource.Metadata.Name)
@@ -100,6 +118,16 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 		}},
 		{name: "bundle digest mismatch", mutate: func(config *Config, _ *provider.SubmitRequest) {
 			config.DefinitionBundle = "quay.io/project-lightpath/atg-worker-bundle@sha256:" + strings.Repeat("e", 64)
+		}},
+		{name: "missing worker node selector", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkerNodeSelector = nil }},
+		{name: "unbounded worker pid count", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkerPIDsLimit = 0 }},
+		{name: "missing Tekton prepare container", mutate: func(config *Config, _ *provider.SubmitRequest) { config.PIDContainerNames = []string{"step-checkout"} }},
+		{name: "missing Tekton step container", mutate: func(config *Config, _ *provider.SubmitRequest) { config.PIDContainerNames = []string{"prepare"} }},
+		{name: "duplicate Tekton container annotation", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.PIDContainerNames = append(config.PIDContainerNames, "step-checkout")
+		}},
+		{name: "unsupported Tekton container name", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.PIDContainerNames = append(config.PIDContainerNames, "sidecar-helper")
 		}},
 		{name: "invalid timeout", mutate: func(config *Config, _ *provider.SubmitRequest) { config.TimeoutSeconds = 0 }},
 		{name: "unvalidated reference name", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionName = "../worker" }},
@@ -209,6 +237,9 @@ func validConfig(kind RunKind, definition string) Config {
 		DefinitionBundle:   "quay.io/project-lightpath/atg-worker-bundle@" + testDigest("d"),
 		DefinitionDigest:   testDigest("d"),
 		ServiceAccountName: "atg-worker", WorkspaceName: "repository",
+		WorkerNodeSelector: map[string]string{"node-role.kubernetes.io/atg-worker": ""},
+		WorkerPIDsLimit:    256,
+		PIDContainerNames:  []string{"prepare", "place-scripts", "step-checkout"},
 		WorkspaceSizeLimit: "8Gi", TimeoutSeconds: 2700,
 	}
 }
