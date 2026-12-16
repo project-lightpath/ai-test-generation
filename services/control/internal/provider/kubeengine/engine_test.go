@@ -2,6 +2,7 @@ package kubeengine
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -343,28 +344,38 @@ func TestWorkerJobsSeparateSchedulerRequestFromCPUQuota(t *testing.T) {
 }
 
 func TestWorkerJobSetsTrustedCRIOLimitAndNodeSelector(t *testing.T) {
-	engine := newTestEngine(t)
-	job, err := engine.createJob(t.Context(), jobOptions{
-		name: "bounded-pids", network: "none", command: []string{"probe"}, pids: 128,
-		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
-		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
-	})
-	if err != nil {
-		t.Fatal(err)
+	base := newTestEngine(t)
+	for name, pidLimit := range map[string]int{"generation": 128, "execution": 256} {
+		t.Run(name, func(t *testing.T) {
+			config := base.config
+			config.PodPIDsLimit = pidLimit
+			engine, err := New(config, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := engine.createJob(t.Context(), jobOptions{
+				name: "bounded-pids-" + name, network: "none", command: []string{"probe"}, pids: pidLimit,
+				memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+				workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			annotations := job.Spec.Template.Annotations
+			if annotations[workerPIDsAnnotation] != "enabled" || annotations[crioUnifiedPIDsWorker] != "pids.max="+strconv.Itoa(pidLimit) {
+				t.Fatalf("worker PID annotations = %#v", annotations)
+			}
+			if got := job.Spec.Template.Spec.NodeSelector["node-role.kubernetes.io/atg-worker"]; got != "" {
+				t.Fatalf("worker node selector = %#v", job.Spec.Template.Spec.NodeSelector)
+			}
+			for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
+				if variable.Name == "ATG_EXPECTED_PIDS_MAX" && variable.Value == strconv.Itoa(pidLimit) {
+					return
+				}
+			}
+			t.Fatal("worker probe was not given the enforced PID limit")
+		})
 	}
-	annotations := job.Spec.Template.Annotations
-	if annotations[workerPIDsAnnotation] != "enabled" || annotations[crioUnifiedPIDsWorker] != "pids.max=128" {
-		t.Fatalf("worker PID annotations = %#v", annotations)
-	}
-	if got := job.Spec.Template.Spec.NodeSelector["node-role.kubernetes.io/atg-worker"]; got != "" {
-		t.Fatalf("worker node selector = %#v", job.Spec.Template.Spec.NodeSelector)
-	}
-	for _, variable := range job.Spec.Template.Spec.Containers[0].Env {
-		if variable.Name == "ATG_EXPECTED_PIDS_MAX" && variable.Value == "128" {
-			return
-		}
-	}
-	t.Fatal("worker probe was not given the enforced PID limit")
 }
 
 func TestWorkerEnvironmentCannotOverridePIDExpectation(t *testing.T) {
