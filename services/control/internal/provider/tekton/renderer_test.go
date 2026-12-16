@@ -14,13 +14,14 @@ import (
 
 func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 	tests := []struct {
-		name string
-		kind RunKind
-		ref  string
-		file string
+		name           string
+		kind           RunKind
+		ref            string
+		definitionKind string
+		file           string
 	}{
-		{name: "taskrun", kind: TaskRunKind, ref: "atg-worker", file: "taskrun-v1.spec.json"},
-		{name: "pipelinerun", kind: PipelineRunKind, ref: "atg-worker-pipeline", file: "pipelinerun-v1.spec.json"},
+		{name: "taskrun", kind: TaskRunKind, ref: "atg-worker", definitionKind: "task", file: "taskrun-v1.spec.json"},
+		{name: "pipelinerun", kind: PipelineRunKind, ref: "atg-worker-pipeline", definitionKind: "pipeline", file: "pipelinerun-v1.spec.json"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -45,6 +46,23 @@ func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 			}
 			if resource.APIVersion != APIVersion || resource.Kind != test.kind || resource.Metadata.Namespace != config.Namespace {
 				t.Fatalf("resource identity = %#v", resource)
+			}
+			var rendered map[string]any
+			if err := json.Unmarshal(resource.Spec, &rendered); err != nil {
+				t.Fatal(err)
+			}
+			refKey := "taskRef"
+			if test.kind == PipelineRunKind {
+				refKey = "pipelineRef"
+			}
+			ref := rendered[refKey].(map[string]any)
+			if ref["resolver"] != "bundles" {
+				t.Fatalf("definition reference is not bundle-resolved: %#v", ref)
+			}
+			refParams := ref["params"].([]any)
+			if len(refParams) != 3 || refParams[0].(map[string]any)["value"] != config.DefinitionBundle ||
+				refParams[1].(map[string]any)["value"] != config.DefinitionName || refParams[2].(map[string]any)["value"] != test.definitionKind {
+				t.Fatalf("definition bundle identity is not pinned: %#v", refParams)
 			}
 			if resource.Metadata.Annotations["atg-task-id"] != "task-1" || resource.Metadata.Annotations["atg-attempt-id"] != "attempt-1" || resource.Metadata.Annotations["atg-task-spec-digest"] != validRequest().TaskSpecDigest {
 				t.Fatalf("submission identity annotations = %#v", resource.Metadata.Annotations)
@@ -76,6 +94,13 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 		{name: "native retry", mutate: func(config *Config, _ *provider.SubmitRequest) { config.NativeRetries = 1 }},
 		{name: "unbounded workspace", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkspaceSizeLimit = "" }},
 		{name: "unpinned worker definition", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionDigest = "" }},
+		{name: "missing definition bundle", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionBundle = "" }},
+		{name: "mutable definition tag", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.DefinitionBundle = "quay.io/project-lightpath/atg-worker-bundle:latest"
+		}},
+		{name: "bundle digest mismatch", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.DefinitionBundle = "quay.io/project-lightpath/atg-worker-bundle@sha256:" + strings.Repeat("e", 64)
+		}},
 		{name: "invalid timeout", mutate: func(config *Config, _ *provider.SubmitRequest) { config.TimeoutSeconds = 0 }},
 		{name: "unvalidated reference name", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionName = "../worker" }},
 		{name: "invalid task digest", mutate: func(_ *Config, request *provider.SubmitRequest) { request.TaskSpecDigest = "sha256:short" }},
@@ -181,6 +206,7 @@ func TestRenderedSpecDigestRejectsDuplicateKeysAndMalformedJSON(t *testing.T) {
 func validConfig(kind RunKind, definition string) Config {
 	return Config{
 		Kind: kind, Namespace: "atg-test", DefinitionName: definition,
+		DefinitionBundle:   "quay.io/project-lightpath/atg-worker-bundle@" + testDigest("d"),
 		DefinitionDigest:   testDigest("d"),
 		ServiceAccountName: "atg-worker", WorkspaceName: "repository",
 		WorkspaceSizeLimit: "8Gi", TimeoutSeconds: 2700,

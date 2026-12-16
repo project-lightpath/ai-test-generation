@@ -1,6 +1,11 @@
 {
   "pipelineRef": {
-    "name": "atg-worker-pipeline"
+    "resolver": "bundles",
+    "params": [
+      { "name": "bundle", "value": "quay.io/project-lightpath/atg-worker-bundle@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" },
+      { "name": "name", "value": "atg-worker-pipeline" },
+      { "name": "kind", "value": "pipeline" }
+    ]
   },
   "params": [
     { "name": "task_id", "value": "task-1" },

@@ -1,6 +1,11 @@
 {
   "taskRef": {
-    "name": "atg-worker"
+    "resolver": "bundles",
+    "params": [
+      { "name": "bundle", "value": "quay.io/project-lightpath/atg-worker-bundle@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" },
+      { "name": "name", "value": "atg-worker" },
+      { "name": "kind", "value": "task" }
+    ]
   },
   "params": [
     { "name": "task_id", "value": "task-1" },

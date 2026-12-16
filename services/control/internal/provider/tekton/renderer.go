@@ -25,16 +25,18 @@ const (
 )
 
 var (
-	ErrInvalidConfig = errors.New("invalid provisional Tekton renderer configuration")
-	dnsLabelPattern  = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$`)
-	quantityPattern  = regexp.MustCompile(`^[1-9][0-9]*(?:Ki|Mi|Gi|Ti)$`)
-	digestPattern    = regexp.MustCompile(`^sha256:[A-Fa-f0-9]{64}$`)
+	ErrInvalidConfig       = errors.New("invalid provisional Tekton renderer configuration")
+	dnsLabelPattern        = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$`)
+	quantityPattern        = regexp.MustCompile(`^[1-9][0-9]*(?:Ki|Mi|Gi|Ti)$`)
+	digestPattern          = regexp.MustCompile(`^sha256:[A-Fa-f0-9]{64}$`)
+	bundleReferencePattern = regexp.MustCompile(`^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}$`)
 )
 
 type Config struct {
 	Kind               RunKind
 	Namespace          string
 	DefinitionName     string
+	DefinitionBundle   string
 	DefinitionDigest   string
 	ServiceAccountName string
 	WorkspaceName      string
@@ -74,7 +76,9 @@ type Condition struct {
 }
 
 type reference struct {
-	Name string `json:"name"`
+	Name     string      `json:"name,omitempty"`
+	Resolver string      `json:"resolver,omitempty"`
+	Params   []parameter `json:"params,omitempty"`
 }
 
 type parameter struct {
@@ -135,11 +139,11 @@ func Render(config Config, request provider.SubmitRequest) (Resource, error) {
 	switch config.Kind {
 	case TaskRunKind:
 		spec = taskRunSpec{
-			TaskRef: reference{Name: config.DefinitionName}, Params: params,
+			TaskRef: definitionReference(config), Params: params,
 			ServiceAccountName: config.ServiceAccountName, Timeout: timeout, Workspaces: workspaces,
 		}
 	case PipelineRunKind:
-		pipeline := pipelineRunSpec{PipelineRef: reference{Name: config.DefinitionName}, Params: params, Workspaces: workspaces}
+		pipeline := pipelineRunSpec{PipelineRef: definitionReference(config), Params: params, Workspaces: workspaces}
 		pipeline.TaskRunTemplate.ServiceAccountName = config.ServiceAccountName
 		pipeline.Timeouts.Pipeline = timeout
 		spec = pipeline
@@ -329,12 +333,28 @@ func runCancellationRequested(spec json.RawMessage) bool {
 func validateConfig(config Config) error {
 	if (config.Kind != TaskRunKind && config.Kind != PipelineRunKind) ||
 		!validDNSLabel(config.Namespace) || !validDNSLabel(config.DefinitionName) || !digestPattern.MatchString(config.DefinitionDigest) ||
+		!bundleReferencePattern.MatchString(config.DefinitionBundle) || !strings.HasSuffix(config.DefinitionBundle, "@"+config.DefinitionDigest) ||
 		!validDNSLabel(config.ServiceAccountName) || !validDNSLabel(config.WorkspaceName) ||
 		!quantityPattern.MatchString(config.WorkspaceSizeLimit) || config.TimeoutSeconds < 1 ||
 		config.TimeoutSeconds > 86400 || config.NativeRetries != 0 {
 		return ErrInvalidConfig
 	}
 	return nil
+}
+
+func definitionReference(config Config) reference {
+	kind := "task"
+	if config.Kind == PipelineRunKind {
+		kind = "pipeline"
+	}
+	return reference{
+		Resolver: "bundles",
+		Params: []parameter{
+			{Name: "bundle", Value: config.DefinitionBundle},
+			{Name: "name", Value: config.DefinitionName},
+			{Name: "kind", Value: kind},
+		},
+	}
 }
 
 func validDNSLabel(value string) bool {
