@@ -301,7 +301,9 @@ func pendingOrRunning(status *ResourceStatus) provider.Status {
 
 func isCancellationReason(reason string) bool {
 	switch strings.ToLower(reason) {
-	case "taskruncancelled", "pipelineruncancelled", "cancelledrunfinally", "cancelled":
+	case "taskruncancelled", "taskruncancelledbyuser", "taskrunstopped",
+		"pipelineruncancelled", "pipelineruncancelledbyuser", "pipelinerunstopped",
+		"cancelledrunfinally", "cancelled":
 		return true
 	default:
 		return false
@@ -312,7 +314,16 @@ func runCancellationRequested(spec json.RawMessage) bool {
 	var value struct {
 		Status string `json:"status"`
 	}
-	return json.Unmarshal(spec, &value) == nil && strings.EqualFold(value.Status, "Cancelled")
+	if json.Unmarshal(spec, &value) != nil {
+		return false
+	}
+	switch strings.ToLower(value.Status) {
+	case "cancelled", "taskruncancelled", "taskruncancelledbyuser", "taskrunstopped",
+		"pipelineruncancelled", "pipelineruncancelledbyuser", "pipelinerunstopped":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateConfig(config Config) error {

@@ -7,7 +7,7 @@
     "uid": "taskrun-uid-cancel",
     "resourceVersion": "opaque-rv-41"
   },
-  "spec": { "status": "Cancelled" },
+  "spec": { "status": "TaskRunCancelled" },
   "status": {
     "startTime": "2026-11-18T00:00:01Z",
     "completionTime": "2026-11-18T00:00:05Z",

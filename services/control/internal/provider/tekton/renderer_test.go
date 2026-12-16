@@ -91,6 +91,24 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 	}
 }
 
+func TestRunCancellationRequestedRecognizesTektonV1Values(t *testing.T) {
+	for _, status := range []string{
+		"TaskRunCancelled", "TaskRunCancelledByUser", "TaskRunStopped",
+		"PipelineRunCancelled", "PipelineRunCancelledByUser", "PipelineRunStopped",
+	} {
+		spec, err := json.Marshal(map[string]string{"status": status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !runCancellationRequested(spec) {
+			t.Errorf("Tekton spec status %q was not recognized as cancellation", status)
+		}
+	}
+	if runCancellationRequested([]byte(`{"status":"Running"}`)) || runCancellationRequested([]byte(`not-json`)) {
+		t.Fatal("non-cancellation or malformed spec was recognized as cancellation")
+	}
+}
+
 func TestRenderBindsDifferentAttemptsToDifferentResources(t *testing.T) {
 	config := validConfig(TaskRunKind, "atg-worker")
 	first, err := Render(config, validRequest())

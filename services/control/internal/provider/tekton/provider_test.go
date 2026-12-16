@@ -444,7 +444,12 @@ func (a *fakeAPI) RequestCancellation(_ context.Context, resource Resource) (Res
 	if err := json.Unmarshal(current.Spec, &spec); err != nil {
 		return Resource{}, err
 	}
-	spec["status"] = json.RawMessage(`"Cancelled"`)
+	status, err := cancellationSpecStatus(current.Kind)
+	if err != nil {
+		return Resource{}, err
+	}
+	encodedStatus, _ := json.Marshal(status)
+	spec["status"] = encodedStatus
 	current.Spec, _ = json.Marshal(spec)
 	current.Metadata.ResourceVersion = "opaque-rv-cancel-requested"
 	current.Status = &ResourceStatus{StartTime: timePointer(time.Date(2026, time.November, 18, 0, 0, 1, 0, time.UTC)), Conditions: []Condition{{Type: "Succeeded", Status: "Unknown", Reason: "TaskRunCancelled"}}}
