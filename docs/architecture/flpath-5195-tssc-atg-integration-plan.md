@@ -288,7 +288,7 @@ profile-limited probes and the pinned-SDK suite, with worker-side credential
 redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
-- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:dd2cb0a238455b012f04a30ca92e1b04327e2e898e9962cebaefdeccbdf314b4` (empty-catalog lab, retryable suspended-Job activation, separate scheduler CPU requests)
+- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:680526c3eacdf2773c9c8258f2b3a957ce8026f80bee96ce47094b82054e7d69` (empty-catalog lab, retryable suspended-Job activation, separate scheduler CPU requests, failed-probe log diagnostics)
 - Maven worker: `quay.io/rh-ee-tstetson/atg-control@sha256:bd798930b5fa2e6c7a0895e70a40e50335f4a4bd1a4a41587432bf844b103177`
 - Pydantic generation worker: `quay.io/rh-ee-tstetson/atg-control@sha256:7e3dce58b799e5f976799ee93df831b38f69ed05e2859a0d93f4f14cb38f3592`
 
@@ -300,10 +300,13 @@ optional quality-approval ConfigMap item is now conditionally rendered, and Job
 unsuspend retries API resource-version conflicts. The cluster's existing worker
 requests left insufficient CPU for the profile's 2-CPU Maven probe; a separate
 500m Maven/250m generation scheduler request now preserves the profile's 2/1
-CPU limits. Failed Helm attempts were atomically rolled back, and the live
-verifier did not submit a scenario request. The next step is redeploying the
-updated controller image and confirming both worker probes become ready before
-submitting the approved fresh `creditcheck` run.
+CPU limits. The next install scheduled the worker probes but they exited with
+`BackoffLimitExceeded`; the controller now preserves probe output in its startup
+error to identify that worker-level failure. Failed Helm attempts were
+atomically rolled back, and the live verifier did not submit a scenario request.
+The next step is redeploying the diagnostic controller and confirming both
+worker probes become ready before submitting the approved fresh `creditcheck`
+run.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those
