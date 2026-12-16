@@ -21,7 +21,7 @@ from .protocol import (
 )
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v16"
+PROMPT_VERSION = "generation-stage-v17"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -50,9 +50,9 @@ ANALYZE_INSTRUCTIONS = (
     "cannot be established, incomplete when the supplied scope prevents assessment, and none_found when "
     "the scoped search finds no actionable or unresolved finding. Explain scope and material limitations. "
     "Keep these assessments as completed reports, not worker failures. Do not invent a business rule, "
-    "candidate revision, or observed execution result. Keep the report concise: use no more than eight facts, "
-    "four citations per fact, and eight gaps or limitations; keep each claim, gap, limitation, and finding "
-    "at most 384 characters and the summary at most 1024 characters."
+    "candidate revision, or observed execution result. Keep the report concise: use no more than four facts, "
+    "two citations per fact, and four gaps or limitations; keep each claim, gap, limitation, and finding "
+    "at most 256 characters and the summary at most 512 characters."
 )
 ANCHORED_CITATION_INSTRUCTIONS = (
     " Cite the supplied file_id, not the file path. Each source line starts with its 1-based number "

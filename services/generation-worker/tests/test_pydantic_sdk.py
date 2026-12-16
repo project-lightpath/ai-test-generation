@@ -137,10 +137,10 @@ class PydanticSDKTests(unittest.TestCase):
                     self.assertIn("without assuming a target", json.dumps(payload["messages"]))
                     self.assertEqual("Each source line starts" in json.dumps(payload["messages"]), mode is not None)
                     schema = json.dumps(payload["tools"][0]["function"]["parameters"])
-                    self.assertIn('"maxItems": 8', schema)
                     self.assertIn('"maxItems": 4', schema)
-                    self.assertIn('"maxLength": 384', schema)
-                    self.assertIn('"maxLength": 1024', schema)
+                    self.assertIn('"maxItems": 2', schema)
+                    self.assertIn('"maxLength": 256', schema)
+                    self.assertIn('"maxLength": 512', schema)
                 elif phase == "code":
                     schema = json.dumps(payload["tools"][0]["function"]["parameters"])
                     self.assertIn('"maxItems": 2', schema)

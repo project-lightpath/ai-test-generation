@@ -17,11 +17,11 @@ var providerRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`
 var findingID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 const (
-	maxAnalysisFacts        = 8
-	maxAnalysisCitations    = 4
-	maxAnalysisItems        = 8
-	maxAnalysisTextBytes    = 1536
-	maxAnalysisSummaryBytes = 4096
+	maxAnalysisFacts        = 4
+	maxAnalysisCitations    = 2
+	maxAnalysisItems        = 4
+	maxAnalysisTextBytes    = 1024
+	maxAnalysisSummaryBytes = 2048
 )
 
 type Prior struct {
