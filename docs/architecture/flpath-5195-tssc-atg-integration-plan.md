@@ -1,13 +1,15 @@
 # FLPATH-5195: ATG on OpenShift and the TSSC unit pipeline
 
-Status: A fresh direct-Job `creditcheck` run completed Analyze, Plan, Code,
-review, differential execution, and verified test-only patch publication on
-OpenShift. The opt-in TSSC consumer is implemented and applied, but no
-PipelineRun has been submitted: its GitLab checkout differs from the ATG
-profile's pinned GitHub source, and the fail-closed client correctly blocks the
-mismatch. Resolving that source boundary is the next integration gate. Tekton
-provider work is partial portability work, not a prerequisite for this first
-TSSC demo; it is not composed into production.
+Status: A direct-Job `creditcheck` run completed against the source URL and
+revision baked into ATG's profile. This is **not valid validation of the TSSC
+demo target**: those independently pinned inputs can drift from the application
+TSSC actually checks out. TSSC uses local GitLab, while the ATG profile points
+to a different GitHub repository and commit. The opt-in consumer is implemented
+and applied, but no PipelineRun has been submitted. The next gate is to bind
+ATG's admitted source and execution to the actual TSSC checkout, not merely to
+make independently configured pins agree. Tekton provider work is partial
+portability work, not a prerequisite for this first TSSC demo; it is not
+composed into production.
 
 ## Fresh Demo Observations
 
@@ -332,11 +334,12 @@ preserve; it does not gate standalone ATG deployment work.
     deleting external state. Retain evidence before teardown and stop in-flight
     tasks before removing the controller. Demo GitOps may consume a separate
     lab deployment or an existing ATG endpoint.
- 2. **Prove the standalone service path before changing TSSC.** Completed for
-    the pinned `creditcheck` revision with a fresh direct-Job request, verified
-    test-only patch, and expected base-fail/candidate-pass differential result.
-    This demonstrates that an independent ATG deployment is useful as the
-    service endpoint TSSC consumes; it does not prove a TSSC PipelineRun.
+ 2. **Prove the standalone service path against the actual target before
+    changing TSSC.** Still open. The fresh direct-Job `creditcheck` run below
+    used inputs baked into ATG's profile and is only pinned-input flow evidence;
+    it does not validate the TSSC target or prove that TSSC can use this service.
+    Client checks that compare the checkout to the same configured pin prove
+    internal consistency only, not source provenance.
   3. **Add an opt-in TSSC consumer path.** The legacy `agentic-test-generation`
     Pipeline stays unchanged. The new `agentic-test-generation-atg` Pipeline
     calls ATG through `ai-generate-tests-atg`, using the pinned repo/profile,
@@ -344,7 +347,9 @@ preserve; it does not gate standalone ATG deployment work.
     for idempotent submission, usable patch, no tests, failure, and source,
     path, and digest mismatches. It verifies the final manifest and patch
      digests before adding only new `src/test/java` files. Eight stub tests,
-     Kustomize rendering, and server-side dry-runs passed.
+      Kustomize rendering, and server-side dry-runs passed. These tests establish
+      client behavior against configured values; they do not establish that
+      those values identify the live TSSC target.
   4. **Provision the caller and trigger safely.** The `atg-api-caller` Secret
      was authorized and copied into `tssc-app-ci`; the `/generate-tests-atg`
      EventListener trigger and Kustomize bundle are applied. The API compares
@@ -365,15 +370,16 @@ preserve; it does not gate standalone ATG deployment work.
      commit. The trees differ. The fail-closed TSSC client must not submit this
      pipeline as currently configured. No new GitLab issue has been created and
      no TSSC PipelineRun has been submitted.
-  7. **Choose a source bridge, then run the first TSSC PipelineRun.** Options
-     are to provide ATG the exact TSSC checkout/revision through a versioned
-     source-input contract, repin ATG to the GitLab project/commit with the
-     required egress and TLS trust, or select a TSSC target whose checkout
-     matches the current GitHub profile. After source identities agree, select
-     a new GitLab issue IID (IID 7 already has MR 1), trigger
+  7. **Bind the actual TSSC checkout, then run the first TSSC PipelineRun.**
+     The source identity must originate from the TSSC clone (repository origin,
+     resolved commit, and tree) and be carried into ATG admission and the
+     execution input. ATG must verify the binding and run generation plus
+     execution against those exact bytes; agreeing hardcoded repository and
+     revision parameters is insufficient. After this contract is implemented
+     and tested, select a new GitLab issue IID (IID 7 already has MR 1), trigger
      `/generate-tests-atg`, and verify the ATG run/patch/result references,
-     Maven rerun, and issue-linked PR. Dynamic per-request source commits are
-     not supported yet. Keep the legacy pipeline available for rollback.
+     Maven rerun, and issue-linked PR. Keep the legacy pipeline available for
+     rollback.
 
 ## Standalone OpenShift Result (2026-12-15)
 
@@ -457,15 +463,20 @@ test artifact digest
 `sha256:c9585698b96406f392a7186059d5eec2283e4b5735e8369203fd16b218382644`,
 and final result manifest
 `sha256:fcccfde3fd58e3d290003d5963006d2160c81b2263729065c841cdcbb0a67db6`.
-The bundle is `results/creditcheck/1797456000415/`. This proves a real
-standalone OpenShift patch result on the direct-Job backend; it is not a TSSC
-PipelineRun or full scenario-matrix parity. The manifest still says
+The bundle is `results/creditcheck/1797456000415/`. **Qualification:** this is
+not a valid test of the TSSC target application. The run consumed the repository
+and revision baked into the ATG profile, independently of the checkout used by
+TSSC. The run proves only that the configured ATG flow completed for those
+pinned inputs; it could succeed while the actual target application had drifted
+or differed entirely. Exclude it from target-integration and parity evidence.
+The manifest still says
 `cleanup_confirmed: false`, even though the successful run's worker Jobs were
 absent afterward, so the API does not yet assert that cleanup proof.
 
-This evidence makes Tekton worker migration non-blocking for the first TSSC
-demo. Keep Tekton as a separate backend/portability track; the successful direct
-Job service path is the transferable service endpoint TSSC needs to call.
+This run does not establish which worker backend is viable for the actual TSSC
+target. Tekton migration may remain a separate portability track, but the
+direct-Job path must first be exercised against source bound to TSSC's real
+checkout before it can serve as evidence for the first demo.
 
 Generation-enabled Helm attempts exposed and fixed two startup gates: the
 optional quality-approval ConfigMap item is now conditionally rendered, and Job
@@ -525,8 +536,9 @@ request/token/time limits. Reuse that scope for the supported FLPATH-5195
 scenarios without asking again. Do not exceed the limits, fall back to another
 provider, or parallelize scenario calls. Request new approval only for a
 different endpoint/model, higher budget, or work outside the recorded scope.
-The direct-Job OpenShift demo gate now passes for the pinned `creditcheck`
-revision. Retain the complete run bundle before cleanup; do not advance the
+The pinned-input direct-Job flow completed for `creditcheck`, but the OpenShift
+demo/target gate remains open because the run was not bound to TSSC's actual
+checkout. Retain the bundle as non-target flow evidence; do not advance the
 paused Inkling run. The separate Tekton backend remains unproven for full
 generation/execution and is not a prerequisite for the first TSSC consumer
 demo.
@@ -538,11 +550,13 @@ demo.
   bypass for typed Analyze
   outcomes, review, source binding, or final verification. Preserve both
   single-revision and differential behavior.
-- **Standalone OpenShift:** The direct-Job synthetic pair, restart recovery, and
-  one fresh model-backed `creditcheck` patch run passed. Keep Podman and Kind
-  lanes Tekton-free. Tekton checkout and isolation checkpoints are useful, but
-  full Tekton generation/execution, recovery, cancellation, and evidence
-  retention remain a separate portability gate.
+- **Standalone OpenShift:** The direct-Job synthetic pair and restart recovery
+  passed. The model-backed `creditcheck` run is pinned-input flow evidence only,
+  not target validation. A valid target test must derive source identity from
+  TSSC's actual clone and bind execution to the same verified source bytes.
+  Keep Podman and Kind lanes Tekton-free. Tekton checkout and isolation
+  checkpoints are useful, but full Tekton generation/execution, recovery,
+  cancellation, and evidence retention remain a separate portability gate.
 - **TSSC consumer:** A separate `agentic-test-generation-atg` Pipeline and
   `ai-generate-tests-atg` Task now leave the legacy pipeline unchanged. The
   standard-library client has eight stub tests covering a digest-bound patch,
@@ -553,18 +567,20 @@ demo.
   server-side dry-runs pass. The `atg-api-caller` Secret was provisioned in
   `tssc-app-ci` from the authorized lab token, and the opt-in Pipeline,
   TriggerTemplate, and `/generate-tests-atg` EventListener are applied. No
-  TSSC PipelineRun has been made. The first demo is pinned to revision
-  `01a18a1b40e151ffcc1d7bef86bf335f87999750` and base branch `main`; the client
-  rejects a different checkout before it submits to ATG. Dynamic per-request
-  commits are not supported by the current server-pinned profile and require
-  separate contract work.
+  TSSC PipelineRun has been made. The consumer's hardcoded revision
+  `01a18a1b40e151ffcc1d7bef86bf335f87999750` is not evidence of target identity;
+  its checkout guard only compares against that same configured value. The
+  current tests do not bind the live GitLab origin/commit/tree into ATG. Dynamic
+  source input and execution against the verified checkout require separate
+  contract work.
 - **TSSC acceptance:** Choose a new issue IID or authorize a second MR for
   existing issue 7 (legacy run `agentic-test-generation-unit-issue-vkwjq`
-  already opened MR 1). Then run one issue-linked request at the pinned commit.
-  Verify the same `ATG_RUN_ID`, patch digest, and result reference reach the
-  TSSC Task, Maven `verify` passes with the patch, and `open-pr-tests` creates
-  the issue-linked PR. Do not claim arbitrary-branch support or API-proven
-  cleanup until those contracts are added.
+  already opened MR 1). First bind the actual clone origin, commit, and tree to
+  ATG admission and execution. Then run one issue-linked request against those
+  exact bytes. Verify the same `ATG_RUN_ID`, patch digest, and result reference
+  reach the TSSC Task, Maven `verify` passes with the patch, and `open-pr-tests`
+  creates the issue-linked PR. Do not claim arbitrary-branch support or
+  API-proven cleanup until those contracts are added.
 
 [FLPATH-5195](https://redhat.atlassian.net/browse/FLPATH-5195) owns the focused
 demo replacement and its boundary tests. Track reusable OpenShift deployment
