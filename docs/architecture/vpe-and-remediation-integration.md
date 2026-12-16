@@ -4,9 +4,10 @@
 
 Communicate what AI Test Generation (ATG) needs VPE and Remediation to provide,
 and what ATG needs to provide in return. This document records those
-requirements, current support, and open decisions. It does not prescribe an
-integration workflow or define VEX, policy-decision, or remediation formats.
-Those formats are owned upstream and will be consumed once published.
+requirements, required staged handoff behavior, current support, and open
+decisions. It does not select an orchestration transport or define VEX,
+policy-decision, or remediation formats. Those formats are owned upstream and
+will be consumed once published.
 
 Consumers of this document: the FLPATH-5017 (VEX format and evidence mapping),
 FLPATH-5016 (policy decision schema), and FLPATH-5012 (analysis context)
@@ -18,7 +19,7 @@ on the other side.
 | Workstream | What ATG needs from the workstream | What ATG needs to provide |
 |---|---|---|
 | VPE | Versioned VEX statement and evaluated policy decision references, pinned subject identity, resolvable evidence and limitations, and authorized delivery context. | A scoped assessment or evidence-gap disposition, and attributable runtime evidence when execution is authorized and evaluable. ATG does not change VEX or policy records. |
-| Remediation | Immutable base and candidate identities, a link to the remediation change, stated intent and expected behavior, and the applicable approval or authorization references. | A run reference, disposition, and retained evidence; a verified test-only patch when available; and a separate quality decision only when canonical evaluation prerequisites are met. Remediation retains ownership of the fix and its merge. |
+| Remediation | The pinned base at intake, then an immutable candidate identity on return; a link to the remediation change, stated intent and expected behavior, and applicable approval or authorization references. | A run reference, disposition, and retained evidence; a verified test-only patch when available; and a separate quality decision only when canonical evaluation prerequisites are met. Remediation retains ownership of the fix and its merge. |
 
 These are requirements for the information and evidence each team provides,
 not claims that the integrations are deployed. The
@@ -114,6 +115,129 @@ an open decision below.
 
 ## Remediation
 
+### Staged Base-to-Candidate Validation
+
+Differential validation may span separate external steps: VPE triggers ATG,
+ATG validates the vulnerable base, remediation produces a fix, and ATG then
+validates the returned candidate. The base and candidate are not necessarily
+known at the same time. Treat this as a durable, resumable handoff, not as one
+request that must contain both subjects up front.
+
+#### Stage Outputs and Final Evidence
+
+The table describes expected evidence, using current contract names where
+defined; it does not claim that the external handoff is implemented.
+
+| Stage | Principal outputs | Code produced/owned |
+|---|---|---|
+| VPE intake | Authoritative VEX/policy-decision and evidence references, pinned base/source identity, authorization, and limitations. Upstream owns those records and formats. | None. |
+| Analyze | [`atg.analysis`](../../contracts/v1/analysis.schema.json): findings/objective candidates, evidence references, capabilities, assumptions, gaps, and limitations. | None. |
+| Plan | [`atg.plan`](../../contracts/v1/plan.schema.json): scenarios, approved test IDs/paths, oracle and expected base/candidate outcomes, coverage, feasibility, and constraints. | None. |
+| Code | [`generation-stage-result`](../../contracts/v1/generation-stage-result.schema.json), [`atg.generation`](../../contracts/v1/generation.schema.json), test-only patch (`text/x-diff`), and materialized tests artifact with digests, changed paths, checks, and model/tool/worker provenance. | ATG first produces **test-only source code** here. After base evidence is retained, its reviewed artifact is provided to Remediation as the pre-fix specification. It is not the product fix. |
+| Base Execute | [`atg.execution_result`](../../contracts/v1/execution-result.schema.json): pinned subject/profile/worker/environment, commands and phases, test IDs/outcomes, report/evidence references, cleanup status, and any failure classification. | None. |
+| Remediation | Immutable remediation change/candidate commit and relevant built-artifact identity, linked to the handoff. | Remediation produces and owns the **product fix**. |
+| Candidate Execute / Evaluate | Candidate [`atg.execution_result`](../../contracts/v1/execution-result.schema.json); [`atg.provenance`](../../contracts/v1/provenance.schema.json) linking identities/artifacts; when canonical evaluation is enabled and authorized, [`atg.quality`](../../contracts/v1/quality.schema.json); and, if signing/publication is configured, [`atg.signed_differential`](../../contracts/v1/signed-differential.schema.json). | None. |
+
+Test source is first provided in the Code phase. After controller validation and
+required review, the same approved test artifact is executed on the base; its
+reference and attributable base evidence are then part of the remediation
+handoff. That handoff is a pre-fix specification, not proof that the fix works.
+Remediation supplies the product fix between base and candidate execution. In
+the current patch-only flow, the publishable ATG test patch is exposed only after
+that run's execution verification and publication; the staged flow needs an
+explicit continuation to execute the returned candidate before final evaluation.
+For a successful differential, the final ATG evidence links the test-only patch,
+base and candidate execution results, provenance, and (when enabled) quality
+decision; it is not just the test source file. The remediation candidate/fix
+remains a separate immutable input. A signed differential schema exists, but
+signing and external publication are not currently implied by completion of the
+other stages.
+
+The required lifecycle semantics are:
+
+1. **Bind the VPE intake.** ATG retains the authoritative VPE input references,
+   pinned vulnerable base identity, authorization, and correlation identity.
+   VPE identifiers are references, not substitutes for the source and artifact
+   identities ATG must verify.
+2. **Freeze the test and oracle before base execution.** ATG performs its
+   approved analysis, planning, and test-generation/review steps. Before
+   execution, it binds the approved expected base-fail/candidate-pass behavior,
+   exact regression-test artifact and digest, execution profile, and base
+   subject to the run. Later remediation cannot change this test set or oracle.
+3. **Validate the base before remediation.** Run the approved test artifact
+   against the immutable base and retain the task, attempt, command, worker,
+   environment, report, and result evidence. Handoff is allowed only when the
+   run completed with attributable evidence and the test-level outcome matches
+   the approved expected base failure. A worker/infrastructure failure,
+   timeout, incomplete report, `outcome_unknown`, or missing evidence is not a
+   reproduced regression and must not trigger a fix claim. If the base passes
+   unexpectedly, the test is non-discriminating and the flow must report that
+   outcome rather than hand it to remediation as a confirmed failure.
+4. **Persist and deliver a remediation handoff.** Before an external callback or
+   queue message is sent, ATG durably records a continuation reference bound to
+   the originating run/revision, base execution evidence, approved test and
+   profile digests, oracle, and VPE/remediation correlation references. The
+   external delivery may be repeated; the same handoff must replay idempotently.
+   The handoff is a pause point, not a successful differential result or a
+   reviewer decision.
+5. **Return a pinned candidate.** Remediation returns an immutable candidate
+   commit and, where relevant, built-artifact identity, plus the remediation
+   change reference and the handoff it answers. Each fix iteration is a new
+   pinned candidate. A mutable branch name or "latest" reference is insufficient.
+6. **Continue with the same test.** ATG verifies that the handoff is still
+   active and that the candidate return is authorized and correlated. It runs
+   the exact same approved test artifact and profile against the candidate;
+   remediation cannot replace the test set, profile, base evidence, or expected
+   oracle while returning a fix. Reuse the retained base execution only when its
+   identity and evidence still satisfy the approved quality policy; do not
+   silently rerun or substitute it.
+7. **Close or iterate with attributable outcomes.** `fixed_behavior` requires
+   the expected base failure and candidate pass for the same test set. An
+   attributable candidate test failure can be returned as evidence for another
+   remediation iteration, with a new pinned candidate and preserved history.
+   An infrastructure failure or incomplete candidate result is blocked or
+   inconclusive, not a remediation verdict or a successful differential.
+
+The continuation must survive ATG and orchestrator restarts. It must bind the
+prior run, approved test/profile/oracle, base task/attempt/result references,
+remediation change, and returned candidate with revision checks and idempotent
+replay. Whether ATG resumes the same run or creates a linked follow-up run is
+open; either choice must preserve that lineage and must not re-execute the base
+merely because remediation was external.
+
+This is a lifecycle requirement, not a published request or event schema. It
+does not define VPE/VEX fields owned by FLPATH-5017 or prescribe which system
+transports the handoff.
+
+#### Optional OCI Artifact Distribution
+
+Where the TSSC deployment's Artifactory is configured for OCI artifacts, ATG
+may publish a bounded context bundle there for the external remediation step to
+retrieve. The bundle may contain selected payloads or references to retained
+artifacts: VPE correlation/input references, pinned base identity, approved
+analysis/plan artifacts, the generation manifest and test-patch/materialization
+references, profile and oracle digests, base result/report references, and
+continuation identity. Include only data authorized for that consumer; never
+bundle credentials or publish an unbounded repository snapshot by default.
+
+The OCI manifest digest is an immutable distribution reference, not a replacement
+for ATG's durable lifecycle state. PostgreSQL remains authoritative for the
+continuation and revision; the S3-compatible artifact store remains the current
+canonical artifact store. Persist the continuation and publication intent before
+publishing, make publication/replay idempotent, verify the published manifest by
+digest, and record the confirmed OCI reference against the continuation before
+notifying remediation. Keep the handoff pending if its required registry
+publication has not completed. A mutable tag alone is not sufficient identity.
+Remediation may return a candidate by immutable source/artifact digest and may
+use the same registry channel, but it must reference the handoff it answers.
+
+Registry publication is optional per deployment. If a particular Artifactory
+repository cannot provide the needed OCI-artifact capability or consumer access,
+the deployment can use another approved transport without changing the
+handoff's lineage, digest, or replay requirements. The OCI payload media type,
+reference representation, authorization method, and retention policy remain
+open; this does not define a new ATG artifact contract.
+
 ### What ATG needs from Remediation
 
 1. **The fix candidate as an immutable, addressable subject.** A remediation
@@ -172,6 +296,27 @@ transport for this loop remains an open decision.
 - The execution-pair and quality APIs (`POST /execution-pairs`,
   `POST .../quality`, `GET /execution-pairs/{pairID}`) expose the decision
   surface a remediation consumer reads.
+- **The staged handoff is not implemented by those APIs.** The current
+  [pair request contract](../../contracts/v1/execution-pair-request.schema.json)
+  references a selection, while the resolved `PairInput`
+  requires both base and candidate task specifications when the pair is
+  created. It cannot persist a base-only result, pause for external remediation,
+  then attach a returned candidate to continue that pair. A separate versioned
+  continuation contract and its run/checkpoint integration are still required;
+  the full-pair API remains useful when both immutable subjects are already
+  known. The underlying [pair input](../../services/control/internal/execution/repository.go)
+  is the current implementation boundary, not a published external handoff
+  format.
+- **Generation v1 also assumes both subjects exist at Code time.** The current
+  [`atg.generation` contract](../../contracts/v1/generation.schema.json)
+  requires base and candidate identities plus two subject materializations. A
+  VPE-triggered Code phase that runs before Remediation has produced the
+  candidate therefore needs an explicit staged representation; do not populate
+  a guessed candidate or treat the base as both subjects.
+- **Artifactory is not wired as an artifact backend.** The current production
+  artifact implementation is S3-compatible storage. OCI publication to the
+  TSSC Artifactory is an optional distribution adapter described above, not a
+  current context-transfer path or a second lifecycle authority.
 - The quality-pair projection maps a completed differential run onto a
   canonical pair without new dispatch, gated on operator approval. A completed
   generation run or a patch is not itself a [quality decision](flpath-5049-quality-gates.md).
@@ -195,9 +340,14 @@ transport for this loop remains an open decision.
 3. **Publication mode for test output relative to a remediation change.**
    Update the remediation PR, create a linked test-only PR, attach
    artifacts/checks only, or support all three per policy.
-4. **The loop-back contract.** How a remediation candidate is submitted as a
-   new ATG run and linked to the prior decision and test set, so validation
-   history stays attributable across fix iterations.
+4. **The staged handoff and loop-back contract.** How ATG durably pauses after
+   base validation, delivers and replays the remediation handoff, then accepts a
+   pinned candidate and continues without losing or silently rerunning the base
+   evidence. Decide whether this resumes the same run or creates a linked
+   follow-up run, and how each remediation iteration links to the prior
+   decision, test set, and candidate. Artifactory OCI publication is an
+   available optional transport; its versioned payload, auth, and retention
+   profile are not yet selected.
 5. **Signed-evidence finalization.** Moving `atg.signed_differential` from the
    provisional signature object to the reserved DSSE/in-toto envelope.
 
