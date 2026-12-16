@@ -1,0 +1,5 @@
+bundle: quay.io/rh-ee-tstetson/atg-control@sha256:a3a952603253bbafbe12311ffed3ca89e3f9b102b360c60f09f77d6e7381855c
+task: atg-source-checkout
+tag: flpath-5195-atg-source-checkout-20261216
+tkn_version: 0.47.1
+task_sha256: sha256:6c610cd54513f067637fdf16e5bc01dcb7857f037316a678a2adbfccdbd1f484
