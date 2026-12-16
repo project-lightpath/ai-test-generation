@@ -347,6 +347,10 @@ func (e *Engine) runProbe(ctx context.Context, args []string, limit int64) ([]by
 		return nil, err
 	}
 	if err := e.waitJob(ctx, job.Name, maxDuration(o.deadline, 60)); err != nil {
+		logs, logErr := e.readJobLog(ctx, job, limit)
+		if logErr == nil && len(logs) > 0 {
+			return nil, fmt.Errorf("%w; worker probe output: %s", err, strings.TrimSpace(string(logs)))
+		}
 		return nil, err
 	}
 	return e.readJobLog(ctx, job, limit)
