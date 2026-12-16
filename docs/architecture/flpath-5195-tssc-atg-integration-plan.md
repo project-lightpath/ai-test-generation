@@ -1,8 +1,13 @@
 # FLPATH-5195: ATG on OpenShift and the TSSC unit pipeline
 
-Status: standalone execution and restart recovery passed on OpenShift with a
-synthetic Spring pair. The deployed profile executes already-approved artifacts;
-it does not yet meet the standalone ATG acceptance gate below. TSSC is unchanged.
+Status: A fresh direct-Job `creditcheck` run completed Analyze, Plan, Code,
+review, differential execution, and verified test-only patch publication on
+OpenShift. The opt-in TSSC consumer is implemented and applied, but no
+PipelineRun has been submitted: its GitLab checkout differs from the ATG
+profile's pinned GitHub source, and the fail-closed client correctly blocks the
+mismatch. Resolving that source boundary is the next integration gate. Tekton
+provider work is partial portability work, not a prerequisite for this first
+TSSC demo; it is not composed into production.
 
 ## Fresh Demo Observations
 
@@ -68,23 +73,29 @@ ATG is an independently deployable OpenShift capability. The existing
 `tssc-validated-pattern` demo is its first integration use case, not a runtime
 dependency or the definition of its public contracts. Replace the demo's legacy
 unit-test generation path in place; do not add a parallel pipeline or a separate
-Podman host for the demo. Keep the standalone ATG development flow supported.
+Podman host for the demo. Keep the local Podman one-shot and lightweight Kind
+validation required and Tekton-free.
 
 ## Ownership
 
 | Owner | Responsibility |
 | --- | --- |
 | ATG controller | Admit the request against an authorized profile and immutable source; own Analyze, Plan, Code, and Execute, review and retry decisions, reconciliation, and the verified result. |
-| OpenShift worker runtime | Run individual ATG-authorized attempts as isolated workloads and report attributable observations. Plain Kubernetes Jobs are the MVP primitive selected under FLPATH-5051. |
+| OpenShift Pipelines | Run ATG-authorized worker attempts as isolated TaskRuns using versioned Tasks. Manage task Pods, workspace bindings, and execution status; report observations, not ATG decisions. |
 | TSSC unit pipeline | Keep the existing trigger, checkout, and issue context. Replace the legacy generator with ATG submission and result consumption. Verify and apply the test-only patch; retain the rerun and issue-linked PR gates. |
 
-The [FLPATH-5051 spike](../../experiments/providers/execution-responsibility-split.md#6-comparison-matrix-and-tekton-verdict)
-records the decision: the ATG controller launches `batch/v1` Jobs directly.
-Tekton remains optional for ATG and stays in use for the demo pipeline. The Jobs
-experiment measured less control-plane churn than Tekton for equivalent
-no-op work; it did not validate a live ATG Job launcher. Under this split, the
-TSSC PipelineRun calls the ATG API but does not dispatch ATG workers. A direct
-ATG client uses the same API without TSSC or Tekton.
+**OpenShift backend decision (2026-12-16):** Use Tekton for new OpenShift provider
+work, reusing checkout and task execution patterns from the TSSC blueprints
+without depending on the TSSC deployment or sharing its workspace. This
+supersedes the direct-Job choice for the OpenShift demo in the
+[FLPATH-5051 spike](../../experiments/providers/execution-responsibility-split.md#6-comparison-matrix-and-tekton-verdict).
+The spike measured lower control-plane churn for equivalent no-op Jobs, not the
+operational cost of maintaining a Job orchestration layer. Tekton adds an
+operator dependency and more runtime objects; on TSSC-aligned clusters it reuses
+an existing operational stack. Keep native Jobs for Kind and as the existing
+OpenShift reference, not as an automatic fallback for an in-flight attempt.
+A direct ATG client uses the same API without TSSC. The TSSC PipelineRun calls
+that API; only ATG dispatches its worker TaskRuns.
 
 ## Implementation Sequence
 
@@ -101,9 +112,9 @@ evidence, including quality evaluation wherever the local scenario supports it.
 No fake workers or model responses, injected checkpoints, pre-seeded run state,
 or substitution of pre-generated artifacts for generation. Fixtures and model-free
 checks remain useful during development but do not count as parity evidence.
-Keep the local Podman path working. Backend mechanics may differ; externally
-observable behavior must not. Prove parity without TSSC before switching the
-TSSC consumer.
+Keep the local Podman and Kind paths working. Backend mechanics may differ;
+externally observable behavior must not. Prove parity without TSSC before
+switching the TSSC consumer.
 
 **Bring your own infrastructure:** ATG must be deployable against existing
 PostgreSQL-compatible and S3-compatible services, with operator-supplied
@@ -119,10 +130,114 @@ task must emit and retain ATG run/result/evidence references alongside the
 verified patch. The baseline trace above records the legacy behavior this must
 preserve; it does not gate standalone ATG deployment work.
 
-1. **Define the in-cluster ATG lane.** Implement the Jobs-based split from
-   [FLPATH-5051](https://redhat.atlassian.net/browse/FLPATH-5051) and coordinate
-   deployable packaging with [FLPATH-5054](https://redhat.atlassian.net/browse/FLPATH-5054).
-   Define the Job launcher and reconciliation path alongside
+1. **Establish the Tekton lane before changing the TSSC consumer.** First run a
+   model-free checkout of the exact pinned `creditcheck` commit from
+   `https://github.com/lzspangler/spring-boot-example-application` using the
+    existing TSSC Tekton checkout pattern. Verify DNS, HTTPS, and the resolved
+    commit under the intended ATG service identity, SCC, and egress constraints.
+    Historical TSSC GitLab checkout is a baseline, not proof of GitHub reachability
+    under ATG's policies. Do not treat wider egress as a passing control.
+    **Gate passed 2026-12-16:** TaskRun
+    `atg-creditcheck-checkout-20261216g` (UID
+    `df67eb1e-f703-4729-acc2-bdb3b6baf9e4`) fetched
+    `https://github.com/lzspangler/spring-boot-example-application.git` and
+    reported commit `01a18a1b40e151ffcc1d7bef86bf335f87999750`. Its Pod ran as
+    `atg-demo-run2-maven-worker` under `restricted-v2`, selected
+    `ocp-edge94-worker-1` via the `atg-worker` node selector, and carried the
+    expected `pids.max=256` annotations on `prepare`, `place-scripts`, and
+    `step-checkout`. The temporary egress policy allowed only DNS to
+    `172.30.0.10:53` and `openshift-dns` endpoints on port 5353, plus HTTPS to
+    the resolved GitHub address `20.217.135.5/32`.
+
+    The gate exposed two Tekton-specific constraints. Tekton v1 prunes arbitrary
+    `spec.podTemplate.annotations`; CRI-O PID annotations must be placed on
+    TaskRun metadata, which Tekton copies to the generated Pod; the offline
+    TaskRun renderer now emits these annotations and pins the node selector while
+    disabling service-account token mounting. DNS policy must allow both the DNS
+    Service port 53 and translated DNS Pod endpoint port 5353.
+    The opt-in chart admission branch now validates Tekton-controller-created
+    TaskRun Pods with the same worker service account, node selector, restricted
+    container shape, and exact profile PID limits while preserving native Job
+    checks. A server-side dry-run confirmed that a non-worker Pod cannot spoof
+    the labels used to select per-run egress. The hardened policy was then
+    revalidated by TaskRun `atg-creditcheck-rendered-smoke-20261216h` (UID
+    `3dcf5997-6138-4cf8-9a07-919d88970642`), which fetched the same exact commit
+    with egress scoped to its TaskRun labels. Its Tekton Results record was stored at
+    `atg-demo-flpath-5195/results/3dcf5997-6138-4cf8-9a07-919d88970642` before
+    temporary resource cleanup. The Tekton provider package now renders and
+    reconciles a per-run deny floor plus allowlist, binds both policy UIDs to
+    the TaskRun, rejects overlapping grants, and removes the policies only after
+    run/Pod deletion confirmation. This provider is not composed into the
+    production control service or deployed. The earlier successful TaskRun's Results record remains at
+    `atg-demo-flpath-5195/results/df67eb1e-f703-4729-acc2-bdb3b6baf9e4` before
+    cleanup as well.
+    A final TaskRun, `atg-creditcheck-dn-floor-20261216i` (UID
+    `2c6bb7a0-3143-4369-957d-22158e681663`), fetched the same commit with the
+    rendered selector including `tekton.dev/taskRun`, a per-run deny-all floor,
+    and the DNS/GitHub allowlist. It ran under the same restricted identity and
+    stored its Results record at
+    `atg-demo-flpath-5195/results/2c6bb7a0-3143-4369-957d-22158e681663` before
+    cleanup.
+
+    **ATG-owned bundle resolver gate passed:** the upstream Tekton Catalog
+    `git-clone` v0.7 bundle
+    `gcr.io/tekton-releases/catalog/upstream/git-clone@sha256:f51ca50f1c065acba8290ef14adec8461915ecc5f70a8eb26190c6e8e0ededaf`
+    could not be pulled because GCR returned `DENIED: Unauthenticated request`
+    before worker Pod creation. After approval to publish an ATG-owned bundle,
+    `workers/tekton/tasks/atg-source-checkout.yaml` was packaged with Tekton CLI
+    v0.47.1 and published under tag
+    `quay.io/rh-ee-tstetson/atg-control:flpath-5195-atg-source-checkout-20261216`.
+    The checked-in lock binds Task SHA-256
+    `sha256:6c610cd54513f067637fdf16e5bc01dcb7857f037316a678a2adbfccdbd1f484`
+    to bundle digest
+    `sha256:a3a952603253bbafbe12311ffed3ca89e3f9b102b360c60f09f77d6e7381855c`.
+    Anonymous registry inspection and `tkn bundle list` verified the published
+    digest and Task identity. TaskRun
+    `atg-creditcheck-atg-bundle-20261216k` (UID
+    `d3090951-92cc-40fd-827b-363766c72349`) resolved that digest, fetched commit
+    `01a18a1b40e151ffcc1d7bef86bf335f87999750`, and stored Tekton Results at
+    `atg-demo-flpath-5195/results/d3090951-92cc-40fd-827b-363766c72349` before
+    temporary resource cleanup. The Pod ran as
+    `atg-demo-run2-maven-worker` with `restricted-v2`, atg-worker node selection,
+    `pids.max=256`, a per-TaskRun deny floor, and the narrow DNS/GitHub allowlist.
+    This bundle currently contains only the source-checkout Task; the Maven,
+    generation, preparation, and report worker Tasks and production composition
+    remain outstanding.
+
+    The upstream bundle failure is retained as registry evidence, not as an
+    unresolved gate. The first ATG-owned bundle was published only after the
+    publication scope was explicitly approved.
+
+    The Tekton provider package now exists; next package versioned ATG worker
+    Tasks into an approved digest-addressable bundle, then wire the provider into
+    production composition and package it with
+   [FLPATH-5054](https://redhat.atlassian.net/browse/FLPATH-5054). Bind each
+   authorized dispatch to a stable identity and recorded TaskRun UID; reconcile
+   uncertain creates without relaunching, and verify termination before
+   authorizing a retry. Disable Tekton retries for ATG attempts. Keep networked
+   preparation and offline Maven in separate Pods, using distinct TaskRuns for
+   the ATG-authorized stages; Task steps share a Pod network boundary. Preserve
+   workspace isolation, deadlines, resource and PID limits, and credential
+    scoping. Retain digest-verified reports and observations before Tekton Results
+    GC or cleanup; TaskRun success alone is not an ATG result. Change backend only
+    for fresh dispatches, and reconcile or drain existing Jobs using their
+    original provider. Do not run both providers for the same attempt.
+
+    **Completion contract gate (partial):** completed Tekton observations now
+    carry bounded TaskRun results (100 entries, 4 KiB per name/value, 512 KiB
+    total). PostgreSQL persists them in the fenced observation payload and
+    restores that payload on collection claims, so recovery does not depend on
+    the TaskRun surviving Tekton Results GC. Model-free Go/race checks and the
+    full PostgreSQL integration lane pass; the latter used a disposable
+    loopback-only PostgreSQL 17.6 container that was removed after the run. The
+    production `CompletionProcessor` remains Maven/KubeJob-specific. Still
+    required before backend composition:
+    define and validate the phase result-to-artifact contract, retain and verify
+    report bytes/digests, and implement Tekton cleanup plus provisional/final
+    publication semantics. TaskRun success alone remains insufficient evidence.
+
+   **Direct-Job reference (already implemented):** The launcher and reconciliation
+   path run alongside the
    controller deployment, durable state and artifacts, worker images, and
    least-privilege service identities. Give each authorized attempt a stable
    identity and an isolated workspace. Set deadlines, resource requests and
@@ -205,8 +320,10 @@ preserve; it does not gate standalone ATG deployment work.
    Podman or TSSC workspace dependency belongs in this deployment.
 
    **Standalone lab packaging (FLPATH-5054):** The Helm chart at
-   `deploy/standalone-atg/` installs
-   ATG without TSSC or Tekton. Own the controller, Service, namespaced RBAC,
+    `deploy/standalone-atg/` installs the direct-Job path without TSSC or
+    Tekton, and that path has now completed a fresh model-backed OpenShift run.
+    A Tekton worker backend is optional portability work, not a prerequisite for
+    the first TSSC demo. Own the controller, Service, namespaced RBAC,
    and service accounts; make the OpenShift Route optional. Reference existing
    PostgreSQL, ODF buckets, separate input and evidence credentials, and TLS
    trust rather than provisioning them by default. The controller creates
@@ -215,40 +332,48 @@ preserve; it does not gate standalone ATG deployment work.
     deleting external state. Retain evidence before teardown and stop in-flight
     tasks before removing the controller. Demo GitOps may consume a separate
     lab deployment or an existing ATG endpoint.
-2. **Wire ATG generation before switching TSSC.** The current standalone lab
-   deployment exposes catalog-backed execution pairs by default, not a
-   generation API for a new checkout. Wire the existing Analyze/Plan/Code
-   lifecycle and verified patch-only publication into an opt-in lab profile for
-   the approved TSSC repository. Bind the requested commit to a server-approved profile and
-   TSSC repository. Bind the requested commit to a server-approved profile and
-   prove ATG can acquire that exact source; reject a repository or revision
-   mismatch. Do not use the synthetic smoke catalog or fixture review metadata
-   as admission for a demo request. Make review policy explicit: automated
-   approvals only where authorized for the demo profile, with decision identity
-   and attribution preserved. Prove the direct generation-to-patch flow before
-   routing the live issue trigger to it.
-3. **Replace `ai-generate-tests-unit` in place.** Preserve the trigger, clone
-   `commit` result, source PVC, Maven settings and issue context. Give the task
-   a least-privilege caller identity and a trusted ATG endpoint. Submit broad
-   unit-test intent with the resolved commit, approved profile, and an
-   idempotency key stable across retries of the same submission. Use bounded
-   polling for the durable run and retain run, result, and evidence references.
-   ATG owns review and execution retries; Tekton does not launch ATG workers.
-4. **Verify and apply only the published patch.** Require a terminal usable
-   result. Check manifest and patch digests, source identity against the clone,
-   and declared test-only paths before touching the workspace. Apply without
-   leaving partial edits on rejection. Emit `TESTS_ADDED` as a string count of
-   distinct added test files only after successful application, otherwise `"0"`.
-   Treat a successful no-tests response separately from failure, timeout,
-   unknown outcome, or mismatch: neither opens a PR, but failures retain
-   diagnostics. Preserve the existing Maven rerun and issue-linked PR gate;
-   the rerun verifies the demo workspace, not ATG's publication decision.
-5. **Validate and cut over at a pinned revision.** Run the stubbed Tekton
-   cases below first, then use the existing issue-comment trigger against the
-   approved Spring demo and standalone ATG endpoint. Retain PipelineRun and
-   TaskRun identities, ATG references, test results, and PR URL before GC.
-   Keep the last known-good TSSC revision available for rollback; rollback
-   changes the consumer, not ATG's durable run and evidence state.
+ 2. **Prove the standalone service path before changing TSSC.** Completed for
+    the pinned `creditcheck` revision with a fresh direct-Job request, verified
+    test-only patch, and expected base-fail/candidate-pass differential result.
+    This demonstrates that an independent ATG deployment is useful as the
+    service endpoint TSSC consumes; it does not prove a TSSC PipelineRun.
+  3. **Add an opt-in TSSC consumer path.** The legacy `agentic-test-generation`
+    Pipeline stays unchanged. The new `agentic-test-generation-atg` Pipeline
+    calls ATG through `ai-generate-tests-atg`, using the pinned repo/profile,
+    commit, base branch, and automatic-review mode. Its client has stubbed tests
+    for idempotent submission, usable patch, no tests, failure, and source,
+    path, and digest mismatches. It verifies the final manifest and patch
+     digests before adding only new `src/test/java` files. Eight stub tests,
+     Kustomize rendering, and server-side dry-runs passed.
+  4. **Provision the caller and trigger safely.** The `atg-api-caller` Secret
+     was authorized and copied into `tssc-app-ci`; the `/generate-tests-atg`
+     EventListener trigger and Kustomize bundle are applied. The API compares
+     one static bearer token, so this is shared static authentication rather
+     than a distinct per-consumer authorization identity.
+  5. **Select an issue without duplicating an existing PR.** A prior successful
+     legacy PipelineRun `agentic-test-generation-unit-issue-vkwjq` used GitLab
+     project `development/spring-boot-example-application`, issue IID `7`, added
+     four tests, and opened MR `/-/merge_requests/1` from commit
+     `8d08ccfff213d3046e3ad7e78e0bd4d43b800c6a`. Select a new issue IID or
+     explicitly authorize a second MR for IID 7.
+  6. **Resolve the source identity mismatch before any TSSC submit.** TSSC's
+     GitLab project currently has `main` at commit
+     `8d08ccfff213d3046e3ad7e78e0bd4d43b800c6a`, tree
+     `a94e92ba489665b7cfe121aebbffe6838e88152e`. The ATG profile is pinned to
+     GitHub commit `01a18a1b40e151ffcc1d7bef86bf335f87999750`, tree
+     `c1e0a8d33a60ba807947cfef7802be076895ae72`; GitLab returns 404 for that
+     commit. The trees differ. The fail-closed TSSC client must not submit this
+     pipeline as currently configured. No new GitLab issue has been created and
+     no TSSC PipelineRun has been submitted.
+  7. **Choose a source bridge, then run the first TSSC PipelineRun.** Options
+     are to provide ATG the exact TSSC checkout/revision through a versioned
+     source-input contract, repin ATG to the GitLab project/commit with the
+     required egress and TLS trust, or select a TSSC target whose checkout
+     matches the current GitHub profile. After source identities agree, select
+     a new GitLab issue IID (IID 7 already has MR 1), trigger
+     `/generate-tests-atg`, and verify the ATG run/patch/result references,
+     Maven rerun, and issue-linked PR. Dynamic per-request source commits are
+     not supported yet. Keep the legacy pipeline available for rollback.
 
 ## Standalone OpenShift Result (2026-12-15)
 
@@ -292,8 +417,55 @@ Quay repository under fresh lab tags:
 - Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
 - Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
 
-The images have not yet been deployed or verified on OpenShift. The first real
-generation run has not occurred.
+These tags record the direct-Job checkpoint, not the latest verified controller
+image or the planned Tekton backend. Commits `efbcfdd` and `cbcc933` fixed
+harness identity and the read-only model credential mount. The resulting
+controller image
+(`sha256:6f7a8bbebfcfc41cc6793aec2af8b623e2610f94939b5a1b12b0a3cbd4c25007`)
+reached Ready on OpenShift, and both worker readiness Jobs completed.
+
+The first fresh `creditcheck` (`testgen-run-e1edde677d149ddcbd0fe191ce38a2d0`)
+failed before Analyze or any model call. Its retained `source-command.log` in
+`results/creditcheck/1797390685423/` records `Could not resolve host: github.com`.
+The direct-Job NetworkPolicy allowed DNS in `openshift-dns` only on port 53,
+while the cluster DNS Service `172.30.0.10:53` forwards to DNS Pods listening on
+5353. A narrowly scoped lab override now allows the DNS Service IP on 53 and
+the `openshift-dns` endpoints on 53/5353, UDP/TCP. The next Job-backed run
+resolved GitHub and fetched the pinned source. These egress overrides are in
+the ignored `.kilo/atg-demo-values.yaml`, not yet a tracked lab profile.
+
+Three subsequent fresh runs exposed output-token failures in Analyze and Code
+under the approved 8,192-token limit. The generation worker was tightened
+without increasing that budget: Analyze is now limited to four facts, two
+citations per fact, and bounded concise text; Code returns at most two new test
+files, each capped at 4 KiB. The pinned-SDK tests, network-disabled image suite,
+and worker probes passed. The final amd64 worker is
+`quay.io/rh-ee-tstetson/atg-control@sha256:30b6c953e79eb2d6462f4ed41f14bbc25f501d8c9cf8dd9d2eafe89e20502684`
+(`flpath-5195-generation-analyze-tight-935fee0-amd64`). It completed the fresh
+direct-Job run `testgen-run-d9893aeebbf075c7f22bdd246b641ab8` against profile
+`ssc-java17-maven@1.0.10`, digest
+`sha256:3bd217ac79ba422cc5c846a405fb45dab5567ca027375138345268c22c1b3bc5`,
+and the recorded DeepSeek Flash endpoint/model and unchanged request/token
+policy. Base `01a18a1b40e151ffcc1d7bef86bf335f87999750` had one focused assertion
+failure; candidate `83b6f931c08071133678284548ff19b13f6f8db0` passed. Maven verify
+reported 7 passing plus that assertion on base, and 8 passing on candidate.
+The verified test-only patch adds
+`src/test/java/com/redhat/lightwell/service/CreditCheckQueryEncodingDemoTest.java`
+with patch digest
+`sha256:0b2bbe60904cb01a9b743df968eba30584f6256b662c8e56ef73692f095bbd24`,
+test artifact digest
+`sha256:c9585698b96406f392a7186059d5eec2283e4b5735e8369203fd16b218382644`,
+and final result manifest
+`sha256:fcccfde3fd58e3d290003d5963006d2160c81b2263729065c841cdcbb0a67db6`.
+The bundle is `results/creditcheck/1797456000415/`. This proves a real
+standalone OpenShift patch result on the direct-Job backend; it is not a TSSC
+PipelineRun or full scenario-matrix parity. The manifest still says
+`cleanup_confirmed: false`, even though the successful run's worker Jobs were
+absent afterward, so the API does not yet assert that cleanup proof.
+
+This evidence makes Tekton worker migration non-blocking for the first TSSC
+demo. Keep Tekton as a separate backend/portability track; the successful direct
+Job service path is the transferable service endpoint TSSC needs to call.
 
 Generation-enabled Helm attempts exposed and fixed two startup gates: the
 optional quality-approval ConfigMap item is now conditionally rendered, and Job
@@ -325,19 +497,18 @@ at one node. Apply the chart first with the controller scaled to zero so its
 admission guard is active before any annotated Job can be created. Then label
 only worker 1 with `node-role.kubernetes.io/atg-worker=""` and apply the lab
 MachineConfig/MachineConfigPool; wait for the node to return Ready and the
-custom pool to report Updated before enabling the controller. The manifest and
-admission policy passed OpenShift server-side dry-run, but have not been
-applied. For rollback, scale the controller to zero, remove the custom node
+custom pool to report Updated before enabling the controller. The lab applied
+the manifest and admission guard; worker 1 returned Ready and the pool reported
+Updated. For rollback, scale the controller to zero, remove the custom node
 label, wait for the worker to return to the default pool and become Ready, then
 delete the empty custom pool and MachineConfig. Remove the retained admission
-policy and binding only after the CRI-O drop-in is gone. No scenario request was
-submitted.
+policy and binding only after the CRI-O drop-in is gone.
 
 This CRI-O mechanism is an experimental OpenShift-lab adapter, not a claim that
 Kubernetes provides a portable per-container PID resource. Do not weaken either
-profile limit. After the scoped worker pool is configured, verify visible
-`pids.max` values of exactly 256 and 128 before submitting the approved fresh
-`creditcheck` run. Failed Helm attempts were atomically rolled back.
+profile limit. Before a fresh run on Tekton, verify that its generated Pods
+enforce `pids.max` of exactly 256 and 128 for Maven and generation respectively;
+the direct-Job admission rules do not establish that Tekton Pods comply.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those
@@ -354,27 +525,46 @@ request/token/time limits. Reuse that scope for the supported FLPATH-5195
 scenarios without asking again. Do not exceed the limits, fall back to another
 provider, or parallelize scenario calls. Request new approval only for a
 different endpoint/model, higher budget, or work outside the recorded scope.
-Once the generation-enabled lab is configured, use
-`scripts/deploy_test_atg_ocp.py --allow-model-calls --scenario creditcheck`
-against a freshly deployed generation-enabled lab and retain the complete run
-bundle before tearing down ATG. This is a demo gate, not TSSC cutover or full
-scenario-matrix parity.
+The direct-Job OpenShift demo gate now passes for the pinned `creditcheck`
+revision. Retain the complete run bundle before cleanup; do not advance the
+paused Inkling run. The separate Tekton backend remains unproven for full
+generation/execution and is not a prerequisite for the first TSSC consumer
+demo.
 
 ## Validation
 
-- **Baseline ATG:** Keep the existing contract, controller, worker, and local
-  execution regression lanes. No demo-specific bypass for typed Analyze
+- **Baseline ATG:** Keep the existing contract, controller, worker, Podman
+  one-shot, and model-free Kind regression lanes without Tekton. No demo-specific
+  bypass for typed Analyze
   outcomes, review, source binding, or final verification. Preserve both
   single-revision and differential behavior.
-- **Standalone OpenShift:** The direct successful pair and restart recovery
-  passed. Still exercise failure and cancellation with attributable
-  observations and cleanup. For the TSSC generation gate, prove a new direct
-  request can produce a verified patch without installing the demo.
-- **TSSC consumer:** Use the existing focused Tekton test setup with stubbed
-  ATG responses for usable patch, no tests, and failure or mismatch. Assert no
-  partial changes, Maven rerun before PR on success, and preservation of the
-  issue reference. Then deploy the demo at a known revision and verify the
-  replacement on the approved target using the real in-cluster ATG service.
+- **Standalone OpenShift:** The direct-Job synthetic pair, restart recovery, and
+  one fresh model-backed `creditcheck` patch run passed. Keep Podman and Kind
+  lanes Tekton-free. Tekton checkout and isolation checkpoints are useful, but
+  full Tekton generation/execution, recovery, cancellation, and evidence
+  retention remain a separate portability gate.
+- **TSSC consumer:** A separate `agentic-test-generation-atg` Pipeline and
+  `ai-generate-tests-atg` Task now leave the legacy pipeline unchanged. The
+  standard-library client has eight stub tests covering a digest-bound patch,
+  empty success, failed run, wrong checkout/base branch, wrong path/digest, and
+  idempotent create retry. It verifies the final result manifest and patch
+  digests, applies only newly added `src/test/java` files, and surfaces the
+  cleanup flag without upgrading `false` to success. `kubectl kustomize` and
+  server-side dry-runs pass. The `atg-api-caller` Secret was provisioned in
+  `tssc-app-ci` from the authorized lab token, and the opt-in Pipeline,
+  TriggerTemplate, and `/generate-tests-atg` EventListener are applied. No
+  TSSC PipelineRun has been made. The first demo is pinned to revision
+  `01a18a1b40e151ffcc1d7bef86bf335f87999750` and base branch `main`; the client
+  rejects a different checkout before it submits to ATG. Dynamic per-request
+  commits are not supported by the current server-pinned profile and require
+  separate contract work.
+- **TSSC acceptance:** Choose a new issue IID or authorize a second MR for
+  existing issue 7 (legacy run `agentic-test-generation-unit-issue-vkwjq`
+  already opened MR 1). Then run one issue-linked request at the pinned commit.
+  Verify the same `ATG_RUN_ID`, patch digest, and result reference reach the
+  TSSC Task, Maven `verify` passes with the patch, and `open-pr-tests` creates
+  the issue-linked PR. Do not claim arbitrary-branch support or API-proven
+  cleanup until those contracts are added.
 
 [FLPATH-5195](https://redhat.atlassian.net/browse/FLPATH-5195) owns the focused
 demo replacement and its boundary tests. Track reusable OpenShift deployment
