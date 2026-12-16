@@ -11,7 +11,11 @@ case "${1:-}" in
     test "$(cat /sys/fs/cgroup/memory.max)" = 1073741824
     expected_pids="${ATG_EXPECTED_PIDS_MAX:-128}"
     case "$expected_pids" in *[!0-9]*|'') exit 64 ;; esac
-    test "$(cat /sys/fs/cgroup/pids.max)" = "$expected_pids"
+    actual_pids="$(cat /sys/fs/cgroup/pids.max)"
+    if test "$actual_pids" != "$expected_pids"; then
+      printf 'worker probe: pids.max expected %s, found %s\n' "$expected_pids" "$actual_pids" >&2
+      exit 1
+    fi
     test "$(cat /sys/fs/cgroup/cpu.max)" = '100000 100000'
     test ! -w /opt/atg/entrypoint.sh
     test ! -w /opt

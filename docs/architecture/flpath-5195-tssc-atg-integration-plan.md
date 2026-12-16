@@ -301,12 +301,23 @@ unsuspend retries API resource-version conflicts. The cluster's existing worker
 requests left insufficient CPU for the profile's 2-CPU Maven probe; a separate
 500m Maven/250m generation scheduler request now preserves the profile's 2/1
 CPU limits. The next install scheduled the worker probes but they exited with
-`BackoffLimitExceeded`; the controller now preserves probe output in its startup
-error to identify that worker-level failure. Failed Helm attempts were
-atomically rolled back, and the live verifier did not submit a scenario request.
-The next step is redeploying the diagnostic controller and confirming both
-worker probes become ready before submitting the approved fresh `creditcheck`
-run.
+`BackoffLimitExceeded`. The failure is now identified: the Maven and generation
+probes require `pids.max` of 256 and 128 respectively, while the OpenShift
+container reports `max`. The Job builder cannot set this through the standard
+Pod API, and the worker namespace has no custom `KubeletConfig` or
+`ContainerRuntimeConfig`. Kubernetes' kubelet PID limit is node-configured and
+Pod-wide, so it cannot provide the two distinct profile limits. A test of
+CRI-O's per-container `UnifiedCgroup` annotation was ignored by the current
+runtime. The shell probes now include the expected and observed PID limits in
+their failure output. The diagnostic deployment was scaled to zero to stop the
+startup retry loop; the live verifier did not submit a scenario request.
+
+The OpenShift demo remains gated on trusted per-container PID enforcement being
+enabled and verified for the worker Jobs (for example, by cluster-admin
+configuration of a CRI-O workload annotation for cgroup-v2 `pids.max`). Do not
+relax either profile limit or claim parity without that enforcement. Failed
+Helm attempts were atomically rolled back; the approved fresh `creditcheck` run
+has not been submitted.
 
 The first lab run uses existing PostgreSQL-compatible and S3-compatible
 services. ATG may be redeployed freely; it must not provision or own those

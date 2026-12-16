@@ -20,7 +20,11 @@ case "${1:-}" in
     test "$(id -u)" -ne 0
     test "$(cat /sys/fs/cgroup/memory.max)" = 3221225472
     [[ "$expected_pids_max" =~ ^[0-9]+$ ]]
-    test "$(cat /sys/fs/cgroup/pids.max)" = "$expected_pids_max"
+    actual_pids_max="$(cat /sys/fs/cgroup/pids.max)"
+    if [[ "$actual_pids_max" != "$expected_pids_max" ]]; then
+      printf 'worker probe: pids.max expected %s, found %s\n' "$expected_pids_max" "$actual_pids_max" >&2
+      exit 1
+    fi
     test "$(cat /sys/fs/cgroup/cpu.max)" = '200000 100000'
     test "$(ulimit -f)" = 524288
     test ! -w /opt/atg/worker.sh
