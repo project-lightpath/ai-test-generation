@@ -98,6 +98,13 @@ spec:
            object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup.worker"] == variables.expectedPIDs) ||
           (variables.tektonWorkerShape && variables.containerPIDsMatch)))
       message: ATG worker Pods require the configured per-profile CRI-O PID limit.
+    - expression: >-
+        !has(object.metadata.labels) ||
+        ((!("atg-submission" in object.metadata.labels) && !("atg-task" in object.metadata.labels)) ||
+         (namespaceObject.metadata.name == {{ .Release.Namespace | quote }} && variables.isWorker &&
+          "atg-submission" in object.metadata.labels && "atg-task" in object.metadata.labels &&
+          (variables.nativeWorkerShape || variables.tektonWorkerShape)))
+      message: Only constrained ATG worker Pods may receive per-run egress labels.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

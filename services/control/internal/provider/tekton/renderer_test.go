@@ -10,6 +10,10 @@ import (
 	"testing"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
@@ -129,6 +133,15 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 		{name: "unsupported Tekton container name", mutate: func(config *Config, _ *provider.SubmitRequest) {
 			config.PIDContainerNames = append(config.PIDContainerNames, "sidecar-helper")
 		}},
+		{name: "unrestricted egress CIDR", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0"}}}, Ports: tcpPorts(443)}}
+		}},
+		{name: "unrestricted egress peer", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{Ports: tcpPorts(443)}}
+		}},
+		{name: "unrestricted egress port", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "192.0.2.4/32"}}}}}
+		}},
 		{name: "invalid timeout", mutate: func(config *Config, _ *provider.SubmitRequest) { config.TimeoutSeconds = 0 }},
 		{name: "unvalidated reference name", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionName = "../worker" }},
 		{name: "invalid task digest", mutate: func(_ *Config, request *provider.SubmitRequest) { request.TaskSpecDigest = "sha256:short" }},
@@ -141,6 +154,62 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 				t.Fatal("invalid configuration or identity was accepted")
 			}
 		})
+	}
+}
+
+func TestRenderNetworkPolicyBindsExactTaskRunLabelsAndRestrictedEgress(t *testing.T) {
+	config := validConfig(TaskRunKind, "atg-worker")
+	request := validRequest()
+	run, err := Render(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := RenderNetworkPolicy(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSelector := cloneStringMap(run.Metadata.Labels)
+	wantSelector["tekton.dev/taskRun"] = run.Metadata.Name
+	if policy.APIVersion != "networking.k8s.io/v1" || policy.Kind != "NetworkPolicy" ||
+		policy.Namespace != config.Namespace || policy.Name != networkPolicyName(request) ||
+		!reflect.DeepEqual(policy.Spec.PodSelector.MatchLabels, wantSelector) ||
+		!reflect.DeepEqual(policy.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}) ||
+		!reflect.DeepEqual(policy.Spec.Egress, config.EgressRules) {
+		t.Fatalf("rendered egress policy is not run-bound: %#v", policy)
+	}
+	if policy.Annotations["atg-submission-token-sha256"] != digest(request.SubmissionToken) ||
+		policy.Annotations["atg-taskrun-name"] != run.Metadata.Name ||
+		policy.Annotations["atg-networkpolicy-spec-sha256"] == "" {
+		t.Fatalf("policy provenance annotations are incomplete: %#v", policy.Annotations)
+	}
+}
+
+func TestRenderNetworkPolicyDefaultsToDenyAll(t *testing.T) {
+	config := validConfig(TaskRunKind, "atg-worker")
+	config.EgressRules = nil
+	policy, err := RenderNetworkPolicy(config, validRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Spec.Egress) != 0 || !reflect.DeepEqual(policy.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}) {
+		t.Fatalf("empty egress configuration is not deny-all: %#v", policy.Spec)
+	}
+}
+
+func TestRenderNetworkPoliciesHaveDenyFloorAndBoundedAllowlist(t *testing.T) {
+	config, request := validConfig(TaskRunKind, "atg-worker"), validRequest()
+	isolation, egress, err := RenderNetworkPolicies(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isolation.Name != isolationPolicyName(request) || isolation.Annotations["atg-networkpolicy-mode"] != "deny" ||
+		len(isolation.Spec.Egress) != 0 || len(isolation.Spec.PolicyTypes) != 1 || isolation.Spec.PolicyTypes[0] != networkingv1.PolicyTypeEgress {
+		t.Fatalf("isolation policy is not deny-all: %#v", isolation)
+	}
+	if egress.Name != networkPolicyName(request) || egress.Annotations["atg-networkpolicy-mode"] != "allow" ||
+		len(egress.Spec.Egress) != len(config.EgressRules) ||
+		!reflect.DeepEqual(isolation.Spec.PodSelector, egress.Spec.PodSelector) {
+		t.Fatalf("allowlist is not bound to the same run selector: deny=%#v allow=%#v", isolation.Spec, egress.Spec)
 	}
 }
 
@@ -240,8 +309,43 @@ func validConfig(kind RunKind, definition string) Config {
 		WorkerNodeSelector: map[string]string{"node-role.kubernetes.io/atg-worker": ""},
 		WorkerPIDsLimit:    256,
 		PIDContainerNames:  []string{"prepare", "place-scripts", "step-checkout"},
+		EgressRules:        checkoutEgressRules(),
 		WorkspaceSizeLimit: "8Gi", TimeoutSeconds: 2700,
 	}
+}
+
+func checkoutEgressRules() []networkingv1.NetworkPolicyEgressRule {
+	return []networkingv1.NetworkPolicyEgressRule{
+		{
+			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "172.30.0.10/32"}}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: protocolPointer(corev1.ProtocolUDP), Port: portPointer(53)},
+				{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(53)},
+			},
+		},
+		{
+			To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "openshift-dns"}}}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: protocolPointer(corev1.ProtocolUDP), Port: portPointer(5353)},
+				{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(5353)},
+			},
+		},
+		{
+			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "20.217.135.5/32"}}},
+			Ports: tcpPorts(443),
+		},
+	}
+}
+
+func tcpPorts(port int32) []networkingv1.NetworkPolicyPort {
+	return []networkingv1.NetworkPolicyPort{{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(port)}}
+}
+
+func protocolPointer(value corev1.Protocol) *corev1.Protocol { return &value }
+
+func portPointer(value int32) *intstr.IntOrString {
+	port := intstr.FromInt32(value)
+	return &port
 }
 
 func validRequest() provider.SubmitRequest {

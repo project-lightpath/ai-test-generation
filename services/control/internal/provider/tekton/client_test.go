@@ -52,6 +52,80 @@ func TestDynamicAPICreatesAndReadsNamespacedTaskRun(t *testing.T) {
 	}
 }
 
+func TestDynamicAPICreatesListsAndDeletesNetworkPoliciesWithUIDAndResourceVersion(t *testing.T) {
+	client := newFakeDynamicClient()
+	client.PrependReactor("create", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		object := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		object.SetUID("policy-uid-1")
+		object.SetResourceVersion("policy-rv-1")
+		if err := client.Tracker().Create(networkPoliciesResource, object, "atg-test"); err != nil {
+			return true, nil, err
+		}
+		return true, object, nil
+	})
+	var deleteOptions metav1.DeleteOptions
+	client.PrependReactor("delete", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		deleteAction := action.(k8stesting.DeleteAction)
+		deleteOptions = deleteAction.GetDeleteOptions()
+		if err := client.Tracker().Delete(networkPoliciesResource, "atg-test", deleteAction.GetName()); err != nil {
+			return true, nil, err
+		}
+		return true, nil, nil
+	})
+	api, err := NewDynamicAPI(client, "atg-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := RenderNetworkPolicy(validConfig(TaskRunKind, "atg-worker"), validRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := api.CreateNetworkPolicy(context.Background(), policy)
+	if err != nil || created.UID != "policy-uid-1" || created.ResourceVersion != "policy-rv-1" {
+		t.Fatalf("created policy = %#v, %v", created, err)
+	}
+	got, err := api.GetNetworkPolicy(context.Background(), policy.Name)
+	if err != nil || got.UID != created.UID || got.Annotations["atg-networkpolicy-spec-sha256"] == "" {
+		t.Fatalf("GetNetworkPolicy = %#v, %v", got, err)
+	}
+	listed, err := api.ListNetworkPolicies(context.Background())
+	if err != nil || len(listed) != 1 || listed[0].UID != created.UID {
+		t.Fatalf("ListNetworkPolicies = %#v, %v", listed, err)
+	}
+	stale := got.DeepCopy()
+	stale.ResourceVersion = "stale-rv"
+	if deleted, err := api.DeleteNetworkPolicy(context.Background(), stale); deleted || !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("stale policy deletion = %t, %v", deleted, err)
+	}
+	deleted, err := api.DeleteNetworkPolicy(context.Background(), got)
+	if err != nil || !deleted || deleteOptions.Preconditions == nil ||
+		deleteOptions.Preconditions.UID == nil || *deleteOptions.Preconditions.UID != created.UID ||
+		deleteOptions.Preconditions.ResourceVersion == nil || *deleteOptions.Preconditions.ResourceVersion != created.ResourceVersion {
+		t.Fatalf("policy deletion = %t, %v options=%#v", deleted, err, deleteOptions)
+	}
+	if confirmed, err := api.ConfirmNetworkPolicyDeletion(context.Background(), got); err != nil || !confirmed {
+		t.Fatalf("policy deletion confirmation = %t, %v", confirmed, err)
+	}
+}
+
+func TestDynamicAPICreateNetworkPolicyPreservesUnknownOutcome(t *testing.T) {
+	client := newFakeDynamicClient()
+	client.PrependReactor("create", "networkpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection reset after request")
+	})
+	api, err := NewDynamicAPI(client, "atg-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := RenderNetworkPolicy(validConfig(TaskRunKind, "atg-worker"), validRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.CreateNetworkPolicy(context.Background(), policy); !errors.Is(err, ErrPolicyCreateAckLost) {
+		t.Fatalf("lost policy create acknowledgement = %v", err)
+	}
+}
+
 func TestDynamicAPICreateDistinguishesDefiniteRejectionFromLostAcknowledgement(t *testing.T) {
 	tests := []struct {
 		name string
@@ -294,8 +368,9 @@ func boolPtr(value bool) *bool { return &value }
 
 func newFakeDynamicClient() *dynamicfake.FakeDynamicClient {
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		taskRunsResource:     "TaskRunList",
-		pipelineRunsResource: "PipelineRunList",
-		podsResource:         "PodList",
+		taskRunsResource:        "TaskRunList",
+		pipelineRunsResource:    "PipelineRunList",
+		podsResource:            "PodList",
+		networkPoliciesResource: "NetworkPolicyList",
 	})
 }

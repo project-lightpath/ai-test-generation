@@ -18,10 +18,11 @@ import (
 )
 
 var (
-	tektonGroupVersion   = schema.GroupVersion{Group: "tekton.dev", Version: "v1"}
-	taskRunsResource     = tektonGroupVersion.WithResource("taskruns")
-	pipelineRunsResource = tektonGroupVersion.WithResource("pipelineruns")
-	podsResource         = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	tektonGroupVersion      = schema.GroupVersion{Group: "tekton.dev", Version: "v1"}
+	taskRunsResource        = tektonGroupVersion.WithResource("taskruns")
+	pipelineRunsResource    = tektonGroupVersion.WithResource("pipelineruns")
+	podsResource            = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	networkPoliciesResource = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
 )
 
 // DynamicAPI implements the namespaced Tekton API boundary. It does not create

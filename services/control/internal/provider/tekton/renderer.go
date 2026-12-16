@@ -8,11 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -43,6 +48,7 @@ type Config struct {
 	WorkerNodeSelector map[string]string
 	WorkerPIDsLimit    int
 	PIDContainerNames  []string
+	EgressRules        []networkingv1.NetworkPolicyEgressRule
 	WorkspaceName      string
 	WorkspaceSizeLimit string
 	TimeoutSeconds     int64
@@ -206,6 +212,85 @@ func Marshal(resource Resource) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
+// RenderNetworkPolicy binds the egress boundary to the rendered run labels.
+// The rendered policy is the narrow allowlist; use RenderNetworkPolicies to
+// also create its per-run deny-all floor.
+func RenderNetworkPolicy(config Config, request provider.SubmitRequest) (*networkingv1.NetworkPolicy, error) {
+	_, allow, err := RenderNetworkPolicies(config, request)
+	return allow, err
+}
+
+// RenderNetworkPolicies returns the deny-all floor followed by the allowlist.
+// The floor keeps a worker fail-closed if the allowlist is removed mid-run.
+func RenderNetworkPolicies(config Config, request provider.SubmitRequest) (isolation, allow *networkingv1.NetworkPolicy, err error) {
+	if err := validateConfig(config); err != nil {
+		return nil, nil, err
+	}
+	run, err := Render(config, request)
+	if err != nil {
+		return nil, nil, err
+	}
+	submission := run.Metadata.Labels["atg-submission"]
+	task := run.Metadata.Labels["atg-task"]
+	if submission == "" || task == "" {
+		return nil, nil, ErrInvalidConfig
+	}
+	selector := metav1.LabelSelector{MatchLabels: map[string]string{
+		"atg-submission":     submission,
+		"atg-task":           task,
+		"tekton.dev/taskRun": run.Metadata.Name,
+	}}
+	isolationSpec := networkingv1.NetworkPolicySpec{
+		PodSelector: selector,
+		PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+	}
+	allowSpec := isolationSpec.DeepCopy()
+	if len(config.EgressRules) > 0 {
+		allowSpec.Egress = make([]networkingv1.NetworkPolicyEgressRule, len(config.EgressRules))
+	}
+	for index := range config.EgressRules {
+		config.EgressRules[index].DeepCopyInto(&allowSpec.Egress[index])
+	}
+	isolation, err = renderNetworkPolicy(isolationPolicyName(request), "deny", config.Namespace, run.Metadata.Name, request, isolationSpec)
+	if err != nil {
+		return nil, nil, err
+	}
+	allow, err = renderNetworkPolicy(networkPolicyName(request), "allow", config.Namespace, run.Metadata.Name, request, *allowSpec)
+	if err != nil {
+		return nil, nil, err
+	}
+	return isolation, allow, nil
+}
+
+func renderNetworkPolicy(name, mode, namespace, runName string, request provider.SubmitRequest, spec networkingv1.NetworkPolicySpec) (*networkingv1.NetworkPolicy, error) {
+	specBytes, err := json.Marshal(spec)
+	if err != nil {
+		return nil, fmt.Errorf("marshal Tekton %s egress policy: %w", mode, err)
+	}
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace,
+			Labels: map[string]string{"app.kubernetes.io/name": "atg-tekton-worker"},
+			Annotations: map[string]string{
+				"atg-submission-token-sha256":   digest(request.SubmissionToken),
+				"atg-taskrun-name":              runName,
+				"atg-networkpolicy-mode":        mode,
+				"atg-networkpolicy-spec-sha256": digestBytes(specBytes),
+			},
+		},
+		Spec: spec,
+	}, nil
+}
+
+func isolationPolicyName(request provider.SubmitRequest) string {
+	return "atg-tekton-deny-" + digest("deny:" + request.SubmissionToken)[:24]
+}
+
+func networkPolicyName(request provider.SubmitRequest) string {
+	return "atg-tekton-egress-" + digest("egress:" + request.SubmissionToken)[:24]
+}
+
 // ObservationFromResource normalizes Tekton state without treating a successful
 // run condition as a test verdict. Observation sequence is assigned by the
 // controller's durable claim fence; Tekton resourceVersion remains attributable
@@ -355,12 +440,65 @@ func validateConfig(config Config) error {
 		!quantityPattern.MatchString(config.WorkspaceSizeLimit) || config.TimeoutSeconds < 1 ||
 		config.TimeoutSeconds > 86400 || config.NativeRetries != 0 ||
 		config.WorkerPIDsLimit < 1 || config.WorkerPIDsLimit > 32768 ||
-		len(config.WorkerNodeSelector) == 0 || !validPIDContainerNames(config.PIDContainerNames) {
+		len(config.WorkerNodeSelector) == 0 || !validPIDContainerNames(config.PIDContainerNames) ||
+		validateEgressRules(config.EgressRules) != nil {
 		return ErrInvalidConfig
 	}
 	for key, value := range config.WorkerNodeSelector {
 		if len(validation.IsQualifiedName(key)) != 0 || len(validation.IsValidLabelValue(value)) != 0 {
 			return ErrInvalidConfig
+		}
+	}
+	return nil
+}
+
+func validateEgressRules(rules []networkingv1.NetworkPolicyEgressRule) error {
+	for _, rule := range rules {
+		if len(rule.To) == 0 || len(rule.Ports) == 0 {
+			return ErrInvalidConfig
+		}
+		for _, peer := range rule.To {
+			restricted := false
+			if peer.IPBlock != nil {
+				_, cidr, err := net.ParseCIDR(peer.IPBlock.CIDR)
+				if err != nil || peer.NamespaceSelector != nil || peer.PodSelector != nil {
+					return ErrInvalidConfig
+				}
+				bits, width := cidr.Mask.Size()
+				if width == 0 || bits == 0 {
+					return ErrInvalidConfig
+				}
+				for _, except := range peer.IPBlock.Except {
+					_, excluded, err := net.ParseCIDR(except)
+					exceptBits, exceptWidth := 0, 0
+					if err == nil {
+						exceptBits, exceptWidth = excluded.Mask.Size()
+					}
+					if err != nil || exceptWidth != width || exceptBits < bits || !cidr.Contains(excluded.IP) {
+						return ErrInvalidConfig
+					}
+				}
+				restricted = true
+			}
+			for _, selector := range []*metav1.LabelSelector{peer.NamespaceSelector, peer.PodSelector} {
+				if selector == nil {
+					continue
+				}
+				parsed, err := metav1.LabelSelectorAsSelector(selector)
+				if err != nil || parsed.Empty() {
+					return ErrInvalidConfig
+				}
+				restricted = true
+			}
+			if !restricted {
+				return ErrInvalidConfig
+			}
+		}
+		for _, port := range rule.Ports {
+			if port.Port == nil || port.Port.Type != intstr.Int || port.Port.IntVal < 1 || port.Port.IntVal > 65535 ||
+				port.Protocol != nil && *port.Protocol != corev1.ProtocolTCP && *port.Protocol != corev1.ProtocolUDP {
+				return ErrInvalidConfig
+			}
 		}
 	}
 	return nil

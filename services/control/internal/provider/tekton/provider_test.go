@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestProviderReconcilesCreateAckLossAndRejectsTokenReuse(t *testing.T) {
@@ -33,7 +36,7 @@ func TestProviderReconcilesCreateAckLossAndRejectsTokenReuse(t *testing.T) {
 		t.Fatalf("reconciled observation = %#v, err %v", observation, err)
 	}
 	job, err := providerAdapter.Submit(context.Background(), request)
-	if err != nil || job != observation.Job || api.createCalls != 2 || len(api.resources) != 1 {
+	if err != nil || job != observation.Job || api.createCalls != 1 || len(api.resources) != 1 {
 		t.Fatalf("idempotent submit job=%#v err=%v creates=%d resources=%d", job, err, api.createCalls, len(api.resources))
 	}
 
@@ -41,6 +44,132 @@ func TestProviderReconcilesCreateAckLossAndRejectsTokenReuse(t *testing.T) {
 	conflicting.TaskSpecDigest = testDigest("d")
 	if _, err := providerAdapter.Submit(context.Background(), conflicting); !errors.Is(err, provider.ErrAttemptConflict) {
 		t.Fatalf("token reused with different task spec error = %v", err)
+	}
+}
+
+func TestProviderCreatesEgressPolicyBeforeRunAndCleansItAfterTermination(t *testing.T) {
+	api := newFakeAPI()
+	adapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	request := validRequest()
+	job, err := adapter.Submit(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(api.calls) != 3 || api.calls[0] != "policy-create" || api.calls[1] != "policy-create" || api.calls[2] != "run-create" {
+		t.Fatalf("submission order = %#v, want deny floor and egress policy before TaskRun", api.calls)
+	}
+	run := api.resourceFor(request)
+	policyUID := run.Metadata.Annotations[networkPolicyUIDAnnotation]
+	isolationUID := run.Metadata.Annotations[isolationNetworkPolicyUIDAnnotation]
+	if policyUID == "" || isolationUID == "" || len(api.networkPolicies) != 2 {
+		t.Fatalf("run did not bind the egress policy: annotations=%#v policies=%d", run.Metadata.Annotations, len(api.networkPolicies))
+	}
+	for _, policy := range api.networkPolicies {
+		if policy.Annotations["atg-networkpolicy-mode"] == "deny" && len(policy.Spec.Egress) != 0 {
+			t.Fatalf("isolation policy has egress rules: %#v", policy.Spec)
+		}
+	}
+	request.KnownJob = job
+	api.complete(request)
+	api.cleanupConfirmed = true
+	if err := adapter.Cleanup(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.networkPolicies) != 0 || api.deletePolicyCalls != 2 {
+		t.Fatalf("egress policy was not removed after TaskRun cleanup: policies=%d deletes=%d", len(api.networkPolicies), api.deletePolicyCalls)
+	}
+	if len(api.calls) != 5 || api.calls[3] != "policy-delete:"+networkPolicyName(request) || api.calls[4] != "policy-delete:"+isolationPolicyName(request) {
+		t.Fatalf("policy cleanup ordering = %#v, want allowlist before deny floor", api.calls)
+	}
+}
+
+func TestProviderKeepsDenyFloorIfEgressPolicyDisappears(t *testing.T) {
+	api := newFakeAPI()
+	adapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	request := validRequest()
+	if _, err := adapter.Submit(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	delete(api.networkPolicies, "atg-test/"+networkPolicyName(request))
+	if _, err := adapter.Observe(context.Background(), request); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("missing egress policy was not detected: %v", err)
+	}
+	if _, exists := api.networkPolicies["atg-test/"+isolationPolicyName(request)]; !exists {
+		t.Fatal("per-run deny floor was removed with the egress policy")
+	}
+}
+
+func TestProviderReconcilesNetworkPolicyCreateAcknowledgementLoss(t *testing.T) {
+	api := newFakeAPI()
+	api.losePolicyAck = true
+	adapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	job, err := adapter.Submit(context.Background(), validRequest())
+	if err != nil || job.ID == "" || api.createPolicyCalls != 2 || api.createCalls != 1 || len(api.networkPolicies) != 2 {
+		t.Fatalf("reconciled policy create: job=%#v err=%v policyCreates=%d runCreates=%d policies=%d", job, err, api.createPolicyCalls, api.createCalls, len(api.networkPolicies))
+	}
+}
+
+func TestProviderDoesNotCreateRunWhenPolicyCreateOutcomeCannotBeReconciled(t *testing.T) {
+	api := newFakeAPI()
+	api.losePolicyAck = true
+	api.losePolicyBeforePersist = true
+	adapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	if _, err := adapter.Submit(context.Background(), validRequest()); err == nil {
+		t.Fatal("unreconciled NetworkPolicy create was treated as success")
+	}
+	if api.createCalls != 0 || len(api.resources) != 0 {
+		t.Fatalf("TaskRun created without a confirmed egress policy: creates=%d resources=%d", api.createCalls, len(api.resources))
+	}
+}
+
+func TestProviderRejectsReplacedEgressPolicyUIDOnObserve(t *testing.T) {
+	api := newFakeAPI()
+	adapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	request := validRequest()
+	if _, err := adapter.Submit(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	resource := api.resourceFor(request)
+	policyName := networkPolicyName(request)
+	policy := api.networkPolicies["atg-test/"+policyName].DeepCopy()
+	policy.UID = types.UID("replacement-policy-uid")
+	api.networkPolicies["atg-test/"+policyName] = policy
+	if _, err := adapter.Observe(context.Background(), request); !errors.Is(err, provider.ErrAttemptConflict) {
+		t.Fatalf("replacement egress policy accepted: %v", err)
+	}
+	if api.resourceFor(request).Metadata.UID != resource.Metadata.UID {
+		t.Fatal("policy mismatch mutated the TaskRun")
+	}
+}
+
+func TestProviderRefusesOverlappingEgressPolicyBeforeTaskRunCreation(t *testing.T) {
+	config, request := validConfig(TaskRunKind, "atg-worker"), validRequest()
+	selector, err := RenderNetworkPolicy(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := newFakeAPI()
+	api.networkPolicies["atg-test/other-egress"] = &networkingv1.NetworkPolicy{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{Name: "other-egress", Namespace: "atg-test", UID: types.UID("other-policy-uid"), ResourceVersion: "1"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: selector.Spec.PodSelector.MatchLabels},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress:      checkoutEgressRules(),
+		},
+	}
+	adapter := newTestProvider(t, config, api, &fakeEvidence{durable: true})
+	if _, err := adapter.Submit(context.Background(), request); err == nil {
+		t.Fatal("overlapping egress grant was accepted")
+	}
+	if api.createCalls != 0 || len(api.resources) != 0 {
+		t.Fatalf("TaskRun created despite overlapping egress grant: creates=%d resources=%d", api.createCalls, len(api.resources))
+	}
+	if _, exists := api.networkPolicies["atg-test/"+networkPolicyName(request)]; exists {
+		t.Fatal("unused ATG egress policy was not cleaned after rejection")
+	}
+	if _, exists := api.networkPolicies["atg-test/"+isolationPolicyName(request)]; exists {
+		t.Fatal("unused ATG deny floor was not cleaned after rejection")
 	}
 }
 
@@ -162,12 +291,12 @@ func TestProviderWillNotPruneBeforeEvidenceAndConfirmedTermination(t *testing.T)
 	if _, err := providerAdapter.Submit(context.Background(), request); err != nil {
 		t.Fatal(err)
 	}
-	if err := providerAdapter.Cleanup(context.Background(), request); !errors.Is(err, ErrEvidenceNotDurable) || api.deleteCalls != 0 {
-		t.Fatalf("cleanup before evidence acknowledgement = %v, deletes %d", err, api.deleteCalls)
+	if err := providerAdapter.Cleanup(context.Background(), request); !errors.Is(err, ErrEvidenceNotDurable) || api.deleteCalls != 0 || api.deletePolicyCalls != 0 {
+		t.Fatalf("cleanup before evidence acknowledgement = %v, run deletes %d policy deletes %d", err, api.deleteCalls, api.deletePolicyCalls)
 	}
 	evidence.durable = true
-	if err := providerAdapter.Cleanup(context.Background(), request); !errors.Is(err, ErrCleanupNotReady) || api.deleteCalls != 0 {
-		t.Fatalf("cleanup before termination = %v, deletes %d", err, api.deleteCalls)
+	if err := providerAdapter.Cleanup(context.Background(), request); !errors.Is(err, ErrCleanupNotReady) || api.deleteCalls != 0 || api.deletePolicyCalls != 0 {
+		t.Fatalf("cleanup before termination = %v, run deletes %d policy deletes %d", err, api.deleteCalls, api.deletePolicyCalls)
 	}
 	api.complete(request)
 	if err := providerAdapter.Cleanup(context.Background(), request); !errors.Is(err, ErrCleanupPending) || api.deleteCalls != 1 {
@@ -177,8 +306,8 @@ func TestProviderWillNotPruneBeforeEvidenceAndConfirmedTermination(t *testing.T)
 	if err := providerAdapter.Cleanup(context.Background(), request); err != nil {
 		t.Fatalf("confirmed cleanup: %v", err)
 	}
-	if api.deleteCalls != 2 || len(api.resources) != 0 {
-		t.Fatalf("confirmed cleanup state: deletes=%d resources=%d", api.deleteCalls, len(api.resources))
+	if api.deleteCalls != 2 || api.deletePolicyCalls != 2 || len(api.resources) != 0 || len(api.networkPolicies) != 0 {
+		t.Fatalf("confirmed cleanup state: deletes=%d policyDeletes=%d resources=%d policies=%d", api.deleteCalls, api.deletePolicyCalls, len(api.resources), len(api.networkPolicies))
 	}
 }
 
@@ -205,7 +334,7 @@ func TestCleanupReconcilesOwnedWorkloadsAfterRunDeletionAndRestart(t *testing.T)
 	// Only the fake server's resources survive; neither reconstructed client nor
 	// provider has a process-local record that deletion was requested.
 	restartedAPI := newFakeAPI()
-	restartedAPI.resources, restartedAPI.ownedWorkloads = api.resources, api.ownedWorkloads
+	restartedAPI.resources, restartedAPI.networkPolicies, restartedAPI.ownedWorkloads = api.resources, api.networkPolicies, api.ownedWorkloads
 	adapter = newTestProvider(t, config, restartedAPI, evidence)
 	if err := adapter.Cleanup(context.Background(), request); !errors.Is(err, ErrCleanupPending) || restartedAPI.confirmCalls != 1 || restartedAPI.deleteCalls != 0 {
 		t.Fatalf("restart forgot pending owned workloads: err=%v confirmations=%d deletes=%d", err, restartedAPI.confirmCalls, restartedAPI.deleteCalls)
@@ -263,7 +392,7 @@ func TestProviderAcceptsNestedKeyReorderingButRejectsChangedValue(t *testing.T) 
 		t.Fatalf("known-job reconciliation changed identity: job=%#v err=%v creates=%d", repeated, err, api.createCalls)
 	}
 	request.KnownJob = provider.JobRef{}
-	if repeated, err := adapter.Submit(context.Background(), request); err != nil || repeated != job || api.createCalls != 2 || len(api.resources) != 1 {
+	if repeated, err := adapter.Submit(context.Background(), request); err != nil || repeated != job || api.createCalls != 1 || len(api.resources) != 1 {
 		t.Fatalf("ambiguous-submission reconciliation rejected equivalent spec: job=%#v err=%v creates=%d resources=%d", repeated, err, api.createCalls, len(api.resources))
 	}
 	resource.Spec = bytes.Replace(resource.Spec, []byte(`"sizeLimit":"8Gi"`), []byte(`"sizeLimit":"9Gi"`), 1)
@@ -384,25 +513,103 @@ func (e *fakeEvidence) Durable(context.Context, provider.SubmitRequest) (bool, e
 }
 
 type fakeAPI struct {
-	resources             map[string]Resource
-	ownedWorkloads        map[string]bool
-	createCalls           int
-	cancelCalls           int
-	deleteCalls           int
-	confirmCalls          int
-	confirmedResource     Resource
-	loseCreateAck         bool
-	cleanupConfirmed      bool
-	deleteRunWhilePending bool
-	getErr                error
+	resources               map[string]Resource
+	networkPolicies         map[string]*networkingv1.NetworkPolicy
+	ownedWorkloads          map[string]bool
+	calls                   []string
+	createCalls             int
+	createPolicyCalls       int
+	cancelCalls             int
+	deleteCalls             int
+	deletePolicyCalls       int
+	confirmCalls            int
+	confirmedResource       Resource
+	loseCreateAck           bool
+	losePolicyAck           bool
+	losePolicyBeforePersist bool
+	cleanupConfirmed        bool
+	deleteRunWhilePending   bool
+	getErr                  error
 }
 
 func newFakeAPI() *fakeAPI {
-	return &fakeAPI{resources: make(map[string]Resource), ownedWorkloads: make(map[string]bool)}
+	return &fakeAPI{
+		resources: make(map[string]Resource), networkPolicies: make(map[string]*networkingv1.NetworkPolicy),
+		ownedWorkloads: make(map[string]bool),
+	}
+}
+
+func (a *fakeAPI) CreateNetworkPolicy(_ context.Context, policy *networkingv1.NetworkPolicy) (*networkingv1.NetworkPolicy, error) {
+	a.createPolicyCalls++
+	a.calls = append(a.calls, "policy-create")
+	key := policy.Namespace + "/" + policy.Name
+	if _, exists := a.networkPolicies[key]; exists {
+		return nil, ErrAlreadyExists
+	}
+	created := policy.DeepCopy()
+	created.UID = types.UID("policy-uid-" + policy.Name)
+	created.ResourceVersion = "policy-rv-1"
+	if a.losePolicyAck && a.losePolicyBeforePersist {
+		a.losePolicyAck = false
+		a.losePolicyBeforePersist = false
+		return nil, ErrPolicyCreateAckLost
+	}
+	a.networkPolicies[key] = created
+	if a.losePolicyAck {
+		a.losePolicyAck = false
+		return nil, ErrPolicyCreateAckLost
+	}
+	return created.DeepCopy(), nil
+}
+
+func (a *fakeAPI) GetNetworkPolicy(_ context.Context, name string) (*networkingv1.NetworkPolicy, error) {
+	if a.getErr != nil {
+		return nil, a.getErr
+	}
+	policy, exists := a.networkPolicies["atg-test/"+name]
+	if !exists {
+		return nil, ErrNotFound
+	}
+	return policy.DeepCopy(), nil
+}
+
+func (a *fakeAPI) ListNetworkPolicies(context.Context) ([]networkingv1.NetworkPolicy, error) {
+	policies := make([]networkingv1.NetworkPolicy, 0, len(a.networkPolicies))
+	for _, policy := range a.networkPolicies {
+		policies = append(policies, *policy.DeepCopy())
+	}
+	return policies, nil
+}
+
+func (a *fakeAPI) DeleteNetworkPolicy(ctx context.Context, policy *networkingv1.NetworkPolicy) (bool, error) {
+	a.deletePolicyCalls++
+	a.calls = append(a.calls, "policy-delete:"+policy.Name)
+	key := policy.Namespace + "/" + policy.Name
+	current, exists := a.networkPolicies[key]
+	if !exists {
+		return a.ConfirmNetworkPolicyDeletion(ctx, policy)
+	}
+	if current.UID != policy.UID || current.ResourceVersion != policy.ResourceVersion {
+		return false, provider.ErrAttemptConflict
+	}
+	delete(a.networkPolicies, key)
+	return a.ConfirmNetworkPolicyDeletion(ctx, policy)
+}
+
+func (a *fakeAPI) ConfirmNetworkPolicyDeletion(_ context.Context, policy *networkingv1.NetworkPolicy) (bool, error) {
+	current, exists := a.networkPolicies[policy.Namespace+"/"+policy.Name]
+	if !exists {
+		return true, nil
+	}
+	if current.UID != policy.UID {
+		return false, provider.ErrAttemptConflict
+	}
+	return false, nil
 }
 
 func (a *fakeAPI) CreateRun(_ context.Context, resource Resource) (Resource, error) {
 	a.createCalls++
+	a.calls = append(a.calls, "run-create")
 	key := resourceKey(resource.Metadata.Namespace, resource.Kind, resource.Metadata.Name)
 	if _, exists := a.resources[key]; exists {
 		return Resource{}, ErrAlreadyExists
