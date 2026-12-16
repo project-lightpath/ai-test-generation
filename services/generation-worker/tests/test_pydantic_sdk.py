@@ -136,6 +136,11 @@ class PydanticSDKTests(unittest.TestCase):
                     self.assertEqual(payload["reasoning_effort"], "none")
                     self.assertIn("without assuming a target", json.dumps(payload["messages"]))
                     self.assertEqual("Each source line starts" in json.dumps(payload["messages"]), mode is not None)
+                    schema = json.dumps(payload["tools"][0]["function"]["parameters"])
+                    self.assertIn('"maxItems": 8', schema)
+                    self.assertIn('"maxItems": 4', schema)
+                    self.assertIn('"maxLength": 384', schema)
+                    self.assertIn('"maxLength": 1024', schema)
                 else:
                     self.assertNotIn("service_tier", payload)
                     self.assertNotIn("reasoning_effort", payload)

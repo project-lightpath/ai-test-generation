@@ -18,8 +18,9 @@ from atg_generation_worker.harnesses import (
     AIDER_LIMITATION, INSTRUCTIONS, PROMPT_VERSION, AiderHarness, HarnessFailure, HarnessResponse, PydanticAIHarness,
 )
 from atg_generation_worker.protocol import (
-    MAX_TASK_BYTES, ProtocolError, digest, encode,
-    prompt_bytes, validate_result, validate_task,
+    MAX_ANALYSIS_CITATIONS, MAX_ANALYSIS_FACTS, MAX_ANALYSIS_ITEMS, MAX_ANALYSIS_TEXT_BYTES,
+    MAX_ANALYSIS_SUMMARY_BYTES, MAX_TASK_BYTES, ProtocolError, digest, encode,
+    prompt_bytes, validate_output, validate_result, validate_task,
 )
 from atg_generation_worker.worker import run_task as _run_task, sanitize
 
@@ -73,6 +74,26 @@ def stub_for(phase="analyze", harness="pydantic_ai", response=None):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_analyze_output_is_bounded(self):
+        task = task_for()
+        valid = output_for()
+        validate_output(valid, task, JAVA_JUNIT_V1)
+        cases = {
+            "summary": lambda output: output.update(summary="x" * (MAX_ANALYSIS_SUMMARY_BYTES + 1)),
+            "facts": lambda output: output.update(facts=output["facts"] * (MAX_ANALYSIS_FACTS + 1)),
+            "citations": lambda output: output["facts"][0].update(
+                citations=output["facts"][0]["citations"] * (MAX_ANALYSIS_CITATIONS + 1)),
+            "claim": lambda output: output["facts"][0].update(claim="x" * (MAX_ANALYSIS_TEXT_BYTES + 1)),
+            "gaps": lambda output: output.update(gaps=["scope"] * (MAX_ANALYSIS_ITEMS + 1)),
+            "limitations": lambda output: output.update(limitations=["scope"] * (MAX_ANALYSIS_ITEMS + 1)),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                invalid = output_for()
+                mutate(invalid)
+                with self.assertRaises(ProtocolError):
+                    validate_output(invalid, task, JAVA_JUNIT_V1)
+
     def test_single_revision_finding_is_required_and_bound_to_plan_oracle(self):
         finding = {"id": "initial-balance", "behavior": "Initial balance is observable",
                    "behavior_fact_refs": [1], "expected_behavior": "Assert zero",
@@ -337,7 +358,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v14")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v15")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 
@@ -400,7 +421,8 @@ class WorkerTests(unittest.TestCase):
             return type(model_name, (), {})
         modules = {
             "openai": SimpleNamespace(AsyncOpenAI=FakeClient, APIResponseValidationError=type("ProviderError", (Exception,), {})),
-            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, create_model=create_model,
+            "pydantic": SimpleNamespace(ConfigDict=lambda **kwargs: kwargs, Field=lambda **kwargs: kwargs,
+                                        create_model=create_model,
                                         ValidationError=type("ValidationError", (Exception,), {})),
             "pydantic_ai": SimpleNamespace(Agent=FakeAgent),
             "pydantic_ai.exceptions": SimpleNamespace(**{

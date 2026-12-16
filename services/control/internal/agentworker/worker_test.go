@@ -634,6 +634,44 @@ func TestAnalyzeFindingFactReferencesAreBounded(t *testing.T) {
 	check("needs_evidence")
 }
 
+func TestAnalyzeOutputIsBoundedForApprovedModelBudget(t *testing.T) {
+	content := "expected behavior\n"
+	task := Task{Phase: "analyze", Source: Source{ComparisonMode: "single_revision",
+		Files: []SourceFile{{Path: "README.md", Content: content, Digest: artifact.Digest([]byte(content))}}}}
+	base := Analysis{Outcome: "actionable", Summary: "One finding", Limitations: []string{}, Gaps: []string{},
+		Facts: []Fact{{Claim: "Expected behavior is documented", Citations: []Citation{{Path: "README.md", StartLine: 1, EndLine: 1}}}}}
+	check := func(name string, mutate func(*Analysis)) {
+		t.Helper()
+		analysis := base
+		analysis.Facts = append([]Fact(nil), base.Facts...)
+		analysis.Gaps = append([]string(nil), base.Gaps...)
+		analysis.Limitations = append([]string(nil), base.Limitations...)
+		mutate(&analysis)
+		raw, _ := json.Marshal(analysis)
+		if _, err := validateAnalysisOutput(task, raw); err == nil {
+			t.Errorf("%s output exceeded its Analyze bounds but was accepted", name)
+		}
+	}
+	valid, _ := json.Marshal(base)
+	if _, err := validateAnalysisOutput(task, valid); err != nil {
+		t.Fatalf("valid bounded Analyze output rejected: %v", err)
+	}
+	check("summary", func(a *Analysis) { a.Summary = strings.Repeat("x", maxAnalysisSummaryBytes+1) })
+	check("facts", func(a *Analysis) {
+		for len(a.Facts) <= maxAnalysisFacts {
+			a.Facts = append(a.Facts, base.Facts[0])
+		}
+	})
+	check("citations", func(a *Analysis) {
+		for len(a.Facts[0].Citations) <= maxAnalysisCitations {
+			a.Facts[0].Citations = append(a.Facts[0].Citations, base.Facts[0].Citations[0])
+		}
+	})
+	check("claim", func(a *Analysis) { a.Facts[0].Claim = strings.Repeat("x", maxAnalysisTextBytes+1) })
+	check("gaps", func(a *Analysis) { a.Gaps = make([]string, maxAnalysisItems+1) })
+	check("limitations", func(a *Analysis) { a.Limitations = make([]string, maxAnalysisItems+1) })
+}
+
 func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
 	w, f, r, store := fixture(t)
 	f.lostCreate, f.lostStart, f.lostAdmit, f.lostSeal = true, true, true, true
