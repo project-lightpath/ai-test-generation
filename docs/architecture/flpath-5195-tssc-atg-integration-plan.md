@@ -288,9 +288,9 @@ profile-limited probes and the pinned-SDK suite, with worker-side credential
 redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
-- Controller: `quay.io/rh-ee-tstetson/atg-control@sha256:680526c3eacdf2773c9c8258f2b3a957ce8026f80bee96ce47094b82054e7d69` (empty-catalog lab, retryable suspended-Job activation, separate scheduler CPU requests, failed-probe log diagnostics)
-- Maven worker: `quay.io/rh-ee-tstetson/atg-control@sha256:bd798930b5fa2e6c7a0895e70a40e50335f4a4bd1a4a41587432bf844b103177`
-- Pydantic generation worker: `quay.io/rh-ee-tstetson/atg-control@sha256:7e3dce58b799e5f976799ee93df831b38f69ed05e2859a0d93f4f14cb38f3592`
+- Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
+- Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
+- Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
 
 The images have not yet been deployed or verified on OpenShift. The first real
 generation run has not occurred.
