@@ -107,6 +107,7 @@ type Claim struct {
 	RetryAuthorization *RetryAuthorization
 	Provider           provider.Identity
 	ProviderJob        provider.JobRef
+	LastObservation    *provider.Observation
 }
 
 type RetryDecision struct {

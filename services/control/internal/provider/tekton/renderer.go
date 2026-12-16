@@ -73,9 +73,10 @@ type ObjectMeta struct {
 }
 
 type ResourceStatus struct {
-	Conditions     []Condition `json:"conditions,omitempty"`
-	StartTime      *time.Time  `json:"startTime,omitempty"`
-	CompletionTime *time.Time  `json:"completionTime,omitempty"`
+	Conditions     []Condition           `json:"conditions,omitempty"`
+	StartTime      *time.Time            `json:"startTime,omitempty"`
+	CompletionTime *time.Time            `json:"completionTime,omitempty"`
+	Results        []provider.TaskResult `json:"results,omitempty"`
 }
 
 type Condition struct {
@@ -313,6 +314,12 @@ func ObservationFromResource(expected Resource, request provider.SubmitRequest, 
 		TaskSpecDigest: request.TaskSpecDigest, ProfileID: request.ProfileID, ProfileVersion: request.ProfileVersion,
 		ProfileDigest: request.ProfileDigest, Job: provider.JobRef{ID: resource.Metadata.Namespace + "/" + resource.Metadata.Name + ":" + resource.Metadata.UID},
 		ProviderRevision: resource.Metadata.ResourceVersion, ObservedAt: observedAt.UTC(),
+	}
+	if resource.Status != nil {
+		observation.TaskResults = append([]provider.TaskResult(nil), resource.Status.Results...)
+	}
+	if err := provider.ValidateTaskResults(observation.TaskResults); err != nil {
+		return provider.Observation{}, fmt.Errorf("invalid Tekton task results: %w", err)
 	}
 	condition := succeededCondition(resource.Status)
 	cancelRequested := runCancellationRequested(resource.Spec)

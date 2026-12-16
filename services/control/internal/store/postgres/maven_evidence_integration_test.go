@@ -109,13 +109,15 @@ func TestPostgresCompletedAttemptSchedulesCollectionClaim(t *testing.T) {
 	store, _, claim, now := lifecycleAttempt(t)
 	ctx := t.Context()
 	completed := testObservation(t, claim, uint64(claim.FencingToken), provider.StatusCompleted, claim.ProviderJob, now)
+	completed.TaskResults = []provider.TaskResult{{Name: "commit", Value: "0123456789abcdef"}}
 	if err := store.RecordObservation(ctx, claim, completed, now, time.Second); err != nil {
 		t.Fatal(err)
 	}
 
 	collection, err := store.ClaimNext(ctx, "collection-controller", claim.Provider, now.Add(time.Second), time.Minute, time.Second)
 	if err != nil || collection == nil || collection.Action != execution.ActionCollect || collection.AttemptID != claim.AttemptID ||
-		collection.ProviderJob != claim.ProviderJob || collection.TaskRevision != 4 || !collection.StartedAt.Equal(now) {
+		collection.ProviderJob != claim.ProviderJob || collection.TaskRevision != 4 || !collection.StartedAt.Equal(now) ||
+		collection.LastObservation == nil || len(collection.LastObservation.TaskResults) != 1 || collection.LastObservation.TaskResults[0] != completed.TaskResults[0] {
 		if collection == nil {
 			t.Fatalf("completed attempt collection claim is nil: %v", err)
 		}
@@ -130,5 +132,8 @@ func TestPostgresCompletedAttemptSchedulesCollectionClaim(t *testing.T) {
 	retry, err := store.ClaimNext(ctx, "collection-retry", claim.Provider, now.Add(3*time.Second), time.Minute, time.Second)
 	if err != nil || retry == nil || retry.Action != execution.ActionCollect || retry.AttemptID != claim.AttemptID || retry.FencingToken != collection.FencingToken+1 {
 		t.Fatalf("recovered collection claim = %#v, %v; want same attempt with a new fence", retry, err)
+	}
+	if retry.LastObservation == nil || len(retry.LastObservation.TaskResults) != 1 || retry.LastObservation.TaskResults[0] != completed.TaskResults[0] {
+		t.Fatalf("recovered collection lost provider results: %#v", retry.LastObservation)
 	}
 }

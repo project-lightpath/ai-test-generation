@@ -24,7 +24,7 @@ type dueAttempt struct {
 	providerIdentity   []byte
 	providerJobID      string
 	fencingToken       int64
-	latestObservation  string
+	latestObservation  []byte
 	retryAuthorization []byte
 }
 
@@ -98,12 +98,26 @@ func (s *Store) ClaimNext(ctx context.Context, holder string, providerID provide
 	if active.providerJobID != "" {
 		claim.ProviderJob = provider.JobRef{ID: active.providerJobID}
 	}
+	if len(active.latestObservation) != 0 {
+		var observation provider.Observation
+		if err := json.Unmarshal(active.latestObservation, &observation); err != nil {
+			return nil, fmt.Errorf("decode latest provider observation: %w", err)
+		}
+		claim.LastObservation = &observation
+	}
 	switch {
 	case active.task.CancelRequestedAt != nil || active.task.Status == "cancel_requested" || active.attemptStatus == "cancel_requested":
 		claim.Action = execution.ActionCancel
 	case active.attemptStatus == "prepared":
 		claim.Action = execution.ActionSubmit
 	case active.attemptStatus == "completed" && active.task.Status == "collecting":
+		if claim.LastObservation == nil || claim.LastObservation.Status != provider.StatusCompleted ||
+			claim.LastObservation.Job != claim.ProviderJob || claim.LastObservation.Sequence == 0 {
+			return nil, provider.ErrObservationConflict
+		}
+		if err := provider.ValidateTaskResults(claim.LastObservation.TaskResults); err != nil {
+			return nil, fmt.Errorf("validate persisted provider task results: %w", err)
+		}
 		claim.Action = execution.ActionCollect
 	case active.attemptStatus == "submission_unknown", active.attemptStatus == "submitted", active.attemptStatus == "running", active.attemptStatus == "outcome_unknown":
 		claim.Action = execution.ActionObserve
@@ -162,11 +176,11 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		       a.attempt_id, a.attempt_number, a.task_spec_digest, a.submission_token, a.status,
 		       a.provider_id, a.provider_identity_bytes, COALESCE(a.provider_job_id, ''), a.fencing_token, a.started_at,
 		       COALESCE(a.retry_authorization_bytes, ''::bytea),
-	       COALESCE(o.status, '')
+	       COALESCE(o.payload_bytes, ''::bytea)
 		FROM execution_tasks t
 		JOIN execution_attempts a ON a.attempt_id = t.active_attempt_id
 		LEFT JOIN LATERAL (
-			SELECT (convert_from(payload_bytes, 'UTF8')::jsonb ->> 'status') AS status, sequence
+			SELECT payload_bytes, sequence
 			FROM execution_provider_observations WHERE attempt_id = a.attempt_id
 			ORDER BY sequence DESC LIMIT 1
 		) o ON TRUE

@@ -225,6 +225,31 @@ func TestProviderJobIdentityIncludesResourceUID(t *testing.T) {
 	}
 }
 
+func TestObservationFromResourceCarriesTaskRunResults(t *testing.T) {
+	config, request := validConfig(TaskRunKind, "atg-worker"), validRequest()
+	expected, err := Render(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := expected
+	actual.Metadata.UID = "taskrun-uid-1"
+	actual.Metadata.ResourceVersion = "opaque-rv-1"
+	actual.Status = &ResourceStatus{
+		CompletionTime: timePointer(time.Date(2026, time.December, 16, 19, 0, 0, 0, time.UTC)),
+		Conditions:     []Condition{{Type: "Succeeded", Status: "True", Reason: "Succeeded"}},
+		Results:        []provider.TaskResult{{Name: "commit", Value: "0123456789abcdef"}},
+	}
+	observation, err := ObservationFromResource(expected, request, actual, time.Date(2026, time.December, 16, 19, 0, 1, 0, time.UTC))
+	if err != nil || len(observation.TaskResults) != 1 || observation.TaskResults[0] != actual.Status.Results[0] {
+		t.Fatalf("observation task results = %#v, %v", observation.TaskResults, err)
+	}
+
+	actual.Status.Results = []provider.TaskResult{{Name: "commit", Value: strings.Repeat("x", provider.MaxTaskResultValue+1)}}
+	if _, err := ObservationFromResource(expected, request, actual, time.Now().UTC()); err == nil {
+		t.Fatal("oversized TaskRun result was accepted")
+	}
+}
+
 func TestProviderRejectsReplacementUIDBeforeSideEffects(t *testing.T) {
 	for _, operation := range []string{"submit", "cancel", "cleanup"} {
 		t.Run(operation, func(t *testing.T) {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 )
@@ -129,6 +131,43 @@ type SubmissionError struct {
 	Err            error
 }
 
+const (
+	MaxTaskResults      = 100
+	MaxTaskResultName   = 256
+	MaxTaskResultValue  = 4096
+	MaxTaskResultsBytes = 512 * 1024
+)
+
+// TaskResult is a bounded provider-produced result value. It remains
+// untrusted data until a phase-specific completion adapter validates it.
+type TaskResult struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+func ValidateTaskResults(results []TaskResult) error {
+	if len(results) > MaxTaskResults {
+		return fmt.Errorf("provider task result count exceeds limit")
+	}
+	seen := make(map[string]struct{}, len(results))
+	totalBytes := 0
+	for _, result := range results {
+		if result.Name == "" || strings.TrimSpace(result.Name) != result.Name || len(result.Name) > MaxTaskResultName || !utf8.ValidString(result.Name) ||
+			len(result.Value) > MaxTaskResultValue || !utf8.ValidString(result.Value) {
+			return fmt.Errorf("provider task result is invalid or exceeds size limit")
+		}
+		if _, exists := seen[result.Name]; exists {
+			return fmt.Errorf("provider task result name is duplicated")
+		}
+		seen[result.Name] = struct{}{}
+		totalBytes += len(result.Name) + len(result.Value)
+		if totalBytes > MaxTaskResultsBytes {
+			return fmt.Errorf("provider task results exceed total size limit")
+		}
+	}
+	return nil
+}
+
 func (e *SubmissionError) Error() string {
 	if e.Err != nil {
 		return e.Err.Error()
@@ -141,15 +180,16 @@ func (e *SubmissionError) Unwrap() error {
 }
 
 type Observation struct {
-	SubmissionToken string `json:"submission_token"`
-	TaskID          string `json:"task_id"`
-	AttemptID       string `json:"attempt_id"`
-	TaskSpecDigest  string `json:"task_spec_digest"`
-	ProfileID       string `json:"profile_id"`
-	ProfileVersion  string `json:"profile_version"`
-	ProfileDigest   string `json:"profile_digest"`
-	Job             JobRef `json:"job"`
-	Sequence        uint64 `json:"sequence"`
+	SubmissionToken string       `json:"submission_token"`
+	TaskID          string       `json:"task_id"`
+	AttemptID       string       `json:"attempt_id"`
+	TaskSpecDigest  string       `json:"task_spec_digest"`
+	ProfileID       string       `json:"profile_id"`
+	ProfileVersion  string       `json:"profile_version"`
+	ProfileDigest   string       `json:"profile_digest"`
+	Job             JobRef       `json:"job"`
+	TaskResults     []TaskResult `json:"task_results,omitempty"`
+	Sequence        uint64       `json:"sequence"`
 	// ProviderRevision is an opaque native version; Sequence is controller-fenced.
 	ProviderRevision     string    `json:"provider_revision,omitempty"`
 	Status               Status    `json:"status"`
@@ -167,6 +207,9 @@ func (o Observation) ValidateFor(request SubmitRequest) error {
 		o.ProfileVersion != request.ProfileVersion || o.ProfileDigest != request.ProfileDigest ||
 		request.KnownJob.ID != "" && o.Job != request.KnownJob {
 		return ErrObservationConflict
+	}
+	if err := ValidateTaskResults(o.TaskResults); err != nil {
+		return fmt.Errorf("provider task results: %w", err)
 	}
 	return nil
 }

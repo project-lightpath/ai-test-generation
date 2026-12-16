@@ -52,6 +52,40 @@ func TestDynamicAPICreatesAndReadsNamespacedTaskRun(t *testing.T) {
 	}
 }
 
+func TestDynamicAPIReadsTaskRunResults(t *testing.T) {
+	client := newFakeDynamicClient()
+	resource, err := Render(validConfig(TaskRunKind, "atg-worker"), validRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object unstructured.Unstructured
+	if err := json.Unmarshal(encoded, &object.Object); err != nil {
+		t.Fatal(err)
+	}
+	object.SetUID("taskrun-uid-results")
+	object.SetResourceVersion("17")
+	if err := unstructured.SetNestedSlice(object.Object, []any{
+		map[string]any{"name": "commit", "value": "0123456789abcdef"},
+	}, "status", "results"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Tracker().Create(taskRunsResource, &object, resource.Metadata.Namespace); err != nil {
+		t.Fatal(err)
+	}
+	api, err := NewDynamicAPI(client, resource.Metadata.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := api.GetRun(context.Background(), resource.Metadata.Namespace, TaskRunKind, resource.Metadata.Name)
+	if err != nil || got.Status == nil || len(got.Status.Results) != 1 || got.Status.Results[0] != (provider.TaskResult{Name: "commit", Value: "0123456789abcdef"}) {
+		t.Fatalf("TaskRun status results = %#v, %v", got.Status, err)
+	}
+}
+
 func TestDynamicAPICreatesListsAndDeletesNetworkPoliciesWithUIDAndResourceVersion(t *testing.T) {
 	client := newFakeDynamicClient()
 	client.PrependReactor("create", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
