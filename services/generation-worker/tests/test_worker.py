@@ -13,7 +13,10 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from atg_generation_worker import __main__ as cli
-from atg_generation_worker.adapters.java_junit_v1 import JAVA_JUNIT_V1, REVIEW_LIMITATION
+from atg_generation_worker.adapters.java_junit_v1 import (
+    JAVA_JUNIT_V1, MAX_CODE_FILE_CHARS, MAX_CODE_LIMITATIONS, MAX_CODE_SUMMARY_CHARS,
+    MAX_CODE_TEST_IDS, MAX_TEST_FILES, MAX_UNIMPLEMENTED_SCENARIOS, REVIEW_LIMITATION,
+)
 from atg_generation_worker.harnesses import (
     AIDER_LIMITATION, INSTRUCTIONS, PROMPT_VERSION, AiderHarness, HarnessFailure, HarnessResponse, PydanticAIHarness,
 )
@@ -358,7 +361,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Only the provided output-submission tool", INSTRUCTIONS)
         self.assertIn("No execution, shell, browsing, or repository-access tools", INSTRUCTIONS)
         self.assertNotIn("final_result", INSTRUCTIONS)
-        self.assertEqual(PROMPT_VERSION, "generation-stage-v15")
+        self.assertEqual(PROMPT_VERSION, "generation-stage-v16")
         self.assertIn("src/test/java", JAVA_JUNIT_V1.instructions)
         self.assertIn("package.TestClass", JAVA_JUNIT_V1.instructions)
 
@@ -608,7 +611,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
 
     def test_code_file_bound_matches_canonical_generation(self):
-        for count in (0, 1, 10, 11, 32, 33):
+        for count in (0, 1, 2, 3, 4):
             with self.subTest(count=count):
                 task = task_for("code")
                 scenario = task["prior"]["plan"]["scenarios"][0]
@@ -620,7 +623,28 @@ class WorkerTests(unittest.TestCase):
                 output["suggested_test_ids"] = [f"example.Generated{i}Test#test1" for i in range(count)]
                 adapter, _ = stub_for("code", response=HarnessResponse(encode(output)))
                 result = run_task(encode(task), allow_model_calls=True, harness=adapter)
-                self.assertEqual(result["status"], "completed" if 1 <= count <= 10 else "inconclusive")
+                self.assertEqual(result["status"], "completed" if 1 <= count <= MAX_TEST_FILES else "inconclusive")
+
+    def test_code_output_is_bounded_for_approved_model_budget(self):
+        task = task_for("code")
+        cases = {
+            "summary": lambda output: output.update(summary="x" * (MAX_CODE_SUMMARY_CHARS + 1)),
+            "limitations": lambda output: output.update(limitations=["scope"] * (MAX_CODE_LIMITATIONS + 1)),
+            "files": lambda output: output.update(files=output["files"] * (MAX_TEST_FILES + 1)),
+            "file content": lambda output: output["files"][0].update(content="x" * (MAX_CODE_FILE_CHARS + 1) + "\n"),
+            "test IDs": lambda output: output.update(
+                suggested_test_ids=[f"example.AccountTest#test{i}" for i in range(MAX_CODE_TEST_IDS + 1)]),
+            "unimplemented scenarios": lambda output: output.update(unimplemented_scenarios=[
+                {"name": f"scenario{i}", "reason": "not implemented"}
+                for i in range(MAX_UNIMPLEMENTED_SCENARIOS + 1)]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                output = output_for("code")
+                mutate(output)
+                adapter, _ = stub_for("code", response=HarnessResponse(encode(output)))
+                result = run_task(encode(task), allow_model_calls=True, harness=adapter)
+                self.assertEqual(result["status"], "inconclusive")
 
     def test_plan_supports_test_levels_and_structured_expected_outcomes(self):
         output = output_for("plan")

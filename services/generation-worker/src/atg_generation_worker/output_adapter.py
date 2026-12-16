@@ -10,7 +10,8 @@ class OutputAdapter(Protocol):
     instructions: str
     review_limitation: str
 
-    def build_output_type(self, phase: str, *, config: Any, create_model: Callable, finding_id: str = "") -> Any:
+    def build_output_type(self, phase: str, *, config: Any, create_model: Callable, finding_id: str = "",
+                          field: Callable | None = None) -> Any:
         """Build the Pydantic output model for adapter-owned phases."""
 
     def validate_output(self, output: dict, task: dict) -> None:

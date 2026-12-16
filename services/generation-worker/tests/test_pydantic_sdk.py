@@ -141,6 +141,14 @@ class PydanticSDKTests(unittest.TestCase):
                     self.assertIn('"maxItems": 4', schema)
                     self.assertIn('"maxLength": 384', schema)
                     self.assertIn('"maxLength": 1024', schema)
+                elif phase == "code":
+                    schema = json.dumps(payload["tools"][0]["function"]["parameters"])
+                    self.assertIn('"maxItems": 2', schema)
+                    self.assertIn('"maxItems": 8', schema)
+                    self.assertIn('"maxItems": 16', schema)
+                    self.assertIn('"maxLength": 4096', schema)
+                    self.assertIn('"maxLength": 240', schema)
+                    self.assertIn('"maxLength": 1024', schema)
                 else:
                     self.assertNotIn("service_tier", payload)
                     self.assertNotIn("reasoning_effort", payload)

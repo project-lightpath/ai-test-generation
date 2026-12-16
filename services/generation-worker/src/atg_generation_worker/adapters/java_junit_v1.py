@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from ..protocol import (
     ProtocolError,
@@ -17,7 +17,13 @@ TEST_PATH = r"src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Te
 TEST_ID = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*"
 TARGET_SYMBOL = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+#[A-Za-z_$][A-Za-z0-9_$]*"
 TEST_LEVELS = ("unit", "integration", "functional", "end_to_end")
-MAX_TEST_FILES = 10
+MAX_TEST_FILES = 2
+MAX_CODE_FILE_CHARS = 4096
+MAX_CODE_TEST_IDS = 16
+MAX_CODE_LIMITATIONS = 8
+MAX_CODE_TEXT_CHARS = 384
+MAX_CODE_SUMMARY_CHARS = 1024
+MAX_UNIMPLEMENTED_SCENARIOS = 8
 EXPECTED_OUTCOMES = ("pass", "fail", "any")
 REVIEW_LIMITATION = (
     "Human review required; suggested_test_ids are non-authoritative. "
@@ -25,7 +31,7 @@ REVIEW_LIMITATION = (
 )
 
 JAVA_JUNIT_INSTRUCTIONS = (
-    "Java/JUnit policy: generate at most 10 new src/test/java/*Test.java files. "
+    "Java/JUnit policy: generate at most two new src/test/java/*Test.java files, each no more than 4096 characters. "
     "Suggested test IDs are non-authoritative and require explicit human review. "
     "Use package.TestClass#methodName identifiers without parentheses, matching the "
     "generated file's package, class, and test method. For explicit Plan quality "
@@ -40,7 +46,10 @@ JAVA_JUNIT_INSTRUCTIONS = (
     "mapping cannot be specified, and preserve the gap. These are proposed mappings, "
     "not approval or observed outcomes. The execution profile is unit-only: implement "
     "only unit scenarios and account for every planned scenario with its planned "
-    "test_path or an unimplemented_scenarios entry naming it and giving a bounded reason."
+    "test_path or an unimplemented_scenarios entry naming it and giving a bounded reason. Keep Code output compact: "
+    "at most 16 suggested test IDs, eight limitations and eight unimplemented scenarios; keep the summary at most "
+    "1024 characters and each limitation, scenario reason, and generated file at its schema limit. "
+    "If planned coverage will not fit, state the gap instead of enlarging or truncating the patch."
 )
 
 
@@ -49,7 +58,7 @@ class JavaJUnitV1Adapter:
     instructions = JAVA_JUNIT_INSTRUCTIONS
     review_limitation = REVIEW_LIMITATION
 
-    def build_output_type(self, phase: str, *, config, create_model, finding_id: str = ""):
+    def build_output_type(self, phase: str, *, config, create_model, finding_id: str = "", field=None):
         if phase == "analyze":
             return None
 
@@ -69,19 +78,32 @@ class JavaJUnitV1Adapter:
                 # A validated prior finding supplies one permitted value; unbound Plans omit the field.
                 fields["finding_id"] = (Literal[finding_id], ...)
         elif phase == "code":
+            if field is None:
+                raise ValueError("Code output bounds require Pydantic Field")
+            code_text = Annotated[str, field(min_length=1, max_length=MAX_CODE_TEXT_CHARS)]
+            code_summary = Annotated[str, field(min_length=1, max_length=MAX_CODE_SUMMARY_CHARS)]
+            code_limitations = Annotated[list[code_text], field(max_length=MAX_CODE_LIMITATIONS)]
+            file_path = Annotated[str, field(min_length=1, max_length=240)]
+            file_content = Annotated[str, field(min_length=1, max_length=MAX_CODE_FILE_CHARS)]
             generated_file = create_model("JavaJUnitGeneratedFile", __config__=config,
-                                          path=(str, ...), content=(str, ...))
+                                          path=(file_path, ...), content=(file_content, ...))
             unimplemented = create_model("UnimplementedScenario", __config__=config,
-                                         name=(str, ...), reason=(str, ...))
+                                         name=(Annotated[str, field(min_length=1, max_length=128)], ...),
+                                         reason=(code_text, ...))
+            generated_files = Annotated[list[generated_file], field(min_length=1, max_length=MAX_TEST_FILES)]
+            suggested_ids = Annotated[list[Annotated[str, field(max_length=512)]], field(max_length=MAX_CODE_TEST_IDS)]
+            unimplemented_scenarios = Annotated[list[unimplemented], field(max_length=MAX_UNIMPLEMENTED_SCENARIOS)]
             fields = {
-                "files": (list[generated_file], ...),
-                "suggested_test_ids": (list[str], ...),
-                "unimplemented_scenarios": (list[unimplemented], []),
+                "files": (generated_files, ...),
+                "suggested_test_ids": (suggested_ids, ...),
+                "unimplemented_scenarios": (unimplemented_scenarios, []),
             }
         else:
             raise ValueError("unsupported_generation_phase")
-        return create_model("GenerationOutput", __config__=config, summary=(str, ...),
-                            limitations=(list[str], ...), **fields)
+        summary_type = code_summary if phase == "code" else str
+        limitations_type = code_limitations if phase == "code" else list[str]
+        return create_model("GenerationOutput", __config__=config, summary=(summary_type, ...),
+                            limitations=(limitations_type, ...), **fields)
 
     def validate_output(self, output: dict, task: dict) -> None:
         phase = task["phase"]
@@ -91,8 +113,16 @@ class JavaJUnitV1Adapter:
         if phase == "plan" and task["source"].get("finding_binding"):
             required.add("finding_id")
         _object(output, required, {"unimplemented_scenarios"} if phase == "code" else frozenset())
-        _text(output["summary"])
-        _strings(output["limitations"])
+        if phase == "code":
+            _text(output["summary"], MAX_CODE_SUMMARY_CHARS * 4)
+            if len(output["summary"]) > MAX_CODE_SUMMARY_CHARS:
+                raise ProtocolError("code_summary_bounds")
+            _strings(output["limitations"], maximum=MAX_CODE_TEXT_CHARS * 4, items_maximum=MAX_CODE_LIMITATIONS)
+            if any(len(value) > MAX_CODE_TEXT_CHARS for value in output["limitations"]):
+                raise ProtocolError("code_limitation_bounds")
+        else:
+            _text(output["summary"])
+            _strings(output["limitations"])
         source = {item["path"]: item["content"] for item in task["source"]["files"]}
 
         if phase == "plan":
@@ -161,7 +191,8 @@ class JavaJUnitV1Adapter:
 
     def _validate_code(self, output: dict, task: dict, source: dict[str, str]) -> None:
         try:
-            _strings(output["suggested_test_ids"], pattern=TEST_ID, maximum=512, unique=True)
+            _strings(output["suggested_test_ids"], pattern=TEST_ID, maximum=512, unique=True,
+                     items_maximum=MAX_CODE_TEST_IDS)
         except ProtocolError as error:
             if str(error) == "string_pattern":
                 raise ProtocolError("invalid_suggested_test_id") from None
@@ -175,10 +206,14 @@ class JavaJUnitV1Adapter:
         if unimplemented and scenarios is None:
             raise ProtocolError("unimplemented_without_plan")
         accounted = set()
-        for entry in _array(unimplemented, maximum=128):
+        for entry in _array(unimplemented, maximum=MAX_UNIMPLEMENTED_SCENARIOS):
             _object(entry, {"name", "reason"})
-            _text(entry["name"])
-            _text(entry["reason"])
+            _text(entry["name"], 128 * 4)
+            if len(entry["name"]) > 128:
+                raise ProtocolError("unimplemented_name_bounds")
+            _text(entry["reason"], MAX_CODE_TEXT_CHARS * 4)
+            if len(entry["reason"]) > MAX_CODE_TEXT_CHARS:
+                raise ProtocolError("unimplemented_reason_bounds")
             if entry["name"] not in ({scenario["name"] for scenario in scenarios.values()}
                                       if scenarios is not None else ()):
                 raise ProtocolError("unknown_scenario")
@@ -190,8 +225,8 @@ class JavaJUnitV1Adapter:
         for item in _array(output["files"], minimum=1, maximum=MAX_TEST_FILES):
             _object(item, {"path", "content"})
             path = _test_path(item["path"])
-            content = _text(item["content"], 128 * 1024)
-            if len(content.encode("utf-8")) > 128 * 1024 or not content.endswith("\n"):
+            content = _text(item["content"], MAX_CODE_FILE_CHARS)
+            if len(content) > MAX_CODE_FILE_CHARS or len(content.encode("utf-8")) > MAX_CODE_FILE_CHARS or not content.endswith("\n"):
                 raise ProtocolError("test_content_bounds")
             if scenarios is not None:
                 scenario = scenarios.get(path)

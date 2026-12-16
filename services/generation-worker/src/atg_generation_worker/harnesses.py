@@ -21,7 +21,7 @@ from .protocol import (
 )
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v15"
+PROMPT_VERSION = "generation-stage-v16"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -216,7 +216,8 @@ class PydanticAIHarness:
             if task["phase"] == "plan" and task["source"].get("finding_binding"):
                 analysis = task["prior"]["analysis"]
                 fields["finding_id"] = analysis["finding"]["id"]
-            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model, **fields)
+            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model,
+                                                    field=Field, **fields)
         empty_output = create_model("EmptyOutput", __config__=config)
         response_type = create_model("ModelResponse", __config__=config,
                                      status=(Literal["completed", "blocked", "inconclusive"], ...),
