@@ -321,9 +321,17 @@ inherits worker MachineConfigs and installs the CRI-O workload drop-in. The
 planned pool targets only worker 1; worker 0 (NooBaa primary) and worker 2
 (stateful lab and platform services) remain in the default pool. The
 server-side drain dry-run for worker 1 passed, and the custom pool caps updates
-at one node. The manifest and admission policy passed OpenShift server-side
-dry-run, but have not been applied. The diagnostic deployment remains scaled to
-zero, and no scenario request was submitted.
+at one node. Apply the chart first with the controller scaled to zero so its
+admission guard is active before any annotated Job can be created. Then label
+only worker 1 with `node-role.kubernetes.io/atg-worker=""` and apply the lab
+MachineConfig/MachineConfigPool; wait for the node to return Ready and the
+custom pool to report Updated before enabling the controller. The manifest and
+admission policy passed OpenShift server-side dry-run, but have not been
+applied. For rollback, scale the controller to zero, remove the custom node
+label, wait for the worker to return to the default pool and become Ready, then
+delete the empty custom pool and MachineConfig. Remove the retained admission
+policy and binding only after the CRI-O drop-in is gone. No scenario request was
+submitted.
 
 This CRI-O mechanism is an experimental OpenShift-lab adapter, not a claim that
 Kubernetes provides a portable per-container PID resource. Do not weaken either
