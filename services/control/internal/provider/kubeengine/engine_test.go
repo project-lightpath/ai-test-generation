@@ -227,7 +227,7 @@ func TestGenerationProbeMountsCredentialReadOnlyForReadinessValidation(t *testin
 		}
 	}
 	for _, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if mount.Name == "model-credential" && mount.MountPath == "/run/atg-secret" && mount.ReadOnly {
+		if mount.Name == "model-credential" && mount.MountPath == "/run/atg-secret/credential" && mount.SubPath == "credential" && mount.ReadOnly {
 			foundReadOnlyMount = true
 		}
 	}
@@ -334,7 +334,7 @@ func TestGenerationWorkJobMountsModelCredentialReadOnly(t *testing.T) {
 		}
 	}
 	for _, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
-		if mount.Name == "model-credential" && mount.MountPath == "/run/atg-secret" && mount.ReadOnly {
+		if mount.Name == "model-credential" && mount.MountPath == "/run/atg-secret/credential" && mount.SubPath == "credential" && mount.ReadOnly {
 			foundReadOnlyMount = true
 		}
 	}

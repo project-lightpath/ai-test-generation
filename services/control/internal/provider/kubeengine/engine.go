@@ -433,7 +433,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	}
 	if e.config.ModelCredentialSecret != "" && e.config.WorkerLabel == "generation-v8" {
 		volumes = append(volumes, corev1.Volume{Name: "model-credential", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: e.config.ModelCredentialSecret, Items: []corev1.KeyToPath{{Key: e.config.ModelCredentialKey, Path: "credential"}}, DefaultMode: int32ptr(0o440)}}})
-		mounts = append(mounts, corev1.VolumeMount{Name: "model-credential", MountPath: "/run/atg-secret", ReadOnly: true})
+		mounts = append(mounts, corev1.VolumeMount{Name: "model-credential", MountPath: "/run/atg-secret/credential", SubPath: "credential", ReadOnly: true})
 		env = append(env, corev1.EnvVar{Name: "ATG_MODEL_CREDENTIAL_FILE", Value: "/run/atg-secret/credential"})
 	}
 	env = append(env, corev1.EnvVar{Name: "ATG_EXPECTED_PIDS_MAX", Value: strconv.Itoa(options.pids)})
