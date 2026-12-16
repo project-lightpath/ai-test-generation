@@ -198,7 +198,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	}
 	generationRunner, err := kubeengine.New(kubeengine.Config{
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.generationService,
-		Image: config.generationImage, WorkerLabel: "generation-v8", RequiredSCC: getenv("ATG_REQUIRED_SCC"),
+		Image: config.generationImage, WorkerLabel: "generation-v8", WorkerHarness: policy.Harness, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.generationEgress, ModelCredentialSecret: config.generationCredential, ModelCredentialKey: config.generationKey,
 		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
 		PodPIDsLimit: config.generationPIDsLimit, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",

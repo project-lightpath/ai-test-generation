@@ -59,6 +59,7 @@ type Config struct {
 	ServiceAccount        string
 	Image                 string
 	WorkerLabel           string
+	WorkerHarness         string
 	RequiredSCC           string
 	ImagePullSecrets      []corev1.LocalObjectReference
 	Egress                []networkingv1.NetworkPolicyEgressRule
@@ -94,6 +95,12 @@ func New(config Config, executor Executor) (*Engine, error) {
 	}
 	if config.PIDLimitMode != PIDLimitModeCRIOLab || len(config.NodeSelector) == 0 {
 		return nil, errors.New("Kubernetes worker requires an explicit CRI-O PID enforcer and worker node selector")
+	}
+	if config.WorkerLabel == "generation-v8" && config.WorkerHarness != "pydantic_ai" && config.WorkerHarness != "aider" {
+		return nil, errors.New("Kubernetes generation worker requires a supported harness identity")
+	}
+	if config.WorkerHarness != "" && config.WorkerHarness != "pydantic_ai" && config.WorkerHarness != "aider" {
+		return nil, errors.New("Kubernetes worker has an unsupported harness identity")
 	}
 	if _, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{MatchLabels: config.NodeSelector}); err != nil {
 		return nil, errors.New("invalid Kubernetes worker node selector")
@@ -204,6 +211,10 @@ func (e *Engine) imageCommand(args []string) ([]byte, error) {
 	if len(args) != 3 || args[1] != "inspect" || (args[2] != e.config.Image && args[2] != e.imageID) {
 		return nil, exit(1, errors.New("image is not the configured digest"))
 	}
+	imageLabels := map[string]string{"io.lightpath.atg.worker": e.config.WorkerLabel}
+	if e.config.WorkerHarness != "" {
+		imageLabels["io.lightpath.atg.harness"] = e.config.WorkerHarness
+	}
 	image := []struct {
 		ID     string `json:"Id"`
 		Config struct {
@@ -211,7 +222,7 @@ func (e *Engine) imageCommand(args []string) ([]byte, error) {
 		} `json:"Config"`
 	}{{ID: e.imageID, Config: struct {
 		Labels map[string]string `json:"Labels"`
-	}{Labels: map[string]string{"io.lightpath.atg.worker": e.config.WorkerLabel}}}}
+	}{Labels: imageLabels}}}
 	return json.Marshal(image)
 }
 

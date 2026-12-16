@@ -1,6 +1,7 @@
 package kubeengine
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -30,7 +31,7 @@ func newTestEngine(t *testing.T, policies ...*networkingv1.NetworkPolicy) *Engin
 	}
 	engine, err := New(Config{
 		RESTConfig: &rest.Config{}, Client: client, Namespace: "workers", ServiceAccount: "worker",
-		Image: "registry.example/worker@sha256:" + strings.Repeat("a", 64), WorkerLabel: "generation-v8",
+		Image: "registry.example/worker@sha256:" + strings.Repeat("a", 64), WorkerLabel: "generation-v8", WorkerHarness: "pydantic_ai",
 		RequiredSCC: "restricted-v2", PodPIDsLimit: 128, PIDLimitMode: PIDLimitModeCRIOLab,
 		NodeSelector: map[string]string{"node-role.kubernetes.io/atg-worker": ""},
 	}, nil)
@@ -38,6 +39,28 @@ func newTestEngine(t *testing.T, policies ...*networkingv1.NetworkPolicy) *Engin
 		t.Fatal(err)
 	}
 	return engine
+}
+
+func TestImageInspectReturnsConfiguredWorkerHarnessIdentity(t *testing.T) {
+	engine := newTestEngine(t)
+	raw, err := engine.Run(t.Context(), nil, 4096, "image", "inspect", engine.config.Image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var images []struct {
+		ID     string `json:"Id"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(raw, &images); err != nil {
+		t.Fatal(err)
+	}
+	if len(images) != 1 || images[0].ID != engine.imageID ||
+		images[0].Config.Labels["io.lightpath.atg.worker"] != "generation-v8" ||
+		images[0].Config.Labels["io.lightpath.atg.harness"] != "pydantic_ai" {
+		t.Fatalf("image inspect identity = %s, want configured generation worker and harness labels", raw)
+	}
 }
 
 func TestNewAcceptsGenerationPIDProfile(t *testing.T) {
@@ -49,9 +72,11 @@ func TestNewAcceptsGenerationPIDProfile(t *testing.T) {
 func TestNewRequiresExplicitCRIOLimitAndNodeSelector(t *testing.T) {
 	base := newTestEngine(t)
 	for name, mutate := range map[string]func(*Config){
-		"missing enforcement":   func(config *Config) { config.PIDLimitMode = "" },
-		"missing node selector": func(config *Config) { config.NodeSelector = nil },
-		"invalid node selector": func(config *Config) { config.NodeSelector = map[string]string{"bad label key!": "atg"} },
+		"missing enforcement":            func(config *Config) { config.PIDLimitMode = "" },
+		"missing node selector":          func(config *Config) { config.NodeSelector = nil },
+		"invalid node selector":          func(config *Config) { config.NodeSelector = map[string]string{"bad label key!": "atg"} },
+		"missing generation harness":     func(config *Config) { config.WorkerHarness = "" },
+		"unsupported generation harness": func(config *Config) { config.WorkerHarness = "unknown" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := base.config
