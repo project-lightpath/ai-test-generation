@@ -91,6 +91,12 @@ testGeneration:
   tenantID: ""
   admissionAuthorizationRef: ""
   baseBranch: main
+  # When true, callers must carry the immutable source revision per request;
+  # the profile continues to pin the repository origin.
+  requestPinnedSource: false
+  # Optional ConfigMap (key ca.crt) trusted by the execution worker when it
+  # clones the request-bound repository origin over TLS.
+  sourceCAConfigMap: ""
 
 authentication:
   apiAudience: atg-api

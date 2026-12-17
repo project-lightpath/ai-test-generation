@@ -267,6 +267,14 @@ spec:
               value: {{ .Values.testGeneration.tenantID | quote }}
             - name: ATG_TESTGEN_ADMISSION_AUTHORIZATION_REF
               value: {{ .Values.testGeneration.admissionAuthorizationRef | quote }}
+            {{- if .Values.testGeneration.requestPinnedSource }}
+            - name: ATG_TESTGEN_REQUEST_PINNED_SOURCE
+              value: "true"
+            {{- end }}
+            {{- with .Values.testGeneration.sourceCAConfigMap }}
+            - name: ATG_TESTGEN_SOURCE_CA_CONFIG_MAP
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
           volumeMounts:
             - name: catalog
