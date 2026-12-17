@@ -241,6 +241,39 @@ func TestGenerationProbeMountsCredentialReadOnlyForReadinessValidation(t *testin
 	}
 }
 
+func TestSourceCAConfigMapBindsGitTrustStore(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.SourceCAConfigMap = "atg-git-ca"
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "ca-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := job.Spec.Template.Spec
+	var foundVolume, foundMount, foundEnv bool
+	for _, volume := range pod.Volumes {
+		if volume.Name == "source-ca" && volume.ConfigMap != nil && volume.ConfigMap.Name == "atg-git-ca" && len(volume.ConfigMap.Items) == 1 && volume.ConfigMap.Items[0].Key == "ca.crt" {
+			foundVolume = true
+		}
+	}
+	for _, mount := range pod.Containers[0].VolumeMounts {
+		if mount.Name == "source-ca" && mount.MountPath == "/etc/atg-source-ca" && mount.ReadOnly {
+			foundMount = true
+		}
+	}
+	for _, env := range pod.Containers[0].Env {
+		if env.Name == "GIT_SSL_CAINFO" && env.Value == "/etc/atg-source-ca/ca.crt" {
+			foundEnv = true
+		}
+	}
+	if !foundVolume || !foundMount || !foundEnv {
+		t.Fatalf("source CA binding incomplete: volume=%t mount=%t env=%t", foundVolume, foundMount, foundEnv)
+	}
+}
+
 func TestWorkerJobCreationIsSuspendedUntilExplicitStart(t *testing.T) {
 	engine := newTestEngine(t)
 	job, err := engine.createJob(t.Context(), jobOptions{

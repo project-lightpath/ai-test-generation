@@ -24,17 +24,18 @@ import (
 var ErrExternalOperationsDisabled = errors.New("generation external operations are disabled")
 
 type Config struct {
-	Engine            string
-	Runner            workerengine.Runner
-	Image             string
-	OutputAdapterID   string
-	Policy            Policy
-	PhaseOutput       PhaseOutputCodec
-	Artifacts         artifact.Store
-	SourceEvidence    func(context.Context, string) ([]string, error)
-	CredentialFile    string
-	CredentialMounted bool
-	AllowModelCalls   bool
+	Engine              string
+	Runner              workerengine.Runner
+	Image               string
+	OutputAdapterID     string
+	Policy              Policy
+	PhaseOutput         PhaseOutputCodec
+	Artifacts           artifact.Store
+	SourceEvidence      func(context.Context, string) ([]string, error)
+	CredentialFile      string
+	CredentialMounted   bool
+	AllowModelCalls     bool
+	RequestPinnedSource bool
 }
 
 type Worker struct {
@@ -49,6 +50,7 @@ type Worker struct {
 	credentialFile               string
 	credentialMounted            bool
 	allowModelCalls              bool
+	requestPinned                bool
 	secrets                      []string
 	operationGate                chan struct{}
 }
@@ -88,7 +90,7 @@ func New(c Config) (*Worker, error) {
 	if c.CredentialMounted && c.CredentialFile != "" || !c.CredentialMounted && c.CredentialFile == "" {
 		return nil, errors.New("generation credential source configuration is inconsistent")
 	}
-	return &Worker{exec: runner, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, credentialMounted: c.CredentialMounted, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
+	return &Worker{exec: runner, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, credentialMounted: c.CredentialMounted, allowModelCalls: c.AllowModelCalls, requestPinned: c.RequestPinnedSource, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func (w *Worker) allowed() error {

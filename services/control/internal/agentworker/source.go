@@ -69,8 +69,11 @@ func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source,
 	}
 	// The callback is the run-ownership boundary; the retained profile and source
 	// identity independently bind repository, commit, tree and immutable image.
+	// Under request-pinned source the profile anchors the repository origin and
+	// execution recipe; the immutable commit is the request revision, already
+	// bound to the resolved source and the clone-verified identity above.
 	p, sourceImage, err := w.sourceProfile(ctx, r.Request.ProfileDigest)
-	if err != nil || sourceImage != selected.ImageID || p.RepositoryURL != r.Request.RepositoryURL || p.Commit != r.ResolvedCommit || p.ID != r.Request.ProfileID || p.Version != r.Request.ProfileVersion || p.Subdirectory != r.Request.Subdirectory {
+	if err != nil || sourceImage != selected.ImageID || p.RepositoryURL != r.Request.RepositoryURL || (!w.requestPinned && p.Commit != r.ResolvedCommit) || p.ID != r.Request.ProfileID || p.Version != r.Request.ProfileVersion || p.Subdirectory != r.Request.Subdirectory {
 		return Source{}, fmt.Errorf("source profile differs from request")
 	}
 	identity, err := w.get(ctx, selected.Artifacts["source-identity"], 1024)
@@ -104,7 +107,7 @@ func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source,
 	if err != nil {
 		return Source{}, err
 	}
-	return Source{ComparisonMode: profileComparisonMode(p), FindingBinding: p.ExecutionPair == nil, RepositoryURL: p.RepositoryURL, Commit: p.Commit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
+	return Source{ComparisonMode: profileComparisonMode(p), FindingBinding: p.ExecutionPair == nil, RepositoryURL: p.RepositoryURL, Commit: r.ResolvedCommit, TreeID: parts[1], ArtifactRef: archiveRef, Files: files}, nil
 }
 
 func profileComparisonMode(p localworker.Profile) string {

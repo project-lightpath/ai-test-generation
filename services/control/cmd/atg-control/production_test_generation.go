@@ -60,6 +60,8 @@ type productionTestGenerationConfig struct {
 	workerNodeSelector   map[string]string
 	executionPIDsLimit   int
 	generationPIDsLimit  int
+	requestPinnedSource  bool
+	sourceCAConfigMap    string
 }
 
 func loadProductionTestGenerationConfig(getenv func(string) string) (productionTestGenerationConfig, error) {
@@ -152,6 +154,18 @@ func loadProductionTestGenerationConfig(getenv func(string) string) (productionT
 	if err != nil || kubejob.ValidatePreparationEgress(config.generationEgress) != nil {
 		return productionTestGenerationConfig{}, errors.New("test-generation model egress must be explicit and restricted")
 	}
+	switch getenv("ATG_TESTGEN_REQUEST_PINNED_SOURCE") {
+	case "":
+		config.requestPinnedSource = false
+	case "true":
+		config.requestPinnedSource = true
+	default:
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_REQUEST_PINNED_SOURCE must be \"true\" when set")
+	}
+	config.sourceCAConfigMap = getenv("ATG_TESTGEN_SOURCE_CA_CONFIG_MAP")
+	if config.sourceCAConfigMap != "" && !kubernetesName.MatchString(config.sourceCAConfigMap) {
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_SOURCE_CA_CONFIG_MAP must be a Kubernetes config map name")
+	}
 	return config, nil
 }
 
@@ -180,15 +194,19 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.executionService,
 		Image: config.executionImage, WorkerLabel: profile.WorkerRecipe, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.executionEgress, PodPIDsLimit: profile.Sandbox.PIDs,
-		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
+		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector, SourceCAConfigMap: config.sourceCAConfigMap,
 		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
 		MaxWork: fmt.Sprintf("%dMi", profile.Sandbox.WorkspaceMiB), MaxTemp: fmt.Sprintf("%dMi", profile.Sandbox.TemporaryMiB),
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes Maven worker: %w", err)
 	}
+	if config.requestPinnedSource && profile.ExecutionPair != nil {
+		return nil, nil, "", errors.New("request-pinned source requires a single-revision execution profile")
+	}
 	worker, err := localworker.New(localworker.Config{
 		Engine: "kubernetes", Runner: mavenRunner.Run, Image: config.executionImage, Profile: profile, Artifacts: objects,
+		RequestPinnedSource: config.requestPinnedSource,
 	})
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure test-generation execution worker: %w", err)
@@ -209,7 +227,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	generation, err := agentworker.New(agentworker.Config{
 		Runner: generationRunner.Run, Image: config.generationImage, OutputAdapterID: profile.GenerationAdapter,
 		Policy: policy, PhaseOutput: phaseAdapter, Artifacts: objects, SourceEvidence: worker.RunEvidence,
-		CredentialMounted: true, AllowModelCalls: true,
+		CredentialMounted: true, AllowModelCalls: true, RequestPinnedSource: config.requestPinnedSource,
 	})
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes model worker: %w", err)
@@ -245,7 +263,8 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	}
 	apiConfig := httpapi.TestGenerationConfig{
 		BearerToken: config.bearerToken, RepositoryURL: profile.RepositoryURL, PinnedRevision: profile.Commit,
-		DefaultBaseBranch: getenv("ATG_TESTGEN_BASE_BRANCH"), Subdirectory: profile.Subdirectory,
+		RequestPinnedSource: config.requestPinnedSource,
+		DefaultBaseBranch:   getenv("ATG_TESTGEN_BASE_BRANCH"), Subdirectory: profile.Subdirectory,
 		ProfileID: profile.ID, ProfileVersion: profile.Version, ProfileDigest: worker.ProfileDigest(),
 		MaxAttempts: config.maxAttempts, InputMode: testgenflow.InputModeModelGeneration,
 		CompletionMode: testgenflow.CompletionModePatchOnly, GenerationPolicyDigest: generation.PolicyDigest(),

@@ -65,6 +65,7 @@ type Config struct {
 	Egress                []networkingv1.NetworkPolicyEgressRule
 	ModelCredentialSecret string
 	ModelCredentialKey    string
+	SourceCAConfigMap     string
 	PodPIDsLimit          int
 	PIDLimitMode          string
 	NodeSelector          map[string]string
@@ -430,6 +431,17 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	env := append([]corev1.EnvVar(nil), options.env...)
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "GIT_CONFIG", "SCM_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "OPENAI_API_KEY"} {
 		env = append(env, corev1.EnvVar{Name: key, Value: ""})
+	}
+	if e.config.SourceCAConfigMap != "" {
+		// Trust anchor for cloning the request-bound repository origin over
+		// TLS (for example a lab Git route with a private certificate
+		// authority). The worker harness verifies the fetched commit against
+		// the request revision regardless of the transport trust store.
+		volumes = append(volumes, corev1.Volume{Name: "source-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: e.config.SourceCAConfigMap}, Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+		}}})
+		mounts = append(mounts, corev1.VolumeMount{Name: "source-ca", MountPath: "/etc/atg-source-ca", ReadOnly: true})
+		env = append(env, corev1.EnvVar{Name: "GIT_SSL_CAINFO", Value: "/etc/atg-source-ca/ca.crt"})
 	}
 	if e.config.ModelCredentialSecret != "" && e.config.WorkerLabel == "generation-v8" {
 		volumes = append(volumes, corev1.Volume{Name: "model-credential", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: e.config.ModelCredentialSecret, Items: []corev1.KeyToPath{{Key: e.config.ModelCredentialKey, Path: "credential"}}, DefaultMode: int32ptr(0o440)}}})

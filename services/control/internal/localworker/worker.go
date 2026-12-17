@@ -19,11 +19,12 @@ import (
 )
 
 type Config struct {
-	Engine    string
-	Runner    workerengine.Runner
-	Image     string
-	Profile   Profile
-	Artifacts artifact.Store
+	Engine              string
+	Runner              workerengine.Runner
+	Image               string
+	Profile             Profile
+	Artifacts           artifact.Store
+	RequestPinnedSource bool
 }
 type Worker struct {
 	mu             sync.Mutex
@@ -34,6 +35,7 @@ type Worker struct {
 	store          artifact.Store
 	boundDigest    atomic.Value
 	operationGate  chan struct{}
+	requestPinned  bool
 }
 
 // ProfileDigest identifies the retained profile AND immutable local image ID.
@@ -68,6 +70,9 @@ func New(c Config) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.RequestPinnedSource && p.ExecutionPair != nil {
+		return nil, fmt.Errorf("request-pinned source requires a single-revision profile")
+	}
 	if c.Engine == "" {
 		c.Engine = "podman"
 	}
@@ -78,7 +83,7 @@ func New(c Config) (*Worker, error) {
 	if runner == nil {
 		runner = engineRunner(c.Engine)
 	}
-	return &Worker{exec: runner, engine: c.Engine, image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1)}, nil
+	return &Worker{exec: runner, engine: c.Engine, image: c.Image, profile: p, store: c.Artifacts, operationGate: make(chan struct{}, 1), requestPinned: c.RequestPinnedSource}, nil
 }
 
 func digestJSON(v any) string { raw, _ := json.Marshal(v); return artifact.Digest(raw) }
@@ -95,6 +100,18 @@ func (w *Worker) validateRequest(r testgenflow.WorkRequest) error {
 	if (r.Request.InputMode != testgenflow.InputModeArtifactInput && r.Request.InputMode != testgenflow.InputModeModelGeneration) || r.Request.CompletionMode != testgenflow.CompletionModePatchOnly {
 		return fmt.Errorf("local worker requires an explicit development input mode and patch-only policy")
 	}
+	if w.requestPinned {
+		// The profile anchors the repository origin and execution recipe; the
+		// immutable commit is carried by the request and verified against the
+		// cloned source by the worker harness and the resolved-source event.
+		if w.ProfileDigest() == "" || r.RunID == "" || r.IdempotencyKey == "" || len(r.RunID) > 256 || len(r.IdempotencyKey) > 1024 || r.Request.RepositoryURL != p.RepositoryURL || !commitSHAPattern.MatchString(r.Request.Revision) || r.Request.ProfileID != p.ID || r.Request.ProfileVersion != p.Version || r.Request.ProfileDigest != w.ProfileDigest() || r.Request.Subdirectory != p.Subdirectory || r.Request.VerifyCommit {
+			return fmt.Errorf("request does not match the request-pinned development profile")
+		}
+		if r.ResolvedCommit != "" && r.ResolvedCommit != r.Request.Revision {
+			return fmt.Errorf("resolved source differs from the request revision")
+		}
+		return nil
+	}
 	if w.ProfileDigest() == "" || r.RunID == "" || r.IdempotencyKey == "" || len(r.RunID) > 256 || len(r.IdempotencyKey) > 1024 || r.Request.RepositoryURL != p.RepositoryURL || r.Request.Revision != p.Commit || r.Request.ProfileID != p.ID || r.Request.ProfileVersion != p.Version || r.Request.ProfileDigest != w.ProfileDigest() || r.Request.Subdirectory != p.Subdirectory || r.Request.VerifyCommit {
 		return fmt.Errorf("request does not match the fixed unsigned public-source development profile")
 	}
@@ -104,13 +121,26 @@ func (w *Worker) validateRequest(r testgenflow.WorkRequest) error {
 	return nil
 }
 
+// executionSubjectFor returns the immutable subject for a single-revision
+// phase. Under request-pinned source the request revision, already verified by
+// the worker clone, is the subject; otherwise the profile pin is used.
+func (w *Worker) executionSubjectFor(r testgenflow.WorkRequest) executionSubject {
+	if w.requestPinned {
+		return executionSubject{name: "", commit: r.Request.Revision}
+	}
+	return w.profile.primarySubject()
+}
+
 func (w *Worker) ResolveSource(ctx context.Context, r testgenflow.WorkRequest) (string, error) {
-	result, err := w.operation(ctx, r, "source", TestArtifact{}, w.profile.primarySubject())
+	result, err := w.operation(ctx, r, "source", TestArtifact{}, w.executionSubjectFor(r))
 	if err != nil {
 		return "", err
 	}
 	if !result.Succeeded {
 		return "", &evidenceFailure{ref: result.EvidenceRef, failure: &testgenflow.WorkerFailure{Diagnostic: result.Diagnostic}}
+	}
+	if w.requestPinned {
+		return r.Request.Revision, nil
 	}
 	return w.profile.Commit, nil
 }
@@ -139,7 +169,7 @@ func (w *Worker) RunExecution(ctx context.Context, r testgenflow.ExecutionReques
 	if w.profile.ExecutionPair != nil && (r.Phase == testgenflow.ExecutionPhaseFocusedTests || r.Phase == testgenflow.ExecutionPhaseFinalVerify) {
 		return w.operationPair(ctx, r, string(r.Phase), a)
 	}
-	return w.operation(ctx, r.WorkRequest, string(r.Phase), a, w.profile.primarySubject())
+	return w.operation(ctx, r.WorkRequest, string(r.Phase), a, w.executionSubjectFor(r.WorkRequest))
 }
 
 // SubjectOutcome records one immutable subject's execution outcome. The
