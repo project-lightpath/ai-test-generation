@@ -486,6 +486,68 @@ target. Tekton migration may remain a separate portability track, but the
 direct-Job path must first be exercised against source bound to TSSC's real
 checkout before it can serve as evidence for the first demo.
 
+### Request-pinned source deployment state (2026-12-17)
+
+The request-carried source contract is implemented (commit `ca19b75`), and the
+TSSC consumer now submits the resolved checkout revision with a canonical
+objective under the deployed admission principal. Controller image
+`flpath-5195-request-pinned-ca19b75-amd64`:
+`quay.io/rh-ee-tstetson/atg-control@sha256:bb847cacc135226a9515d653bccacabbaf6ee5e1386b3e0936f631d6add1face`
+(chart knob `testGeneration.requestPinnedSource`/`sourceCAConfigMap` in commit
+`d8a0abc`). The execution and generation worker images are unchanged from the
+digests recorded above, so only the controller image rotates.
+
+Deployment and service configuration that is NOT reconstructed from tracked
+files, recorded here so a rebuild can restore it exactly:
+
+- Helm release `atg-demo-run3` (namespace `atg-demo-flpath-5195`), upgraded from
+  the ignored local `.kilo/atg-demo-values.yaml`. That file remains the only
+  authoritative copy of the current values: controller digest
+  `sha256:bb847cac...`, `testGeneration.requestPinnedSource: true`,
+  `testGeneration.sourceCAConfigMap: atg-gitlab-ca`, and the execution-egress
+  addition `192.168.30.10/32:443` (the GitLab route VIP resolved in-cluster).
+  The pre-existing DNS egress rules are unchanged.
+- ConfigMap `atg-testgen-config` (same namespace), key `profile.json`, was
+  updated out-of-band to the GitLab single-revision profile
+  `ssc-java17-maven@1.0.6` pinned to repository
+  `https://gitlab-gitlab.apps.ocp-edge94.qe.lab.redhat.com/development/spring-boot-example-application.git`
+  at commit `8d08ccfff213d3046e3ad7e78e0bd4d43b800c6a`, with the seven-test
+  `StatementImportServiceTest` baseline inventory. Local copy:
+  `.kilo/atg-demo-profile-gitlab.json` (ignored). Raw-profile digest
+  `sha256:c94f4e0a2d180fb7aa46e7abd579a28e070c24b884b7b05d7af2189b6383abfd`;
+  the server-bound profile digest (profile plus execution image) that requests
+  and the consumer must use is
+  `sha256:a0f5829eb6fdab67a2fa1c2bd2c2a0ae7181985b1464c051291776fa87e3b557`.
+  Helm does not reconcile this ConfigMap.
+- ConfigMap `atg-gitlab-ca` (same namespace), key `ca.crt`, created out-of-band
+  from the `ca-bundle.crt` key of `ssc-router-ca` in `tssc-app-ci`. The
+  execution worker mounts it read-only with `GIT_SSL_CAINFO` pointing at it so
+  the source clone trusts the lab route certificate.
+- Secret `atg-api-caller` in `tssc-app-ci` (authorized lab caller token) is
+  deliberately untracked; it must be recreated from the same credential
+  source, never committed.
+- The ATG repository branch carrying this work has no fork remote configured;
+  its commits are local-only until one is added. The TSSC consumer bundle is
+  Argo-managed from `testetson22/tssc-validated-pattern` branch
+  `flpath-5195-tssc-atg-integration` through the `tekton-config`, `tekton-tasks`,
+  `tekton-pipelines`, and `tekton-triggers` Applications; the development
+  copies with the consumer's tests live on branch `tls-keycloak-tweaks` of
+  `testetson22/ssc-demo`.
+
+Validation-run state on GitLab issue 8 (notes 8-12): the consumer required four
+fixes on live evidence — Secret-workspace token symlinks, tolerance for the
+shared Maven task's untracked `maven-generate/settings.xml` build-support file,
+a PipelineRun-UID Task parameter (Tekton does not substitute
+`$(context.pipelineRun.uid)` in step env), and the server-bound profile digest
+above. Run `testgen-run-2af314c4821e1f57fbf475331800e107` proved the
+request-pinned source binding end to end: the execution worker cloned GitLab
+with the mounted CA and resolved `8d08ccff...` exactly as carried by the
+request, and admission bound the canonical `tssc-unit-additive` objective. The
+run then blocked in Analyze with the generation harness's `array_bounds`
+fail-closed code, one malformed model response short of generation; the retry
+path and the live `atg-profile-digest` default propagation were the next
+pending steps when this state was recorded.
+
 Generation-enabled Helm attempts exposed and fixed two startup gates: the
 optional quality-approval ConfigMap item is now conditionally rendered, and Job
 unsuspend retries API resource-version conflicts. The cluster's existing worker
