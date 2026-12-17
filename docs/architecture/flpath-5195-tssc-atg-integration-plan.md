@@ -534,19 +534,45 @@ files, recorded here so a rebuild can restore it exactly:
   copies with the consumer's tests live on branch `tls-keycloak-tweaks` of
   `testetson22/ssc-demo`.
 
-Validation-run state on GitLab issue 8 (notes 8-12): the consumer required four
+Validation-run state on GitLab issue 8 (notes 8-16): the consumer required four
 fixes on live evidence — Secret-workspace token symlinks, tolerance for the
 shared Maven task's untracked `maven-generate/settings.xml` build-support file,
 a PipelineRun-UID Task parameter (Tekton does not substitute
 `$(context.pipelineRun.uid)` in step env), and the server-bound profile digest
-above. Run `testgen-run-2af314c4821e1f57fbf475331800e107` proved the
-request-pinned source binding end to end: the execution worker cloned GitLab
-with the mounted CA and resolved `8d08ccff...` exactly as carried by the
-request, and admission bound the canonical `tssc-unit-additive` objective. The
-run then blocked in Analyze with the generation harness's `array_bounds`
-fail-closed code, one malformed model response short of generation; the retry
-path and the live `atg-profile-digest` default propagation were the next
-pending steps when this state was recorded.
+above. A fifth fix matched the legacy unit pipeline's re-run semantics (`mvn
+test`, not `verify`: the application pom binds `**/*FT.java` to failsafe and
+those tests need an `APP_BASE_URL` no plain pipeline run provides; commit
+`dfcd4b7` in the pattern repo, `74483cd` in ssc-demo).
+
+**Checkpoint (2026-12-17, EnMaaS maintenance pause): the end-to-end GitLab
+demo integration is validated.** PipelineRun
+`agentic-test-generation-atg-issue-p5pfc` (issue 8, note 16) completed every
+task: clone → package → ATG consumer → unit re-run → open-pr. ATG run
+`testgen-run-43e34fe28b3e0c5c5b0f705707ed933b` completed against the actual
+TSSC checkout — request-carried revision `8d08ccff...` equals the resolved
+commit, bound to profile `ssc-java17-maven@1.0.6` digest `sha256:a0f5829e...`
+under canonical `tssc-unit-additive` admission — and produced test-only patch
+`sha256:0901c2da1940b82f8172d98e58ae3f8c7a75450e189d419e1cc383aa7e149c77`
+adding `src/test/java/com/redhat/lightwell/service/TransactionTransferInsufficientFundsTest.java`
+(test artifact `sha256:9fb35f36157c40834e92eef606e3dae0a94469559787b7b1ff0f428318507207`,
+result manifest `sha256:43c08331bed02779e22be6231e31bf293400d5f82676d88f2eff9459f84b458d`,
+`cleanup_confirmed: true`). The consumer verified and applied the patch, the
+unit re-run passed, and GitLab MR 2
+(`ai-tests/generated-1797545413` -> `main`, "Add AI-generated unit tests") was
+opened referencing issue 8. The MR is left open for human review.
+
+Repeatability and known limits at this checkpoint: a second ATG run
+(`testgen-run-60512dba03fe54aca3ac51b0337838ab`) also completed the lifecycle
+(adding `AccountServiceFindByCustomerIdTest.java`), so the flow is not a
+one-off. Other attempts failed closed in Analyze on generation-harness
+rejections — `array_bounds`, `schema_validation`, and `output_token_limit`
+under the approved DeepSeek Flash configuration — and EnMaaS was entering a
+maintenance window during the final attempts, which further degraded model
+availability. None of those failures produced partial or applied output.
+Remaining follow-ups when work resumes: merge-or-reject decision on MR 2
+(human review), moving the `.kilo/`-based deployment config into a tracked
+lab profile, and the CVE-scenario sequence (driver-type oracle derivation,
+evidence-level objective, Inkling 2 Small) on top of the now-proven binding.
 
 Generation-enabled Helm attempts exposed and fixed two startup gates: the
 optional quality-approval ConfigMap item is now conditionally rendered, and Job
