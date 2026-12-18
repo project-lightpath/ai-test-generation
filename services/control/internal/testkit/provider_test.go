@@ -35,6 +35,10 @@ func TestSubmissionAckLossCanBeReconciledWithoutDuplicateLaunch(t *testing.T) {
 	}
 
 	request.TaskSpecDigest = testDigest("b")
+	request.TaskSpecArtifact, err = (ReferenceStore{}).Resolve("application/json", request.TaskSpecDigest, request.TaskSpecArtifact.SizeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := jobs.Submit(context.Background(), request); !errors.Is(err, provider.ErrAttemptConflict) {
 		t.Fatalf("conflicting token error = %v, want conflict", err)
 	}
@@ -163,9 +167,19 @@ func TestKnownMissingJobDoesNotAuthorizeAnotherLaunch(t *testing.T) {
 }
 
 func validSubmitRequest(token, taskID, attemptID string) provider.SubmitRequest {
+	references := ReferenceStore{}
+	task, err := references.Resolve("application/json", testDigest("a"), 1)
+	if err != nil {
+		panic(err)
+	}
+	profile, err := references.Resolve("application/vnd.atg.execution-profile+json", testDigest("c"), 12)
+	if err != nil {
+		panic(err)
+	}
 	return provider.SubmitRequest{
 		SubmissionToken: token, TaskID: taskID, AttemptID: attemptID,
 		TaskSpecDigest: testDigest("a"), ProfileID: "profile-1", ProfileVersion: "1.0.0", ProfileDigest: testDigest("c"),
+		TaskSpecArtifact: task, ProfileArtifact: profile,
 	}
 }
 

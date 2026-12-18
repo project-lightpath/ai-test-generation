@@ -559,6 +559,29 @@ func TestPhaseOutputCodecIsRequired(t *testing.T) {
 	}
 }
 
+func TestMountedCredentialNeverEntersControllerMemory(t *testing.T) {
+	base, _, _, store := fixture(t)
+	w, err := New(Config{
+		Image: "local/generation:fixture", OutputAdapterID: base.outputAdapterID, Policy: base.policy,
+		PhaseOutput: fixturePhaseCodec{}, Artifacts: store, CredentialMounted: true, AllowModelCalls: true,
+		SourceEvidence: base.sourceEvidence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := w.credential()
+	if err != nil || len(key) != 0 || len(w.secrets) != 0 {
+		t.Fatalf("mounted credential leaked into controller: key bytes=%d secrets=%d err=%v", len(key), len(w.secrets), err)
+	}
+	if _, err := New(Config{
+		Image: "local/generation:fixture", OutputAdapterID: base.outputAdapterID, Policy: base.policy,
+		PhaseOutput: fixturePhaseCodec{}, Artifacts: store, CredentialMounted: true, CredentialFile: "host-path",
+		AllowModelCalls: true, SourceEvidence: base.sourceEvidence,
+	}); err == nil {
+		t.Fatal("mounted and controller-local credential sources were both accepted")
+	}
+}
+
 func TestExternalOperationsGatePrecedesAllCommandsAndCredentials(t *testing.T) {
 	w, f, r, _ := fixture(t)
 	w.allowModelCalls = false
@@ -609,6 +632,44 @@ func TestAnalyzeFindingFactReferencesAreBounded(t *testing.T) {
 	analysis.Outcome = "needs_evidence"
 	analysis.Limitations = []string{"No agreed rule."}
 	check("needs_evidence")
+}
+
+func TestAnalyzeOutputIsBoundedForApprovedModelBudget(t *testing.T) {
+	content := "expected behavior\n"
+	task := Task{Phase: "analyze", Source: Source{ComparisonMode: "single_revision",
+		Files: []SourceFile{{Path: "README.md", Content: content, Digest: artifact.Digest([]byte(content))}}}}
+	base := Analysis{Outcome: "actionable", Summary: "One finding", Limitations: []string{}, Gaps: []string{},
+		Facts: []Fact{{Claim: "Expected behavior is documented", Citations: []Citation{{Path: "README.md", StartLine: 1, EndLine: 1}}}}}
+	check := func(name string, mutate func(*Analysis)) {
+		t.Helper()
+		analysis := base
+		analysis.Facts = append([]Fact(nil), base.Facts...)
+		analysis.Gaps = append([]string(nil), base.Gaps...)
+		analysis.Limitations = append([]string(nil), base.Limitations...)
+		mutate(&analysis)
+		raw, _ := json.Marshal(analysis)
+		if _, err := validateAnalysisOutput(task, raw); err == nil {
+			t.Errorf("%s output exceeded its Analyze bounds but was accepted", name)
+		}
+	}
+	valid, _ := json.Marshal(base)
+	if _, err := validateAnalysisOutput(task, valid); err != nil {
+		t.Fatalf("valid bounded Analyze output rejected: %v", err)
+	}
+	check("summary", func(a *Analysis) { a.Summary = strings.Repeat("x", maxAnalysisSummaryBytes+1) })
+	check("facts", func(a *Analysis) {
+		for len(a.Facts) <= maxAnalysisFacts {
+			a.Facts = append(a.Facts, base.Facts[0])
+		}
+	})
+	check("citations", func(a *Analysis) {
+		for len(a.Facts[0].Citations) <= maxAnalysisCitations {
+			a.Facts[0].Citations = append(a.Facts[0].Citations, base.Facts[0].Citations[0])
+		}
+	})
+	check("claim", func(a *Analysis) { a.Facts[0].Claim = strings.Repeat("x", maxAnalysisTextBytes+1) })
+	check("gaps", func(a *Analysis) { a.Gaps = make([]string, maxAnalysisItems+1) })
+	check("limitations", func(a *Analysis) { a.Limitations = make([]string, maxAnalysisItems+1) })
 }
 
 func TestFixtureStagesLostAcknowledgementsReviewAndCleanup(t *testing.T) {
@@ -940,6 +1001,9 @@ func TestReadyRejectsUnsupportedAndCoInstalledHarnessesBeforeBinding(t *testing.
 				if err != nil || worker.PolicyDigest() == "" || worker.imageID != fixtureImage || len(store.data) != 2 {
 					t.Fatalf("supported probe was not bound: %v", err)
 				}
+				if err := worker.Ready(context.Background()); err != nil {
+					t.Fatalf("repeat readiness after immutable binding: %v", err)
+				}
 			} else {
 				if err == nil || !strings.Contains(err.Error(), wantError) {
 					t.Fatalf("unsafe probe must be rejected with %q: %v", wantError, err)
@@ -948,7 +1012,11 @@ func TestReadyRejectsUnsupportedAndCoInstalledHarnessesBeforeBinding(t *testing.
 					t.Fatal("rejected probe bound an image/policy or retained metadata")
 				}
 			}
-			if len(engine.calls) != 3 || engine.calls[0][0] != "info" || engine.calls[1][0] != "image" || engine.calls[2][0] != "run" || !slices.Contains(engine.calls[2], "--network=none") || len(engine.jobs) != 0 {
+			wantCalls := 3
+			if wantError == "" {
+				wantCalls = 5
+			}
+			if len(engine.calls) != wantCalls || engine.calls[0][0] != "info" || engine.calls[1][0] != "image" || engine.calls[2][0] != "run" || !slices.Contains(engine.calls[2], "--network=none") || len(engine.jobs) != 0 {
 				t.Fatal("readiness performed commands beyond the fixture-only capability probe")
 			}
 			for _, input := range engine.inputs {

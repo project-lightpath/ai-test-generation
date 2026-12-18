@@ -79,6 +79,7 @@ const (
 	ActionSubmit  ClaimAction = "submit"
 	ActionObserve ClaimAction = "observe"
 	ActionCancel  ClaimAction = "cancel"
+	ActionCollect ClaimAction = "collect"
 )
 
 type RetryAuthorization struct {
@@ -96,6 +97,8 @@ type Claim struct {
 	AttemptNumber      int
 	TaskSpecDigest     string
 	TaskSpec           []byte
+	TaskRevision       int64
+	StartedAt          time.Time
 	SubmissionToken    string
 	Holder             string
 	Action             ClaimAction
@@ -104,6 +107,7 @@ type Claim struct {
 	RetryAuthorization *RetryAuthorization
 	Provider           provider.Identity
 	ProviderJob        provider.JobRef
+	LastObservation    *provider.Observation
 }
 
 type RetryDecision struct {

@@ -201,6 +201,23 @@ func TestCodeValidationAndApprovedArtifactUseHumanIdentities(t *testing.T) {
 		"dollar hint":             func(c *codeOutput) { c.SuggestedTestIDs = []string{"example.Account$Test#test1"} },
 		"empty class segment":     func(c *codeOutput) { c.SuggestedTestIDs = []string{"example..AccountTest#test1"} },
 		"oversized hint":          func(c *codeOutput) { c.SuggestedTestIDs = []string{"example.AccountTest#" + strings.Repeat("a", 513)} },
+		"oversized summary":       func(c *codeOutput) { c.Summary = strings.Repeat("x", maxCodeSummaryChars+1) },
+		"oversized file content":  func(c *codeOutput) { c.Files[0].Content = strings.Repeat("x", maxCodeFileBytes) + "\n" },
+		"too many suggested IDs": func(c *codeOutput) {
+			c.SuggestedTestIDs = make([]string, maxCodeTestIDs+1)
+			for i := range c.SuggestedTestIDs {
+				c.SuggestedTestIDs[i] = fmt.Sprintf("example.AccountTest#test%d", i)
+			}
+		},
+		"too many limitations": func(c *codeOutput) {
+			c.Limitations = make([]string, maxCodeLimitations+1)
+			for i := range c.Limitations {
+				c.Limitations[i] = "scope"
+			}
+		},
+		"too many unimplemented scenarios": func(c *codeOutput) {
+			c.UnimplementedScenarios = make([]unimplementedScenario, maxUnimplementedScenarios+1)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := code
@@ -284,7 +301,7 @@ func TestPlanLevelsAndCodeScenarioAccountingAgree(t *testing.T) {
 }
 
 func TestCodeAndArtifactAdmissionUseCanonicalFileBound(t *testing.T) {
-	for _, count := range []int{0, 1, 10, 11, 32, 33} {
+	for _, count := range []int{0, 1, 2, 3, 4} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			task := agentworker.Task{Phase: "code"}
 			task.Source.Files = []agentworker.SourceFile{{Path: "pom.xml", Content: "<project/>\n", Digest: artifact.Digest([]byte("<project/>\n"))}}
@@ -300,12 +317,13 @@ func TestCodeAndArtifactAdmissionUseCanonicalFileBound(t *testing.T) {
 			task.Prior.Plan, _ = json.Marshal(plan)
 			raw, _ := json.Marshal(code)
 			_, err := (Adapter{}).ValidatePhaseOutput(task, raw)
-			valid := count >= 1 && count <= 10
-			if (err == nil) != valid {
+			validCode := count >= 1 && count <= maxCodeFiles
+			if (err == nil) != validCode {
 				t.Fatalf("Code admission for %d files: %v", count, err)
 			}
 			_, err = approvedArtifact(code, code.SuggestedTestIDs)
-			if (err == nil) != valid {
+			validArtifact := count >= 1 && count <= localworker.MaxGeneratedTestFiles
+			if (err == nil) != validArtifact {
 				t.Fatalf("reviewed artifact admission for %d files: %v", count, err)
 			}
 		})

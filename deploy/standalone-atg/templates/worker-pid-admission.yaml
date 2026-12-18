@@ -1,0 +1,122 @@
+{{- if and .Values.testGeneration.enabled (eq .Values.testGeneration.pidLimitMode "crio-unified-cgroup-v2") }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}-worker-pids
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+        scope: Namespaced
+  variables:
+    - name: isExecutionWorker
+      expression: object.spec.serviceAccountName == {{ .Values.testGeneration.executionServiceAccount | quote }}
+    - name: isGenerationWorker
+      expression: object.spec.serviceAccountName == {{ .Values.testGeneration.generationServiceAccount | quote }}
+    - name: isWorker
+      expression: variables.isExecutionWorker || variables.isGenerationWorker
+    - name: expectedPIDs
+      expression: >-
+        variables.isExecutionWorker ? {{ printf "pids.max=%d" (int .Values.testGeneration.executionPIDsLimit) | quote }} : {{ printf "pids.max=%d" (int .Values.testGeneration.generationPIDsLimit) | quote }}
+    - name: nativeWorkerShape
+      expression: >-
+        object.spec.containers.size() == 1 &&
+        object.spec.containers[0].name == "worker" &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.size() == 0) &&
+        object.spec.nodeSelector == {{ toJson .Values.testGeneration.workerNodeSelector }}
+    - name: tektonWorkerShape
+      expression: >-
+        {{- if and .Values.testGeneration.tektonControllerNamespace .Values.testGeneration.tektonControllerServiceAccount }}
+        request.userInfo.username == {{ printf "system:serviceaccount:%s:%s" .Values.testGeneration.tektonControllerNamespace .Values.testGeneration.tektonControllerServiceAccount | quote }} &&
+        object.spec.nodeSelector == {{ toJson .Values.testGeneration.workerNodeSelector }} &&
+        has(object.metadata.labels) &&
+        "tekton.dev/taskRun" in object.metadata.labels &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(owner,
+          owner.apiVersion == "tekton.dev/v1" && owner.kind == "TaskRun" &&
+          has(owner.controller) && owner.controller &&
+          object.metadata.labels["tekton.dev/taskRun"] == owner.name) &&
+        object.spec.containers.size() > 0 &&
+        object.spec.containers.all(container, container.name.startsWith("step-")) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(container,
+          ["prepare", "place-scripts", "working-dir-initializer"].exists(name, name == container.name)))
+        {{- else }}
+        false
+        {{- end }}
+    - name: containerPIDsMatch
+      expression: >-
+        has(object.metadata.annotations) && object.spec.containers.size() > 0 &&
+        object.spec.containers.all(container,
+          ("io.kubernetes.cri-o.UnifiedCgroup." + container.name) in object.metadata.annotations &&
+          object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup." + container.name] == variables.expectedPIDs) &&
+        (!has(object.spec.initContainers) || object.spec.initContainers.all(container,
+          ("io.kubernetes.cri-o.UnifiedCgroup." + container.name) in object.metadata.annotations &&
+          object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup." + container.name] == variables.expectedPIDs))
+    - name: allowedPIDAnnotations
+      expression: >-
+        !has(object.metadata.annotations) || object.metadata.annotations.all(key, value,
+          !(key == "atg.lightpath.io/crio-worker-pids-v1" || key.startsWith("io.kubernetes.cri-o.UnifiedCgroup") ||
+            key.startsWith("unified-cgroup.crio.io") || key == "io.kubernetes.cri-o.cgroup2-mount-hierarchy-rw") ||
+          (
+            namespaceObject.metadata.name == {{ $.Release.Namespace | quote }} &&
+            variables.isWorker &&
+            (
+              (
+                variables.nativeWorkerShape &&
+                (
+                  (key == "atg.lightpath.io/crio-worker-pids-v1" && value == "enabled") ||
+                  (key == "io.kubernetes.cri-o.UnifiedCgroup.worker" && value == variables.expectedPIDs)
+                )
+              ) ||
+              (
+                variables.tektonWorkerShape && variables.containerPIDsMatch &&
+                (
+                  (key == "atg.lightpath.io/crio-worker-pids-v1" && value == "enabled") ||
+                  (key.startsWith("io.kubernetes.cri-o.UnifiedCgroup.") && value == variables.expectedPIDs)
+                )
+              )
+            )
+          )
+        )
+  validations:
+    - expression: >-
+        variables.allowedPIDAnnotations
+      message: Only the configured ATG workers may set their exact CRI-O PID limit.
+    - expression: >-
+        !variables.isWorker ||
+        (namespaceObject.metadata.name == {{ .Release.Namespace | quote }} &&
+         has(object.metadata.annotations) &&
+         object.metadata.annotations["atg.lightpath.io/crio-worker-pids-v1"] == "enabled" &&
+         object.spec.nodeSelector == {{ toJson .Values.testGeneration.workerNodeSelector }} &&
+         ((variables.nativeWorkerShape &&
+           object.metadata.annotations["io.kubernetes.cri-o.UnifiedCgroup.worker"] == variables.expectedPIDs) ||
+          (variables.tektonWorkerShape && variables.containerPIDsMatch)))
+      message: ATG worker Pods require the configured per-profile CRI-O PID limit.
+    - expression: >-
+        !has(object.metadata.labels) ||
+        ((!("atg-submission" in object.metadata.labels) && !("atg-task" in object.metadata.labels)) ||
+         (namespaceObject.metadata.name == {{ .Release.Namespace | quote }} && variables.isWorker &&
+          "atg-submission" in object.metadata.labels && "atg-task" in object.metadata.labels &&
+          (variables.nativeWorkerShape || variables.tektonWorkerShape)))
+      message: Only constrained ATG worker Pods may receive per-run egress labels.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}-worker-pids
+spec:
+  policyName: {{ include "standalone-atg.fullname" . }}-worker-pids
+  validationActions: [Deny]
+  # The policy keys on service-account names and CRI-O annotations, which are
+  # not globally unique. Scope enforcement to the release namespace so a
+  # name collision or a legitimate CRI-O annotation in any other namespace
+  # is never denied by this release.
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+{{- end }}

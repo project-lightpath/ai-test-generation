@@ -18,9 +18,10 @@ import (
 )
 
 type localQualityAccess struct {
-	token string
-	store *postgres.Store
-	files *artifact.FileStore
+	token     string
+	store     *postgres.Store
+	artifacts artifact.Store
+	principal httpapi.Principal
 }
 
 var localQualityPrincipal = httpapi.Principal{
@@ -37,11 +38,19 @@ func (a localQualityAccess) Authenticate(_ context.Context, r *http.Request) (ht
 	if !ok || subtle.ConstantTimeCompare([]byte(value), []byte(a.token)) != 1 {
 		return httpapi.Principal{}, httpapi.ErrUnauthenticated
 	}
-	return localQualityPrincipal, nil
+	principal := a.principal
+	if principal == (httpapi.Principal{}) {
+		principal = localQualityPrincipal
+	}
+	return principal, nil
 }
 
 func (a localQualityAccess) Authorize(_ context.Context, p httpapi.Principal, permission httpapi.Permission, _ string) error {
-	if p != localQualityPrincipal || (permission != httpapi.PermissionReadPair && permission != httpapi.PermissionEvaluateQuality) {
+	expected := a.principal
+	if expected == (httpapi.Principal{}) {
+		expected = localQualityPrincipal
+	}
+	if p != expected || (permission != httpapi.PermissionReadPair && permission != httpapi.PermissionEvaluateQuality) {
 		return httpapi.ErrForbidden
 	}
 	return nil
@@ -68,7 +77,7 @@ func (a localQualityAccess) ResolveQualityEvidence(ctx context.Context, _ httpap
 	if run.Status != testgenflow.StatusCompleted {
 		return quality.Evidence{}, execution.ErrResultNotReady
 	}
-	evidence, err := javajunit.LoadArtifactEvidence(ctx, a.files, run.Revision, base, candidate)
+	evidence, err := javajunit.LoadArtifactEvidence(ctx, a.artifacts, run.Revision, base, candidate)
 	if err != nil {
 		slog.Error("resolve completed-run quality evidence", "run_id", run.RunID, "pair_id", pair.PairID, "error", err)
 	}
@@ -79,7 +88,11 @@ func (a localQualityAccess) ResolveQualityEvidence(ctx context.Context, _ httpap
 }
 
 func newLocalQualityAPI(store *postgres.Store, files *artifact.FileStore, token string) *httpapi.ExecutionAPI {
-	access := localQualityAccess{token: token, store: store, files: files}
+	return newStaticQualityAPI(store, files, token, localQualityPrincipal)
+}
+
+func newStaticQualityAPI(store *postgres.Store, artifacts artifact.Store, token string, principal httpapi.Principal) *httpapi.ExecutionAPI {
+	access := localQualityAccess{token: token, store: store, artifacts: artifacts, principal: principal}
 	return &httpapi.ExecutionAPI{
 		Repository: store, QualityRepository: store, Authenticator: access, Authorizer: access,
 		QualityResolver: access, QualityAnalyzer: javajunit.Adapter{}, Audit: access,

@@ -16,6 +16,7 @@ on:
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
+      - "workers/attempt-inputs/**"
       - "workers/java17-maven/**"
   push:
     branches: [main]
@@ -33,6 +34,7 @@ on:
       - "services/control/**"
       - "services/generation-worker/**"
       - "workers/generation/**"
+      - "workers/attempt-inputs/**"
       - "workers/java17-maven/**"
   workflow_dispatch:
 
@@ -69,9 +71,78 @@ jobs:
       - name: Check formatting, test, vet, and build
         working-directory: services/control
         run: make check
+      - name: Build and smoke-test the production control image
+        run: |
+          set -euo pipefail
+          make -C services/control control-image CONTAINER_ENGINE=docker CONTROL_IMAGE=atg-control:ci CONTROL_ARCH=amd64
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' atg-control:ci)" = "linux/amd64"
+          test "$(docker image inspect --format '{{.Config.User}}' atg-control:ci)" = "65532:65532"
+          set +e
+          output="$(docker run --rm --env ATG_MODE=production atg-control:ci 2>&1)"
+          status=$?
+          set -e
+          test "$status" -eq 2
+          case "$output" in *ATG_DATABASE_URL*) ;; *) printf '%s\n' "$output"; exit 1 ;; esac
+      - name: Lint and render the standalone OpenShift release
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/helm-v3.17.3-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz --output "$archive"
+          printf '%s  %s\n' ee88b3c851ae6466a3de507f7be73fe94d54cbf2987cbaa3d1a3832ea331f2cd "$archive" | sha256sum --check --status
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/linux-amd64/helm" lint deploy/standalone-atg --values tests/component/standalone-atg-ci-values.yaml
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml > "$RUNNER_TEMP/atg-rendered.yaml"
+          "$RUNNER_TEMP/linux-amd64/helm" lint deploy/standalone-atg --values tests/component/standalone-atg-generation-ci-values.yaml
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml > "$RUNNER_TEMP/atg-generation-rendered.yaml"
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set testGeneration.qualityProfileApprovalEnabled=true > "$RUNNER_TEMP/atg-generation-quality-rendered.yaml"
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml --set route.enabled=true --show-only templates/route.yaml > /dev/null
+          if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set testGeneration.allowModelCalls=false > /dev/null 2>&1; then
+            echo "chart enabled generation without explicit model-call authorization"
+            exit 1
+          fi
+          if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml --set-json 'testGeneration.modelEgressRules=[]' > /dev/null 2>&1; then
+            echo "chart accepted empty generation egress"
+            exit 1
+          fi
+          if "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-ci-values.yaml --set-json 'execution.preparationEgressRules=[]' > /dev/null 2>&1; then
+            echo "chart accepted unrestricted or empty preparation egress"
+            exit 1
+          fi
       - name: Race tests
         working-directory: services/control
         run: make race
+      - name: Verify S3 storage, worker command, and verifier image
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ATG_TEST_WORKER_INPUTS_IMAGE=localhost/atg-worker-inputs:ci
+          export ATG_TEST_CONTAINER_ENGINE=docker
+          make -C services/control worker-inputs-image CONTAINER_ENGINE=docker WORKER_INPUTS_IMAGE="$ATG_TEST_WORKER_INPUTS_IMAGE"
+          name="atg-s3-test-$(openssl rand -hex 6)"
+          ATG_TEST_S3_ACCESS_KEY="atg-$(openssl rand -hex 8)"
+          ATG_TEST_S3_SECRET_KEY="$(openssl rand -hex 24)"
+          export ATG_TEST_S3_ACCESS_KEY ATG_TEST_S3_SECRET_KEY
+          AWS_ACCESS_KEY_ID="$ATG_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$ATG_TEST_S3_SECRET_KEY" \
+            docker run --detach --rm --name "$name" --publish 127.0.0.1::8333 \
+              --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY \
+              docker.io/chrislusf/seaweedfs:4.00 server -s3 -ip.bind=0.0.0.0 -volume.max=16 -master.volumeSizeLimitMB=64
+          trap 'docker stop "$name" >/dev/null' EXIT
+          export ATG_TEST_S3_GATEWAY_CONTAINER="$name"
+          mapping="$(docker port "$name" 8333/tcp)"
+          export ATG_TEST_S3_ENDPOINT="http://127.0.0.1:${mapping##*:}"
+          for ((attempt=0; attempt<30; attempt++)); do
+            if curl --silent --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"; then break; fi
+            sleep 1
+          done
+          curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
+          make -C services/control test-s3-integration
+      - name: Build and smoke-test the Git preparation image
+        run: |
+          make -C services/control worker-prepare-image CONTAINER_ENGINE=docker WORKER_PREPARE_IMAGE=atg-worker-prepare:ci
+          docker run --rm --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint /bin/sh atg-worker-prepare:ci -ec 'test "$(id -u)" -ne 0; git --version; /atg-worker-inputs -help'
+      - name: Verify the Spring demo Maven baseline offline
+        run: make -C services/control test-offline-maven-fixture CONTAINER_ENGINE=docker WORKER_MAVEN_FIXTURE_IMAGE=atg-maven-offline-fixture:ci
 
   worker-image:
     runs-on: ubuntu-latest

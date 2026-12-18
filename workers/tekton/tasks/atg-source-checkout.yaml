@@ -1,0 +1,93 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: atg-source-checkout
+  labels:
+    app.kubernetes.io/part-of: ai-test-generation
+    app.kubernetes.io/version: "1"
+  annotations:
+    atg.lightpath.io/worker-profile: source-checkout
+spec:
+  description: Checkout an approved GitHub commit and verify its resolved identity.
+  params:
+    - name: url
+      type: string
+      description: Approved HTTPS GitHub repository URL.
+    - name: revision
+      type: string
+      description: Full immutable Git commit ID.
+    - name: gitInitImage
+      type: string
+      description: Digest-pinned image containing /ko-app/git-init and git.
+      default: quay.io/konflux-ci/git-clone@sha256:4e53ebd9242f05ca55bfc8d58b3363d8b9d9bc3ab439d9ab76cdbdf5b1fd42d9
+    - name: depth
+      type: string
+      description: Bounded shallow-clone depth.
+      default: "1"
+  workspaces:
+    - name: output
+      description: Scratch or attempt workspace for the verified source tree.
+  results:
+    - name: commit
+      description: Resolved commit ID, equal to the requested revision.
+  steps:
+    - name: checkout
+      image: $(params.gitInitImage)
+      env:
+        - name: HOME
+          value: /tekton/home
+        - name: ATG_SOURCE_URL
+          value: $(params.url)
+        - name: ATG_SOURCE_REVISION
+          value: $(params.revision)
+        - name: ATG_SOURCE_DEPTH
+          value: $(params.depth)
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        capabilities:
+          drop:
+            - ALL
+        seccompProfile:
+          type: RuntimeDefault
+      computeResources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      script: |
+        #!/usr/bin/env sh
+        set -eu
+
+        case "$ATG_SOURCE_URL" in
+          https://github.com/*) ;;
+          *) printf '%s\n' 'source URL is outside the approved GitHub HTTPS profile' >&2; exit 64 ;;
+        esac
+        case "$ATG_SOURCE_REVISION" in
+          *[!0123456789abcdef]*|'') printf '%s\n' 'revision must be a lowercase hexadecimal commit ID' >&2; exit 64 ;;
+        esac
+        case "${#ATG_SOURCE_REVISION}" in
+          40|64) ;;
+          *) printf '%s\n' 'revision must be a full 40- or 64-character commit ID' >&2; exit 64 ;;
+        esac
+        case "$ATG_SOURCE_DEPTH" in
+          1|[1-9][0-9]|100) ;;
+          *) printf '%s\n' 'clone depth must be between 1 and 100' >&2; exit 64 ;;
+        esac
+
+        checkout="$(workspaces.output.path)/source"
+        /ko-app/git-init \
+          -url="$ATG_SOURCE_URL" \
+          -revision="$ATG_SOURCE_REVISION" \
+          -refspec= \
+          -path="$checkout" \
+          -sslVerify=true \
+          -submodules=false \
+          -depth="$ATG_SOURCE_DEPTH" \
+          -sparseCheckoutDirectories=
+
+        resolved="$(git -C "$checkout" rev-parse HEAD)"
+        test "$resolved" = "$ATG_SOURCE_REVISION"
+        printf '%s' "$resolved" > "$(results.commit.path)"

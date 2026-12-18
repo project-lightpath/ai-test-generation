@@ -10,14 +10,18 @@ import platform
 import re
 import subprocess
 import time
-from typing import Callable, Literal
+from typing import Annotated, Callable, Literal
 
 from . import __version__
 from .output_adapter import OutputAdapter
-from .protocol import PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, analysis_files, encode, prompt_bytes
+from .protocol import (
+    MAX_ANALYSIS_CITATIONS, MAX_ANALYSIS_FACTS, MAX_ANALYSIS_ITEMS,
+    MAX_ANALYSIS_TEXT_BYTES, MAX_ANALYSIS_SUMMARY_BYTES,
+    PROVIDER_ERROR_CODES, PROVIDER_ID_HEADERS, PROVIDER_TIERS, analysis_files, encode, prompt_bytes,
+)
 
 EXPECTED_VERSIONS = {"pydantic_ai": ("pydantic-ai-slim", "2.68.0"), "aider": ("aider-chat", "0.86.2")}
-PROMPT_VERSION = "generation-stage-v14"
+PROMPT_VERSION = "generation-stage-v17"
 AIDER_LIMITATION = "hard_request_token_and_shell_safety_limits_unverified"
 INSTRUCTIONS = (
     "Produce only the requested typed generation-stage response envelope. Use status "
@@ -46,7 +50,9 @@ ANALYZE_INSTRUCTIONS = (
     "cannot be established, incomplete when the supplied scope prevents assessment, and none_found when "
     "the scoped search finds no actionable or unresolved finding. Explain scope and material limitations. "
     "Keep these assessments as completed reports, not worker failures. Do not invent a business rule, "
-    "candidate revision, or observed execution result."
+    "candidate revision, or observed execution result. Keep the report concise: use no more than four facts, "
+    "two citations per fact, and four gaps or limitations; keep each claim, gap, limitation, and finding "
+    "at most 256 characters and the summary at most 512 characters."
 )
 ANCHORED_CITATION_INSTRUCTIONS = (
     " Cite the supplied file_id, not the file path. Each source line starts with its 1-based number "
@@ -136,7 +142,8 @@ def probe(adapter: OutputAdapter) -> dict:
 def versions(harness: str) -> dict[str, str]:
     distribution, _ = EXPECTED_VERSIONS[harness]
     return {"worker": __version__, "python": platform.python_version(),
-            distribution: installed_version(distribution) or "not_installed", "live_integration": "not_verified"}
+            distribution: installed_version(distribution) or "not_installed", "live_integration": "not_verified",
+            "prompt": PROMPT_VERSION}
 
 
 class PydanticAIHarness:
@@ -167,7 +174,7 @@ class PydanticAIHarness:
             raise HarnessBlocked("model_calls_disabled")
         # This is the only SDK import boundary. Compatibility is not live-verified.
         from openai import APIResponseValidationError, AsyncOpenAI
-        from pydantic import ConfigDict, ValidationError, create_model
+        from pydantic import ConfigDict, Field, ValidationError, create_model
         from pydantic_ai import Agent
         from pydantic_ai.exceptions import (
             ContentFilterError, IncompleteToolCall, ModelHTTPError, OutputTokenLimitExceeded,
@@ -181,6 +188,11 @@ class PydanticAIHarness:
         config = ConfigDict(extra="forbid", strict=True)
         files = {}
         if task["phase"] == "analyze":
+            analysis_text = Annotated[str, Field(min_length=1, max_length=MAX_ANALYSIS_TEXT_BYTES // 4)]
+            analysis_optional_text = Annotated[str, Field(max_length=MAX_ANALYSIS_TEXT_BYTES // 4)]
+            analysis_summary = Annotated[str, Field(min_length=1, max_length=MAX_ANALYSIS_SUMMARY_BYTES // 4)]
+            analysis_strings = Annotated[list[analysis_text], Field(max_length=MAX_ANALYSIS_ITEMS)]
+            analysis_refs = Annotated[list[int], Field(max_length=MAX_ANALYSIS_FACTS)]
             fields = {}
             if "comparison_mode" in task["source"]:
                 files = analysis_files(task)
@@ -188,21 +200,25 @@ class PydanticAIHarness:
             # Literal unpacks the nonempty inventory into allowed ID values; never construct Literal[()].
             reference = {"file_id": (Literal[tuple(files)], ...)} if files else {"path": (str, ...)}
             citation = create_model("Citation", __config__=config, start_line=(int, ...), end_line=(int, ...), **reference)
-            fact = create_model("Fact", __config__=config, claim=(str, ...), citations=(list[citation], ...))
+            citations = Annotated[list[citation], Field(min_length=1, max_length=MAX_ANALYSIS_CITATIONS)]
+            fact = create_model("Fact", __config__=config, claim=(analysis_text, ...), citations=(citations, ...))
             if task["source"].get("finding_binding"):
-                finding = create_model("AnalysisFinding", __config__=config, id=(str, ...), behavior=(str, ...),
-                                       behavior_fact_refs=(list[int], ...), expected_behavior=(str, ...),
+                finding = create_model("AnalysisFinding", __config__=config, id=(str, ...), behavior=(analysis_text, ...),
+                                       behavior_fact_refs=(analysis_refs, ...), expected_behavior=(analysis_optional_text, ...),
                                        expected_behavior_basis=(Literal["attributable", "unresolved"], ...),
-                                       expected_fact_refs=(list[int], ...))
+                                       expected_fact_refs=(analysis_refs, ...))
                 fields["finding"] = (finding | None, None)
-            output_type = create_model("GenerationOutput", __config__=config, summary=(str, ...),
-                                       limitations=(list[str], ...), facts=(list[fact], ...), gaps=(list[str], ...), **fields)
+            analysis_facts = Annotated[list[fact], Field(max_length=MAX_ANALYSIS_FACTS)]
+            output_type = create_model("GenerationOutput", __config__=config, summary=(analysis_summary, ...),
+                                       limitations=(analysis_strings, ...), facts=(analysis_facts, ...),
+                                       gaps=(analysis_strings, ...), **fields)
         else:
             fields = {}
             if task["phase"] == "plan" and task["source"].get("finding_binding"):
                 analysis = task["prior"]["analysis"]
                 fields["finding_id"] = analysis["finding"]["id"]
-            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model, **fields)
+            output_type = adapter.build_output_type(task["phase"], config=config, create_model=create_model,
+                                                    field=Field, **fields)
         empty_output = create_model("EmptyOutput", __config__=config)
         response_type = create_model("ModelResponse", __config__=config,
                                      status=(Literal["completed", "blocked", "inconclusive"], ...),

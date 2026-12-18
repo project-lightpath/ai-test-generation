@@ -15,6 +15,11 @@ MAX_TASK_BYTES = 2 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 2048
 MAX_DIAGNOSTIC_DETAILS_BYTES = 32 * 1024
+MAX_ANALYSIS_FACTS = 4
+MAX_ANALYSIS_CITATIONS = 2
+MAX_ANALYSIS_ITEMS = 4
+MAX_ANALYSIS_TEXT_BYTES = 1024
+MAX_ANALYSIS_SUMMARY_BYTES = 2048
 LIMITS = {
     "timeout_seconds": (1, 600),
     "max_output_bytes": (4096, MAX_OUTPUT_BYTES),
@@ -167,8 +172,9 @@ def _array(value: object, minimum: int = 0, maximum: int = 128) -> list:
     return value
 
 
-def _strings(value: object, *, pattern: str | None = None, maximum: int = 16384, unique: bool = False) -> list[str]:
-    result = [_text(item, maximum, pattern) for item in _array(value)]
+def _strings(value: object, *, pattern: str | None = None, maximum: int = 16384, unique: bool = False,
+             items_maximum: int = 128) -> list[str]:
+    result = [_text(item, maximum, pattern) for item in _array(value, maximum=items_maximum)]
     if unique and len(set(result)) != len(result):
         raise ProtocolError("duplicate_value")
     return result
@@ -302,12 +308,12 @@ def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
         return
     binding = task["source"].get("finding_binding", False)
     _object(output, {"summary", "limitations", "facts", "gaps"}, {"outcome", "finding"} if binding else {"outcome"})
-    _text(output["summary"])
-    _strings(output["limitations"])
+    _text(output["summary"], MAX_ANALYSIS_SUMMARY_BYTES)
+    _strings(output["limitations"], maximum=MAX_ANALYSIS_TEXT_BYTES, items_maximum=MAX_ANALYSIS_ITEMS)
     source = {item["path"]: item["content"] for item in task["source"]["files"]}
     if phase == "analyze":
-        _strings(output["gaps"])
-        facts = _array(output["facts"])
+        _strings(output["gaps"], maximum=MAX_ANALYSIS_TEXT_BYTES, items_maximum=MAX_ANALYSIS_ITEMS)
+        facts = _array(output["facts"], maximum=MAX_ANALYSIS_FACTS)
         outcome = output.get("outcome")
         if "outcome" in output or "comparison_mode" in task["source"]:
             if outcome not in ("actionable", "none_found", "incomplete", "needs_evidence"):
@@ -320,13 +326,13 @@ def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
             finding = _object(output["finding"], {"id", "behavior", "behavior_fact_refs", "expected_behavior",
                                                    "expected_behavior_basis", "expected_fact_refs"})
             _text(finding["id"], 64, pattern=r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-            _text(finding["behavior"])
+            _text(finding["behavior"], MAX_ANALYSIS_TEXT_BYTES)
             for key in ("behavior_fact_refs", "expected_fact_refs"):
-                refs = [_integer(i, 1, len(facts)) for i in _array(finding[key])]
+                refs = [_integer(i, 1, len(facts)) for i in _array(finding[key], maximum=MAX_ANALYSIS_FACTS)]
                 if len(set(refs)) != len(refs) or key == "behavior_fact_refs" and not refs:
                     raise ProtocolError("invalid_finding_fact_refs")
             if outcome == "actionable" and finding["expected_behavior_basis"] == "attributable" and finding["expected_fact_refs"]:
-                _text(finding["expected_behavior"])
+                _text(finding["expected_behavior"], MAX_ANALYSIS_TEXT_BYTES)
             elif not (outcome == "needs_evidence" and finding["expected_behavior_basis"] == "unresolved"
                       and finding["expected_behavior"] == "" and not finding["expected_fact_refs"]):
                 raise ProtocolError("invalid_finding_basis")
@@ -335,8 +341,8 @@ def validate_output(output: dict, task: dict, adapter: OutputAdapter) -> None:
         invalid_citations: list[CitationDiagnostic] = []
         for fact in facts:
             _object(fact, {"claim", "citations"})
-            _text(fact["claim"])
-            for citation in _array(fact["citations"], minimum=1):
+            _text(fact["claim"], MAX_ANALYSIS_TEXT_BYTES)
+            for citation in _array(fact["citations"], minimum=1, maximum=MAX_ANALYSIS_CITATIONS):
                 _object(citation, {"path", "start_line", "end_line"})
                 try:
                     path = _path(citation["path"])

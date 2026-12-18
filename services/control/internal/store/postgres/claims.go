@@ -17,13 +17,14 @@ type dueAttempt struct {
 	attemptID          string
 	attemptNumber      int
 	attemptSpecDigest  string
+	startedAt          sql.NullTime
 	submissionToken    string
 	attemptStatus      string
 	providerID         string
 	providerIdentity   []byte
 	providerJobID      string
 	fencingToken       int64
-	latestObservation  string
+	latestObservation  []byte
 	retryAuthorization []byte
 }
 
@@ -86,19 +87,38 @@ func (s *Store) ClaimNext(ctx context.Context, holder string, providerID provide
 	claim := &execution.Claim{
 		TaskID: active.task.TaskID, PairID: active.task.PairID, RunID: active.task.RunID,
 		AttemptID: active.attemptID, AttemptNumber: active.attemptNumber,
-		TaskSpecDigest: active.task.SpecificationDigest, TaskSpec: active.task.Specification,
+		TaskSpecDigest: active.task.SpecificationDigest, TaskSpec: active.task.Specification, TaskRevision: active.task.Revision,
 		SubmissionToken: active.submissionToken, Holder: holder, FencingToken: newFence,
 		LeaseExpiresAt: leaseExpiry, Provider: persistedProvider,
 		RetryAuthorization: decodeRetryAuthorization(active.retryAuthorization),
 	}
+	if active.startedAt.Valid {
+		claim.StartedAt = active.startedAt.Time.UTC()
+	}
 	if active.providerJobID != "" {
 		claim.ProviderJob = provider.JobRef{ID: active.providerJobID}
+	}
+	if len(active.latestObservation) != 0 {
+		var observation provider.Observation
+		if err := json.Unmarshal(active.latestObservation, &observation); err != nil {
+			return nil, fmt.Errorf("decode latest provider observation: %w", err)
+		}
+		claim.LastObservation = &observation
 	}
 	switch {
 	case active.task.CancelRequestedAt != nil || active.task.Status == "cancel_requested" || active.attemptStatus == "cancel_requested":
 		claim.Action = execution.ActionCancel
 	case active.attemptStatus == "prepared":
 		claim.Action = execution.ActionSubmit
+	case active.attemptStatus == "completed" && active.task.Status == "collecting":
+		if claim.LastObservation == nil || claim.LastObservation.Status != provider.StatusCompleted ||
+			claim.LastObservation.Job != claim.ProviderJob || claim.LastObservation.Sequence == 0 {
+			return nil, provider.ErrObservationConflict
+		}
+		if err := provider.ValidateTaskResults(claim.LastObservation.TaskResults); err != nil {
+			return nil, fmt.Errorf("validate persisted provider task results: %w", err)
+		}
+		claim.Action = execution.ActionCollect
 	case active.attemptStatus == "submission_unknown", active.attemptStatus == "submitted", active.attemptStatus == "running", active.attemptStatus == "outcome_unknown":
 		claim.Action = execution.ActionObserve
 	default:
@@ -154,18 +174,19 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		       COALESCE(t.active_attempt_id, ''), t.next_action_at, COALESCE(t.terminal_reason, ''),
 		       t.created_at, t.updated_at, t.cancel_requested_at,
 		       a.attempt_id, a.attempt_number, a.task_spec_digest, a.submission_token, a.status,
-		       a.provider_id, a.provider_identity_bytes, COALESCE(a.provider_job_id, ''), a.fencing_token,
+		       a.provider_id, a.provider_identity_bytes, COALESCE(a.provider_job_id, ''), a.fencing_token, a.started_at,
 		       COALESCE(a.retry_authorization_bytes, ''::bytea),
-	       COALESCE(o.status, '')
+	       COALESCE(o.payload_bytes, ''::bytea)
 		FROM execution_tasks t
 		JOIN execution_attempts a ON a.attempt_id = t.active_attempt_id
 		LEFT JOIN LATERAL (
-			SELECT (convert_from(payload_bytes, 'UTF8')::jsonb ->> 'status') AS status, sequence
+			SELECT payload_bytes, sequence
 			FROM execution_provider_observations WHERE attempt_id = a.attempt_id
 			ORDER BY sequence DESC LIMIT 1
 		) o ON TRUE
 		WHERE t.status NOT IN ('completed', 'failed', 'blocked', 'not_reached', 'cancelled', 'superseded')
 		  AND (a.status IN ('prepared', 'submission_unknown', 'submitted', 'running', 'outcome_unknown', 'cancel_requested')
+		       OR (a.status = 'completed' AND t.status = 'collecting')
 		       OR (t.status = 'cancel_requested' AND a.status IN ('completed', 'failed')))
 		  AND a.next_action_at <= $1
 		  AND (a.lease_expires_at IS NULL OR a.lease_expires_at <= $1)
@@ -179,7 +200,7 @@ func selectDueAttempt(ctx context.Context, tx *sql.Tx, now time.Time) (dueAttemp
 		&active.task.NextActionAt, &active.task.TerminalReason, &active.task.CreatedAt, &active.task.UpdatedAt, &active.task.CancelRequestedAt,
 		&active.attemptID, &active.attemptNumber, &active.attemptSpecDigest, &active.submissionToken, &active.attemptStatus,
 		&active.providerID, &active.providerIdentity, &active.providerJobID, &active.fencingToken,
-		&active.retryAuthorization, &active.latestObservation,
+		&active.startedAt, &active.retryAuthorization, &active.latestObservation,
 	)
 	return active, err
 }
@@ -275,7 +296,8 @@ func (s *Store) createFirstOrRetryAttempt(ctx context.Context, tx *sql.Tx, task 
 	return &execution.Claim{
 		TaskID: task.TaskID, PairID: task.PairID, RunID: task.RunID, AttemptID: attemptID,
 		AttemptNumber: attemptNumber, TaskSpecDigest: task.SpecificationDigest,
-		TaskSpec: append([]byte(nil), task.Specification...), SubmissionToken: submissionToken, Holder: holder,
+		TaskSpec: append([]byte(nil), task.Specification...), TaskRevision: task.Revision + 1,
+		SubmissionToken: submissionToken, Holder: holder,
 		Action: execution.ActionSubmit, FencingToken: 1, LeaseExpiresAt: leaseExpiry,
 		RetryAuthorization: retryAuthorization, Provider: providerID,
 	}, nil

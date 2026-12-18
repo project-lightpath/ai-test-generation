@@ -1,0 +1,36 @@
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  name: 99-atg-crio-worker-pids
+  labels:
+    machineconfiguration.openshift.io/role: atg-worker
+spec:
+  config:
+    ignition:
+      version: 3.4.0
+    storage:
+      files:
+        - path: /etc/crio/crio.conf.d/99-atg-worker-pids.conf
+          mode: 420
+          overwrite: true
+          contents:
+            source: data:text/plain;charset=utf-8;base64,W2NyaW8ucnVudGltZS53b3JrbG9hZHMuImF0Zy13b3JrZXItcGlkcyJdCmFjdGl2YXRpb25fYW5ub3RhdGlvbiA9ICJhdGcubGlnaHRwYXRoLmlvL2NyaW8td29ya2VyLXBpZHMtdjEiCmFsbG93ZWRfYW5ub3RhdGlvbnMgPSBbImlvLmt1YmVybmV0ZXMuY3JpLW8uVW5pZmllZENncm91cCJdCg==
+---
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfigPool
+metadata:
+  name: atg-worker
+  labels:
+    machineconfiguration.openshift.io/role: atg-worker
+spec:
+  maxUnavailable: 1
+  machineConfigSelector:
+    matchExpressions:
+      - key: machineconfiguration.openshift.io/role
+        operator: In
+        values:
+          - worker
+          - atg-worker
+  nodeSelector:
+    matchLabels:
+      node-role.kubernetes.io/atg-worker: ""

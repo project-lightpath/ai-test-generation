@@ -18,20 +18,23 @@ import (
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/testgenflow"
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/workerengine"
 )
 
 var ErrExternalOperationsDisabled = errors.New("generation external operations are disabled")
 
 type Config struct {
-	Engine          string
-	Image           string
-	OutputAdapterID string
-	Policy          Policy
-	PhaseOutput     PhaseOutputCodec
-	Artifacts       artifact.Store
-	SourceEvidence  func(context.Context, string) ([]string, error)
-	CredentialFile  string
-	AllowModelCalls bool
+	Engine            string
+	Runner            workerengine.Runner
+	Image             string
+	OutputAdapterID   string
+	Policy            Policy
+	PhaseOutput       PhaseOutputCodec
+	Artifacts         artifact.Store
+	SourceEvidence    func(context.Context, string) ([]string, error)
+	CredentialFile    string
+	CredentialMounted bool
+	AllowModelCalls   bool
 }
 
 type Worker struct {
@@ -44,6 +47,7 @@ type Worker struct {
 	store                        artifact.Store
 	sourceEvidence               func(context.Context, string) ([]string, error)
 	credentialFile               string
+	credentialMounted            bool
 	allowModelCalls              bool
 	secrets                      []string
 	operationGate                chan struct{}
@@ -77,7 +81,14 @@ func New(c Config) (*Worker, error) {
 	if c.Engine == "" {
 		c.Engine = "podman"
 	}
-	return &Worker{exec: (OCIBackend{Engine: c.Engine}).command, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
+	runner := c.Runner
+	if runner == nil {
+		runner = (OCIBackend{Engine: c.Engine}).command
+	}
+	if c.CredentialMounted && c.CredentialFile != "" || !c.CredentialMounted && c.CredentialFile == "" {
+		return nil, errors.New("generation credential source configuration is inconsistent")
+	}
+	return &Worker{exec: runner, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, credentialMounted: c.CredentialMounted, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func (w *Worker) allowed() error {
@@ -192,6 +203,12 @@ func (w *Worker) validGenerationContext(request *testgenflow.GenerationRequest) 
 }
 
 func (w *Worker) credential() ([]byte, error) {
+	if w.credentialMounted {
+		// The cluster worker reads the Secret mount directly. Never copy it into
+		// controller memory; the worker-side collector redacts returned output.
+		return nil, nil
+	}
+	var raw []byte
 	f, err := os.OpenFile(w.credentialFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("model credential file unavailable")
@@ -204,7 +221,7 @@ func (w *Worker) credential() ([]byte, error) {
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Uid != uint32(os.Geteuid()) {
 		return nil, fmt.Errorf("model credential must be owned by current user")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 8193))
+	raw, err = io.ReadAll(io.LimitReader(f, 8193))
 	if err != nil || len(raw) > 8192 {
 		return nil, fmt.Errorf("model credential read failed")
 	}
@@ -377,7 +394,11 @@ func (w *Worker) RunStage(ctx context.Context, r StageRequest) (StageResult, err
 			// Reobserve the same marker after a lost admission acknowledgement.
 			_, _ = w.exec(ctx, raw, 4096, "exec", "-i", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "admit", input)
 		case "credential":
-			_, _ = w.exec(ctx, key, 4096, "exec", "-i", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "credential")
+			if w.credentialMounted {
+				_, _ = w.exec(ctx, nil, 4096, "exec", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "credential-mounted")
+			} else {
+				_, _ = w.exec(ctx, key, 4096, "exec", "-i", state.ID, "/bin/sh", "/opt/atg/entrypoint.sh", "credential")
+			}
 		case "pending":
 		case "complete":
 			result, err := w.collect(ctx, state, t, raw, false)

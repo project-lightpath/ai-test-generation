@@ -1,0 +1,17 @@
+{{- if .Values.route.enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "standalone-atg.fullname" . }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+spec:
+  host: {{ .Values.route.host | quote }}
+  to:
+    kind: Service
+    name: {{ include "standalone-atg.fullname" . }}
+  port:
+    targetPort: http
+  tls:
+    termination: {{ .Values.route.tlsTermination }}
+{{- end }}

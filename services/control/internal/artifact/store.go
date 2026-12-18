@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,33 @@ var (
 type Ref struct {
 	Digest    string
 	SizeBytes int64
+}
+
+type Reference struct {
+	URI       string `json:"uri"`
+	Digest    string `json:"digest"`
+	MediaType string `json:"media_type"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+func (r Reference) Validate() error {
+	locator, err := url.Parse(r.URI)
+	if err != nil || (locator.Scheme != "https" && locator.Scheme != "s3") || locator.Host == "" || locator.User != nil || locator.RawQuery != "" || locator.Fragment != "" {
+		return errors.New("artifact reference URI must be credential-free https or s3")
+	}
+	if !validDigest(r.Digest) || strings.TrimSpace(r.MediaType) == "" || r.SizeBytes < 0 {
+		return errors.New("artifact reference requires a SHA-256 digest, media type, and nonnegative size")
+	}
+	return nil
+}
+
+// ReferenceStore provides deterministic immutable locations to controller and
+// worker processes. Publish must be idempotent for identical content and return
+// the same URI that Resolve derives from its digest. Resolve only derives the
+// stable location; it must not depend on payload availability.
+type ReferenceStore interface {
+	Publish(context.Context, string, []byte) (Reference, error)
+	Resolve(string, string, int64) (Reference, error)
 }
 
 // Store is the content-addressed boundary shared by development and future

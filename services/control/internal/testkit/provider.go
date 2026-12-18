@@ -61,7 +61,7 @@ func (p *StatefulProvider) Submit(ctx context.Context, request provider.SubmitRe
 	if err := ctx.Err(); err != nil {
 		return provider.JobRef{}, err
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForDispatch(); err != nil {
 		return provider.JobRef{}, err
 	}
 
@@ -103,7 +103,7 @@ func (p *StatefulProvider) Observe(ctx context.Context, request provider.SubmitR
 	if err := ctx.Err(); err != nil {
 		return provider.Observation{}, err
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForDispatch(); err != nil {
 		return provider.Observation{}, err
 	}
 	p.mu.Lock()
@@ -122,7 +122,7 @@ func (p *StatefulProvider) Cancel(ctx context.Context, request provider.SubmitRe
 	if err := ctx.Err(); err != nil {
 		return provider.Observation{}, err
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForDispatch(); err != nil {
 		return provider.Observation{}, err
 	}
 	p.mu.Lock()
@@ -151,7 +151,7 @@ func (p *StatefulProvider) Cleanup(ctx context.Context, request provider.SubmitR
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForDispatch(); err != nil {
 		return err
 	}
 	p.mu.Lock()

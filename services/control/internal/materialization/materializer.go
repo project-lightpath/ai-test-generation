@@ -227,7 +227,17 @@ func MaterializeApprovedTests(ctx context.Context, request Request) (Result, err
 
 // MaterializeFromStore resolves only artifacts closed over by the approved
 // generation manifest and immutable task specification.
-func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec execution.TaskSpec, store artifact.Store, attestor WorkspaceAttestor) (Result, error) {
+// MaterializeGitCheckout applies approved artifacts to a fresh checkout held
+// exclusively by the worker. No other commands may modify it before this call.
+func MaterializeGitCheckout(ctx context.Context, checkout execution.GitCheckout, taskSpec execution.TaskSpec, store artifactReader) (Result, error) {
+	return MaterializeFromStore(ctx, checkout.Root, taskSpec, store, checkout)
+}
+
+type artifactReader interface {
+	Get(context.Context, string, int64) ([]byte, error)
+}
+
+func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec execution.TaskSpec, store artifactReader, attestor WorkspaceAttestor) (Result, error) {
 	if store == nil || attestor == nil {
 		return Result{}, fmt.Errorf("artifact store and independent workspace identity attestor are required")
 	}
@@ -277,7 +287,68 @@ func MaterializeFromStore(ctx context.Context, workspaceRoot string, taskSpec ex
 	return MaterializeApprovedTests(ctx, request)
 }
 
-func getArtifact(ctx context.Context, store artifact.Store, reference execution.Artifact, limit int64) ([]byte, error) {
+func ValidateApprovedArtifacts(ctx context.Context, taskSpec execution.TaskSpec, store artifactReader) error {
+	if store == nil {
+		return fmt.Errorf("artifact store is required")
+	}
+	if err := taskSpec.Validate(); err != nil {
+		return fmt.Errorf("invalid approved task specification: %w", err)
+	}
+	manifestBytes, err := getArtifact(ctx, store, taskSpec.Generation.Manifest, MaxJSONBytes)
+	if err != nil {
+		return fmt.Errorf("resolve generation manifest: %w", err)
+	}
+	var manifest generationManifest
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return fmt.Errorf("decode generation manifest: %w", err)
+	}
+	var baseRef execution.Artifact
+	for _, ref := range manifest.Artifacts {
+		if ref.ArtifactID == manifest.Handoff.BaseArtifactID {
+			if baseRef.ArtifactID != "" {
+				return fmt.Errorf("generation manifest contains duplicate base preimage references")
+			}
+			baseRef = ref
+		}
+	}
+	if baseRef.ArtifactID == "" {
+		return fmt.Errorf("generation manifest does not reference a base preimage artifact")
+	}
+	patchBytes, err := getArtifact(ctx, store, taskSpec.Generation.Patch, MaxPatchBytes)
+	if err != nil {
+		return fmt.Errorf("resolve approved patch artifact: %w", err)
+	}
+	testsBytes, err := getArtifact(ctx, store, taskSpec.Generation.Tests, MaxJSONBytes)
+	if err != nil {
+		return fmt.Errorf("resolve approved tests artifact: %w", err)
+	}
+	baseBytes, err := getArtifact(ctx, store, baseRef, MaxJSONBytes)
+	if err != nil {
+		return fmt.Errorf("resolve approved base preimage artifact: %w", err)
+	}
+	request := Request{
+		TaskSpec: taskSpec, GenerationManifestJSON: manifestBytes, Patch: patchBytes,
+		MaterializedTestsJSON: testsBytes, BaseFilesJSON: baseBytes,
+		AllowedPaths: manifest.Handoff.AllowedPaths, ChangedFiles: manifest.Handoff.ChangedFiles,
+		ExpectedPatchDigest: taskSpec.Generation.Patch.Digest, ExpectedTestsDigest: taskSpec.Generation.Tests.Digest,
+		ExpectedBaseFilesDigest: baseRef.Digest,
+	}
+	approved, err := verifyApprovedHandoff(request)
+	if err != nil {
+		return err
+	}
+	files, err := decodeStringMap(testsBytes, "materialized tests")
+	if err != nil {
+		return err
+	}
+	baseFiles, err := decodeStringMap(baseBytes, "base files")
+	if err != nil {
+		return err
+	}
+	return validateFiles(approved.ChangedFiles, approved.AllowedPaths, files, baseFiles, patchBytes)
+}
+
+func getArtifact(ctx context.Context, store artifactReader, reference execution.Artifact, limit int64) ([]byte, error) {
 	if err := reference.Validate(); err != nil {
 		return nil, err
 	}

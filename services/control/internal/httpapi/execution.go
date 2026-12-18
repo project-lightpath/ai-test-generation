@@ -43,9 +43,15 @@ const (
 )
 
 type Principal struct {
-	Identity         execution.Identity `json:"identity"`
-	Role             string             `json:"role"`
-	AuthorizationRef string             `json:"authorization_ref"`
+	Identity         execution.Identity     `json:"identity"`
+	Role             string                 `json:"role"`
+	AuthorizationRef string                 `json:"authorization_ref"`
+	AuthContext      *AuthenticationContext `json:"-"`
+}
+
+type AuthenticationContext struct {
+	Groups []string
+	Extra  map[string][]string
 }
 
 type Authenticator interface {

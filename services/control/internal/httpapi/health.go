@@ -15,6 +15,7 @@ type Dependencies struct {
 	Provider          bool
 	Execution         *ExecutionAPI
 	ExecutionOptional bool
+	QualityOptional   bool
 	TestGeneration    *TestGenerationAPI
 	ApplicationReady  func(context.Context) error
 }
@@ -38,7 +39,9 @@ func NewHandler(dependencies Dependencies) http.Handler {
 			checks = append(checks, platformCheck("execution-api", "execution", dependencies.Execution != nil && dependencies.Execution.Ready(), true, ""))
 		}
 		if dependencies.Execution != nil {
-			checks = append(checks, platformCheck("quality-api", "execution", dependencies.Execution.QualityReady(), !dependencies.ExecutionOptional, "quality-evaluation"))
+			checks = append(checks, platformCheck("quality-api", "execution", dependencies.Execution.QualityReady(), !dependencies.QualityOptional, "quality-evaluation"))
+		} else if !dependencies.QualityOptional {
+			checks = append(checks, platformCheck("quality-api", "execution", false, true, "quality-evaluation"))
 		}
 		return testgenflow.NewPlatformReadiness(checks, time.Now())
 	}
@@ -96,10 +99,18 @@ func ready(w http.ResponseWriter, ctx context.Context, dependencies Dependencies
 		} else if !dependencies.ExecutionOptional {
 			checks["execution_api"] = "unconfigured"
 		}
-		checks["quality_api"] = dependencyStatus(dependencies.Execution.QualityReady())
-	} else if !dependencies.ExecutionOptional {
-		checks["execution_api"] = "unconfigured"
-		checks["quality_api"] = "unconfigured"
+		if dependencies.Execution.QualityReady() {
+			checks["quality_api"] = "ready"
+		} else if !dependencies.QualityOptional {
+			checks["quality_api"] = "unconfigured"
+		}
+	} else {
+		if !dependencies.ExecutionOptional {
+			checks["execution_api"] = "unconfigured"
+		}
+		if !dependencies.QualityOptional {
+			checks["quality_api"] = "unconfigured"
+		}
 	}
 	if dependencies.ApplicationReady != nil {
 		checks["application"] = dependencyStatus(dependencies.ApplicationReady(ctx) == nil)

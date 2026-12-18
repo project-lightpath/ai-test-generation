@@ -1,0 +1,20 @@
+FROM docker.io/library/maven@sha256:7d92f4b97ceca94699c70dfe41e186115de1a9e34dd50413ab3f96ce32bc60ec AS seed
+
+# The fixed public demo fixture is the only source run at image build time.
+# No Maven settings, registry credentials, or build secrets are mounted.
+RUN set -eu; \
+    commit=83b6f931c08071133678284548ff19b13f6f8db0; \
+    git init -q --template= /fixture; \
+    cd /fixture; \
+    git -c http.followRedirects=false fetch --quiet --depth=1 --no-tags --no-recurse-submodules https://github.com/lzspangler/spring-boot-example-application "$commit"; \
+    git checkout --quiet --detach FETCH_HEAD; \
+    test "$(git rev-parse HEAD)" = "$commit"; \
+    mvn -B -ntp -Dmaven.repo.local=/opt/atg/maven-repository \
+      -Dtest=com.redhat.lightwell.service.StatementImportServiceTest \
+      -Dsurefire.failIfNoSpecifiedTests=true clean test
+
+FROM docker.io/library/maven@sha256:7d92f4b97ceca94699c70dfe41e186115de1a9e34dd50413ab3f96ce32bc60ec
+LABEL io.lightpath.atg.worker="java17-maven-offline-fixture" \
+      io.lightpath.atg.seed-commit="83b6f931c08071133678284548ff19b13f6f8db0"
+COPY --from=seed /opt/atg/maven-repository /opt/atg/maven-repository
+USER 65532:65532

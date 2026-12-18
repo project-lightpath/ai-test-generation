@@ -202,7 +202,7 @@ direction, not a claim that production modules or deployments already exist.
 | Control component | API/application layer, durable task/attempt ledger, approval and result acceptance, dispatch, retry scheduling, cancellation, and reconciliation | Initial production service boundary; API and reconciler may share a module/deployment |
 | Agent task runner | Bounded model/tool execution for applicable Analyze, Plan, and Code tasks, with attributable outputs and usage | Separate runtime when dependency, credential, scaling, or language needs justify it; Pydantic AI is a candidate, not selected |
 | Repository workload worker | Immutable source preparation, exact approved-test materialization, build/collection/execution, bounded evidence collection, and teardown | Ephemeral isolated workers with task-specific profiles; independent base and candidate instances |
-| Execution-provider adapter | Submit, observe/reconcile, cancel, and clean up jobs through the selected platform | Normally an adapter, not another required standalone service; Tekton remains a candidate informed by prior demo patterns |
+| Execution-provider adapter | Submit, observe/reconcile, cancel, and clean up jobs through the selected platform | Normally an adapter, not another required standalone service; Kubernetes `batch/v1` Jobs are selected for the ATG MVP by FLPATH-5051 |
 | State and artifact storage | Durable task/event/result records plus content-addressed artifacts, access controls, and retention | Integrate backing stores; do not invent bespoke storage services or assume reference SQLite is the production database |
 | Quality/differential gates | Deterministic evaluation of generated tests and accepted execution evidence | Application/library boundary for FLPATH-5049, not a required extra service |
 
@@ -217,8 +217,10 @@ PostgreSQL integration tests are configured but require a running test database.
 
 Initial FLPATH-5048 runtime/storage choices are recorded in
 [`flpath-5048-runtime.md`](flpath-5048-runtime.md): Go control service, PostgreSQL
-coordination store, and S3-compatible artifact boundary. They do not select the
-worker platform, agent harness, storage vendor, or require one deployable per role.
+coordination store, and S3-compatible artifact boundary. FLPATH-5051 later selects
+Kubernetes Jobs as the ATG MVP worker primitive; this does not establish a live
+backend or production cluster policy. Agent harness, storage vendor, and one
+deployable per role remain unselected.
 
 Do not create one service for each lifecycle phase by default. An agent runner can
 handle several task kinds; a workload worker can use different approved profiles

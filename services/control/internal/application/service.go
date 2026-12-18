@@ -148,7 +148,7 @@ func New(config Config) (*Service, error) {
 
 func (s *Service) Handler() http.Handler {
 	return httpapi.NewHandler(httpapi.Dependencies{
-		Postgres: true, ArtifactStore: true, Provider: true, Execution: s.config.QualityAPI, ExecutionOptional: true,
+		Postgres: true, ArtifactStore: true, Provider: true, Execution: s.config.QualityAPI, ExecutionOptional: true, QualityOptional: true,
 		TestGeneration: s.api,
 		ApplicationReady: func(ctx context.Context) error {
 			if !s.running.Load() {
@@ -160,6 +160,8 @@ func (s *Service) Handler() http.Handler {
 		},
 	})
 }
+
+func (s *Service) Running() bool { return s.running.Load() }
 
 func (s *Service) Ready(ctx context.Context) error {
 	if err := s.config.Repository.Ping(ctx); err != nil {

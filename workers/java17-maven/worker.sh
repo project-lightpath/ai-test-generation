@@ -7,17 +7,24 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 export MAVEN_OPTS='-Xmx512m -XX:MaxMetaspaceSize=256m -Djava.io.tmpdir=/work/tmp -Duser.home=/work/home'
 test_network_mode="${ATG_TEST_NETWORK_MODE:-online}"
 surefire_provider="${ATG_SUREFIRE_PROVIDER:-}"
+expected_pids_max="${ATG_EXPECTED_PIDS_MAX:-256}"
 case "$test_network_mode" in offline|online) ;; *) exit 64 ;; esac
 if test "$test_network_mode" = offline; then
   [[ "$surefire_provider" == org.apache.maven.surefire:surefire-junit-platform:2.22.2 ]]
 fi
 unset ATG_TEST_NETWORK_MODE ATG_SUREFIRE_PROVIDER BASH_ENV ENV CDPATH JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+ulimit -f 524288
 
 case "${1:-}" in
   probe)
-    test "$(id -u)" = 65532
+    test "$(id -u)" -ne 0
     test "$(cat /sys/fs/cgroup/memory.max)" = 3221225472
-    test "$(cat /sys/fs/cgroup/pids.max)" = 256
+    [[ "$expected_pids_max" =~ ^[0-9]+$ ]]
+    actual_pids_max="$(cat /sys/fs/cgroup/pids.max)"
+    if [[ "$actual_pids_max" != "$expected_pids_max" ]]; then
+      printf 'worker probe: pids.max expected %s, found %s\n' "$expected_pids_max" "$actual_pids_max" >&2
+      exit 1
+    fi
     test "$(cat /sys/fs/cgroup/cpu.max)" = '200000 100000'
     test "$(ulimit -f)" = 524288
     test ! -w /opt/atg/worker.sh

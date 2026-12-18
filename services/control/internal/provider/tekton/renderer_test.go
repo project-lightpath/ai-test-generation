@@ -10,17 +10,22 @@ import (
 	"testing"
 
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 	tests := []struct {
-		name string
-		kind RunKind
-		ref  string
-		file string
+		name           string
+		kind           RunKind
+		ref            string
+		definitionKind string
+		file           string
 	}{
-		{name: "taskrun", kind: TaskRunKind, ref: "atg-worker", file: "taskrun-v1.spec.json"},
-		{name: "pipelinerun", kind: PipelineRunKind, ref: "atg-worker-pipeline", file: "pipelinerun-v1.spec.json"},
+		{name: "taskrun", kind: TaskRunKind, ref: "atg-worker", definitionKind: "task", file: "taskrun-v1.spec.json"},
+		{name: "pipelinerun", kind: PipelineRunKind, ref: "atg-worker-pipeline", definitionKind: "pipeline", file: "pipelinerun-v1.spec.json"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -46,8 +51,43 @@ func TestRenderTaskRunAndPipelineRunAgainstPinnedV1Fixtures(t *testing.T) {
 			if resource.APIVersion != APIVersion || resource.Kind != test.kind || resource.Metadata.Namespace != config.Namespace {
 				t.Fatalf("resource identity = %#v", resource)
 			}
+			var rendered map[string]any
+			if err := json.Unmarshal(resource.Spec, &rendered); err != nil {
+				t.Fatal(err)
+			}
+			refKey := "taskRef"
+			if test.kind == PipelineRunKind {
+				refKey = "pipelineRef"
+			}
+			ref := rendered[refKey].(map[string]any)
+			if ref["resolver"] != "bundles" {
+				t.Fatalf("definition reference is not bundle-resolved: %#v", ref)
+			}
+			var podTemplate map[string]any
+			if test.kind == PipelineRunKind {
+				podTemplate = rendered["taskRunTemplate"].(map[string]any)["podTemplate"].(map[string]any)
+			} else {
+				podTemplate = rendered["podTemplate"].(map[string]any)
+			}
+			if podTemplate["automountServiceAccountToken"] != false ||
+				!reflect.DeepEqual(podTemplate["nodeSelector"], map[string]any{"node-role.kubernetes.io/atg-worker": ""}) {
+				t.Fatalf("worker PodTemplate is not isolated: %#v", podTemplate)
+			}
+			refParams := ref["params"].([]any)
+			if len(refParams) != 3 || refParams[0].(map[string]any)["value"] != config.DefinitionBundle ||
+				refParams[1].(map[string]any)["value"] != config.DefinitionName || refParams[2].(map[string]any)["value"] != test.definitionKind {
+				t.Fatalf("definition bundle identity is not pinned: %#v", refParams)
+			}
 			if resource.Metadata.Annotations["atg-task-id"] != "task-1" || resource.Metadata.Annotations["atg-attempt-id"] != "attempt-1" || resource.Metadata.Annotations["atg-task-spec-digest"] != validRequest().TaskSpecDigest {
 				t.Fatalf("submission identity annotations = %#v", resource.Metadata.Annotations)
+			}
+			for _, name := range config.PIDContainerNames {
+				if got := resource.Metadata.Annotations["io.kubernetes.cri-o.UnifiedCgroup."+name]; got != "pids.max=256" {
+					t.Fatalf("PID annotation for %q = %q", name, got)
+				}
+			}
+			if resource.Metadata.Annotations["atg.lightpath.io/crio-worker-pids-v1"] != "enabled" {
+				t.Fatal("CRI-O worker PID activation annotation missing from TaskRun metadata")
 			}
 			if strings.Contains(resource.Metadata.Name, validRequest().SubmissionToken) {
 				t.Fatalf("resource name exposed raw submission token %q", resource.Metadata.Name)
@@ -76,6 +116,32 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 		{name: "native retry", mutate: func(config *Config, _ *provider.SubmitRequest) { config.NativeRetries = 1 }},
 		{name: "unbounded workspace", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkspaceSizeLimit = "" }},
 		{name: "unpinned worker definition", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionDigest = "" }},
+		{name: "missing definition bundle", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionBundle = "" }},
+		{name: "mutable definition tag", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.DefinitionBundle = "quay.io/project-lightpath/atg-worker-bundle:latest"
+		}},
+		{name: "bundle digest mismatch", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.DefinitionBundle = "quay.io/project-lightpath/atg-worker-bundle@sha256:" + strings.Repeat("e", 64)
+		}},
+		{name: "missing worker node selector", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkerNodeSelector = nil }},
+		{name: "unbounded worker pid count", mutate: func(config *Config, _ *provider.SubmitRequest) { config.WorkerPIDsLimit = 0 }},
+		{name: "missing Tekton prepare container", mutate: func(config *Config, _ *provider.SubmitRequest) { config.PIDContainerNames = []string{"step-checkout"} }},
+		{name: "missing Tekton step container", mutate: func(config *Config, _ *provider.SubmitRequest) { config.PIDContainerNames = []string{"prepare"} }},
+		{name: "duplicate Tekton container annotation", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.PIDContainerNames = append(config.PIDContainerNames, "step-checkout")
+		}},
+		{name: "unsupported Tekton container name", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.PIDContainerNames = append(config.PIDContainerNames, "sidecar-helper")
+		}},
+		{name: "unrestricted egress CIDR", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0"}}}, Ports: tcpPorts(443)}}
+		}},
+		{name: "unrestricted egress peer", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{Ports: tcpPorts(443)}}
+		}},
+		{name: "unrestricted egress port", mutate: func(config *Config, _ *provider.SubmitRequest) {
+			config.EgressRules = []networkingv1.NetworkPolicyEgressRule{{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "192.0.2.4/32"}}}}}
+		}},
 		{name: "invalid timeout", mutate: func(config *Config, _ *provider.SubmitRequest) { config.TimeoutSeconds = 0 }},
 		{name: "unvalidated reference name", mutate: func(config *Config, _ *provider.SubmitRequest) { config.DefinitionName = "../worker" }},
 		{name: "invalid task digest", mutate: func(_ *Config, request *provider.SubmitRequest) { request.TaskSpecDigest = "sha256:short" }},
@@ -88,6 +154,100 @@ func TestRenderRejectsUnsupportedOrUnsafeProviderConfiguration(t *testing.T) {
 				t.Fatal("invalid configuration or identity was accepted")
 			}
 		})
+	}
+}
+
+func TestRenderNetworkPolicyBindsExactTaskRunLabelsAndRestrictedEgress(t *testing.T) {
+	config := validConfig(TaskRunKind, "atg-worker")
+	request := validRequest()
+	run, err := Render(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := RenderNetworkPolicy(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSelector := cloneStringMap(run.Metadata.Labels)
+	wantSelector["tekton.dev/taskRun"] = run.Metadata.Name
+	if policy.APIVersion != "networking.k8s.io/v1" || policy.Kind != "NetworkPolicy" ||
+		policy.Namespace != config.Namespace || policy.Name != networkPolicyName(request) ||
+		!reflect.DeepEqual(policy.Spec.PodSelector.MatchLabels, wantSelector) ||
+		!reflect.DeepEqual(policy.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}) ||
+		!reflect.DeepEqual(policy.Spec.Egress, config.EgressRules) {
+		t.Fatalf("rendered egress policy is not run-bound: %#v", policy)
+	}
+	if policy.Annotations["atg-submission-token-sha256"] != digest(request.SubmissionToken) ||
+		policy.Annotations["atg-taskrun-name"] != run.Metadata.Name ||
+		policy.Annotations["atg-networkpolicy-spec-sha256"] == "" {
+		t.Fatalf("policy provenance annotations are incomplete: %#v", policy.Annotations)
+	}
+}
+
+func TestRenderNetworkPolicyDefaultsToDenyAll(t *testing.T) {
+	config := validConfig(TaskRunKind, "atg-worker")
+	config.EgressRules = nil
+	policy, err := RenderNetworkPolicy(config, validRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Spec.Egress) != 0 || !reflect.DeepEqual(policy.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}) {
+		t.Fatalf("empty egress configuration is not deny-all: %#v", policy.Spec)
+	}
+}
+
+func TestRenderNetworkPoliciesHaveDenyFloorAndBoundedAllowlist(t *testing.T) {
+	config, request := validConfig(TaskRunKind, "atg-worker"), validRequest()
+	isolation, egress, err := RenderNetworkPolicies(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isolation.Name != isolationPolicyName(request) || isolation.Annotations["atg-networkpolicy-mode"] != "deny" ||
+		len(isolation.Spec.Egress) != 0 || len(isolation.Spec.PolicyTypes) != 1 || isolation.Spec.PolicyTypes[0] != networkingv1.PolicyTypeEgress {
+		t.Fatalf("isolation policy is not deny-all: %#v", isolation)
+	}
+	if egress.Name != networkPolicyName(request) || egress.Annotations["atg-networkpolicy-mode"] != "allow" ||
+		len(egress.Spec.Egress) != len(config.EgressRules) ||
+		!reflect.DeepEqual(isolation.Spec.PodSelector, egress.Spec.PodSelector) {
+		t.Fatalf("allowlist is not bound to the same run selector: deny=%#v allow=%#v", isolation.Spec, egress.Spec)
+	}
+}
+
+func TestRenderNetworkPoliciesSelectPipelineRunPodsByOwningRunKind(t *testing.T) {
+	config, request := validConfig(PipelineRunKind, "atg-worker"), validRequest()
+	run, err := Render(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolation, egress, err := RenderNetworkPolicies(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, policy := range map[string]*networkingv1.NetworkPolicy{"isolation": isolation, "egress": egress} {
+		if value, ok := policy.Spec.PodSelector.MatchLabels["tekton.dev/pipelineRun"]; !ok || value != run.Metadata.Name {
+			t.Fatalf("%s policy does not select the PipelineRun pods: %#v", name, policy.Spec.PodSelector)
+		}
+		if _, ok := policy.Spec.PodSelector.MatchLabels["tekton.dev/taskRun"]; ok {
+			t.Fatalf("%s policy selects the TaskRun label for a PipelineRun: %#v", name, policy.Spec.PodSelector)
+		}
+	}
+}
+
+func TestRunCancellationRequestedRecognizesTektonV1Values(t *testing.T) {
+	for _, status := range []string{
+		"TaskRunCancelled", "TaskRunCancelledByUser", "TaskRunStopped",
+		"PipelineRunCancelled", "PipelineRunCancelledByUser", "PipelineRunStopped",
+	} {
+		spec, err := json.Marshal(map[string]string{"status": status})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !runCancellationRequested(spec) {
+			t.Errorf("Tekton spec status %q was not recognized as cancellation", status)
+		}
+	}
+	if runCancellationRequested([]byte(`{"status":"Running"}`)) || runCancellationRequested([]byte(`not-json`)) {
+		t.Fatal("non-cancellation or malformed spec was recognized as cancellation")
 	}
 }
 
@@ -163,10 +323,49 @@ func TestRenderedSpecDigestRejectsDuplicateKeysAndMalformedJSON(t *testing.T) {
 func validConfig(kind RunKind, definition string) Config {
 	return Config{
 		Kind: kind, Namespace: "atg-test", DefinitionName: definition,
+		DefinitionBundle:   "quay.io/project-lightpath/atg-worker-bundle@" + testDigest("d"),
 		DefinitionDigest:   testDigest("d"),
 		ServiceAccountName: "atg-worker", WorkspaceName: "repository",
+		WorkerNodeSelector: map[string]string{"node-role.kubernetes.io/atg-worker": ""},
+		WorkerPIDsLimit:    256,
+		PIDContainerNames:  []string{"prepare", "place-scripts", "step-checkout"},
+		EgressRules:        checkoutEgressRules(),
 		WorkspaceSizeLimit: "8Gi", TimeoutSeconds: 2700,
 	}
+}
+
+func checkoutEgressRules() []networkingv1.NetworkPolicyEgressRule {
+	return []networkingv1.NetworkPolicyEgressRule{
+		{
+			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "172.30.0.10/32"}}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: protocolPointer(corev1.ProtocolUDP), Port: portPointer(53)},
+				{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(53)},
+			},
+		},
+		{
+			To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "openshift-dns"}}}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: protocolPointer(corev1.ProtocolUDP), Port: portPointer(5353)},
+				{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(5353)},
+			},
+		},
+		{
+			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "20.217.135.5/32"}}},
+			Ports: tcpPorts(443),
+		},
+	}
+}
+
+func tcpPorts(port int32) []networkingv1.NetworkPolicyPort {
+	return []networkingv1.NetworkPolicyPort{{Protocol: protocolPointer(corev1.ProtocolTCP), Port: portPointer(port)}}
+}
+
+func protocolPointer(value corev1.Protocol) *corev1.Protocol { return &value }
+
+func portPointer(value int32) *intstr.IntOrString {
+	port := intstr.FromInt32(value)
+	return &port
 }
 
 func validRequest() provider.SubmitRequest {

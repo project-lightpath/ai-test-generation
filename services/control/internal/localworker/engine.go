@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/workerengine"
 )
 
 type engineError struct {
@@ -26,7 +28,7 @@ func (e *engineError) Error() string {
 }
 func (e *engineError) Unwrap() error { return e.cause }
 
-type runner func(context.Context, []byte, int64, ...string) ([]byte, error)
+type runner = workerengine.Runner
 
 var imageIDPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -100,6 +102,13 @@ type containerState struct {
 func (w *Worker) inspect(ctx context.Context, name string) (containerState, bool, error) {
 	_, err := w.exec(ctx, nil, 1024, "container", "exists", name)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return containerState{}, false, nil
+		}
+		var external interface{ ExitCode() int }
+		if errors.As(err, &external) && external.ExitCode() == 1 {
+			return containerState{}, false, nil
+		}
 		var e *engineError
 		if errors.As(err, &e) && e.code == 1 {
 			return containerState{}, false, nil
@@ -150,12 +159,13 @@ func (w *Worker) Ready(ctx context.Context) error {
 		Host struct {
 			OS       string `json:"os"`
 			Security struct {
-				Rootless bool `json:"rootless"`
+				Rootless  bool `json:"rootless"`
+				Sandboxed bool `json:"sandboxed"`
 			}
 		}
 	}
-	if json.Unmarshal(raw, &info) != nil || info.Host.OS != "linux" || !info.Host.Security.Rootless {
-		return fmt.Errorf("worker requires a rootless Linux OCI engine")
+	if json.Unmarshal(raw, &info) != nil || info.Host.OS != "linux" || (!info.Host.Security.Rootless && !info.Host.Security.Sandboxed) {
+		return fmt.Errorf("worker requires a rootless or sandboxed Linux OCI runner")
 	}
 	w.mu.Lock()
 	target := w.image
@@ -178,6 +188,9 @@ func (w *Worker) Ready(ctx context.Context) error {
 	imageID := canonicalImageID(images[0].ID)
 	if frozenID != "" && imageID != frozenID {
 		return fmt.Errorf("OCI engine changed a frozen image identity")
+	}
+	if frozenID != "" {
+		return nil
 	}
 	name := "atg-probe-" + strings.TrimPrefix(digestJSON(time.Now().UnixNano()), "sha256:")[:24]
 	args := append([]string{"run", "--rm"}, w.sandboxArgs(name, "readiness", "readiness", "none", 30)...)

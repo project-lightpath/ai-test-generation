@@ -1,0 +1,9 @@
+FROM docker.io/library/alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS certificates
+
+FROM scratch
+LABEL io.lightpath.atg.component="control"
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chown=65532:65532 bin/control-image/atg-control /atg-control
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/atg-control"]

@@ -1,0 +1,85 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "standalone-atg.controllerRole" . }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "standalone-atg.controllerRole" . }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "standalone-atg.controllerServiceAccount" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "standalone-atg.controllerRole" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-token-review" (include "standalone-atg.fullname" . | trunc 49 | trimSuffix "-") }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-token-review" (include "standalone-atg.fullname" . | trunc 49 | trimSuffix "-") }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "standalone-atg.controllerServiceAccount" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-token-review" (include "standalone-atg.fullname" . | trunc 49 | trimSuffix "-") }}
+{{- if .Values.authorization.createExampleRole }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-execution-client" (include "standalone-atg.fullname" . | trunc 45 | trimSuffix "-") }}
+  labels:
+    {{- include "standalone-atg.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["execution.atg.lightpath.io"]
+    resources: ["executionpairs"]
+    verbs: ["create", "get", "update"]
+  - apiGroups: ["execution.atg.lightpath.io"]
+    resources: ["executions"]
+    verbs: ["get"]
+{{- end }}

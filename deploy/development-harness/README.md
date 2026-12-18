@@ -3,17 +3,15 @@
 The legacy demo supplies temporary development/execution-host material, not the
 source of ATG test contracts or architecture. The ATG implementation replaces
 the demo's existing test-generation pipeline and generation task. The available
-playground does not select Tekton as the production provider or make that
+playground does not select Tekton as the ATG worker provider or make that
 environment an integration prerequisite.
 
-The immediate goal is a development-only modularity proof against the existing
-demo flow, not the VPE-driven ATG MVP. VPE/VEX context is still in active
-development and is not a prerequisite for this demo. The current development
-integration target is Go control plus replaceable workers. The implemented first
-real slice is standalone local execution, described below; it does not require
-Tekton or the cluster. Eventual Tekton execution stays behind the provider
-boundary and subject to FLPATH-5051 findings. Do not deploy the replacement to
-the live cluster until the new demo is aligned and its environment is confirmed.
+The development harness keeps the local execution lane available without
+Tekton, VPE/VEX, or a cluster. A disposable standalone Kubernetes/OpenShift lab
+deployment is also available. A synthetic execution pair passed end to end on
+OpenShift, including restart recovery. Neither lane makes VPE/VEX a prerequisite. Do not replace or mutate
+the live TSSC pipeline until its integration target and environment are aligned
+and approved.
 
 ## Choose a Test Lane
 
@@ -32,10 +30,93 @@ example output.
 | Shared contracts | [Contract checks](../../tests/README.md#local-contract-validation) | Versioned schemas and fixtures, not Go service integration |
 | Go component checks | `env -u ATG_TEST_DATABASE_URL -u ATG_TEST_LOCALWORKER_OCI make -C services/control check race` | Model-free components; database and real OCI tests are not established |
 | PostgreSQL integration | [Disposable database recipe](#postgresql-integration-tests) | Persistence, claims, HTTP decisions, and replay with test adapters; no model calls |
+| Standalone OpenShift lab | [OpenShift one-shot verifier](#standalone-openshift-verification) | Authenticated execution smoke, or opt-in full live generation against a configured lab deployment |
 | Generation-worker SDK tests | [Image and SDK checks](#generation-verification-gates) | Pinned SDK/protocol behavior against mocks, not provider availability |
 | Artifact-input execution | [Standalone execution](#standalone-local-execution) | Supplied tests executed in real workers; no model generation |
 | Live differential execution | [One-shot CreditCheck demo](#standalone-atg-demo-with-admission) or [step-by-step differential workflow](#live-differential-execution) | Fresh Analyze/Plan/Code plus real pinned-source execution and verified reports |
 | Canonical quality decision | [Quality smoke](#benign-differential-quality-smoke) | Six quality checks, persisted decision, and replay over approved evidence |
+
+The existing OpenShift smoke exercises approved execution artifacts and does not
+call a model. It is infrastructure evidence, not an ATG functionality demo or
+parity proof. The demo gate is a fresh, real request that performs Analyze, Plan,
+Code, configured review, differential execution, test-only patch publication,
+and evidence retention without injected checkpoints or pre-generated outputs.
+Keep it separate from the deferred TSSC consumer change.
+
+For a local preflight of the standalone catalog, use the published, digest-pinned
+offline Maven fixture image and a **new** bundle directory under `results/`:
+
+```bash
+ATG_TEST_MAVEN_FIXTURE_IMAGE='<registry>/<offline-maven-fixture>@sha256:<digest>' \
+  ATG_TEST_CONTAINER_ENGINE=podman \
+  ATG_TEST_SMOKE_BUNDLE="$PWD/results/standalone-spring-smoke-$(date -u +%Y%m%dT%H%M%SZ)" \
+  make -C services/control test
+```
+
+`TestSpringSmokeCatalogOffline` verifies the pinned Spring source, materializes
+one synthetic test, and runs it offline. The retained bundle contains the raw
+catalog, API request, content-addressed inputs, and the local JUnit report. The
+24-hour catalog is for a disposable smoke environment only; its reviewer fields
+are fixture metadata, not human approval. This test does not exercise OpenShift
+admission, storage or the controller's scheduler.
+
+### Standalone OpenShift Verification
+
+After OpenShift login, run the wrapper from the repository root. Select the
+exact kubeconfig context, namespace, and Service. `--dry-run` makes no cluster
+requests and does not require credentials.
+
+```bash
+python3 scripts/deploy_test_atg_ocp.py --context "$ATG_OCP_CONTEXT" \
+  --namespace "$ATG_OCP_NAMESPACE" --service "$ATG_OCP_SERVICE" \
+  --fixture-bundle "$ATG_SMOKE_BUNDLE" --caller-service-account smoke-caller
+```
+
+Fixture mode expects the bundle above to have been seeded into the configured
+artifact bucket and catalog ConfigMap. Bind the caller to the namespaced
+execution client Role. For an operator-prepared namespace and backing services,
+add `--values /path/to/approved-atg-values.yaml` to install/update the
+[execution-only chart](../README.md#standalone-atg-lab) before submitting. The
+wrapper retains the submission and pair state under `results/` and checks one
+completed attempt and a final result reference per subject. It does not download
+the result bodies, provision PostgreSQL/RGW, or tear down the ATG deployment. A timeout
+ends verification, not the server-side run.
+
+For live calls, the chart can deploy the generation path against the namespace's
+existing PostgreSQL-compatible and S3-compatible services. It does not provision
+those dependencies. Prepare a ConfigMap containing `profile.json` and
+`policy.json`, a caller-token Secret, a model-credential Secret, and a values file
+with `testGeneration.enabled=true`, explicit `testGeneration.allowModelCalls=true`,
+digest-pinned generation/Maven images, attributed caller/admission/reviewer
+identities, and restricted model/Maven egress. The optional
+`profile-approval.json` is required only when the selected local profile has an
+approved differential quality projection. Keep credentials out of the values
+file and repository. The generation worker mounts the model credential directly;
+the controller does not read it.
+
+The wrapper installs or updates ATG with `--values`, then uses the same live
+verifier as the local one-shot. Start with `creditcheck` when configured
+automatic review is supported; otherwise select the first supported scenario
+that is. Use a scenario-matched profile, policy, and worker configuration.
+Different scenarios may require reconfiguring the disposable ATG deployment;
+the API currently admits one configured profile at a time.
+
+```bash
+ATG_DEVELOPMENT_BEARER_TOKEN="$(<"$ATG_LIVE_DIR/control-token")" \
+  python3 scripts/deploy_test_atg_ocp.py --context "$ATG_OCP_CONTEXT" \
+    --namespace "$ATG_OCP_NAMESPACE" --service "$ATG_OCP_SERVICE" \
+    --values "$ATG_LIVE_DIR/atg-values.yaml" \
+    --scenario creditcheck --allow-model-calls
+```
+
+`ATG_LIVE_DIR` is private and temporary; keep the model credential only in the
+referenced Secret. The wrapper refuses an execution-only deployment before
+submitting a run and never falls back to fixture mode or a local controller. It
+does not provision PostgreSQL/S3, change review policy, or tear down the ATG
+deployment. Retain the run evidence before destroying the disposable ATG
+namespace. Live execution still requires a recorded approval covering the
+endpoint/model, budget, and scope; see the local active-development approval
+context before asking for or initiating a run.
 
 Requirements differ by lane. Go checks use the toolchain declared in
 `services/control/go.mod`; standalone contract checks use a separate virtualenv. Real
@@ -1219,14 +1300,17 @@ entire replacement path. Production/MVP migration still requires the later full
 ATG contracts and evidence gates.
 
 The FLPATH-5051 spike contributes responsibility/provider decision evidence, not
-production code. Its incomplete status need not block implementation: record a
-superseding decision and limitations if necessary, without skipping the required
-isolation, recovery, and evidence behavior.
+production code. It is reviewed and accepted: Option C uses controller-owned
+lifecycle/reconciliation with Kubernetes Jobs for individual attempts. This does
+not prove a live Job backend; retain the required isolation, recovery, and evidence
+gates during implementation.
 
-## Provisional Tekton Boundary
+## Historical Tekton Boundary
 
-Tekton remains a candidate, but enough of the boundary is known to develop it
-without treating a complete cluster as a prerequisite for controller work:
+Tekton was evaluated as a candidate, but is not selected for the ATG service MVP.
+The notes below describe its existing offline adapter and are retained as boundary
+design input; implement the equivalent checks for Kubernetes Jobs rather than
+promoting Tekton to the production backend:
 
 - The controller supplies an authorized task/attempt intent, immutable
   specification digest, stable submission token, and approved profile reference.

@@ -1,0 +1,6 @@
+FROM docker.io/library/alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+LABEL io.lightpath.atg.worker="prepare-workspace"
+RUN apk add --no-cache git
+COPY atg-worker-inputs /atg-worker-inputs
+USER 65532:65532
+ENTRYPOINT ["/atg-worker-inputs"]

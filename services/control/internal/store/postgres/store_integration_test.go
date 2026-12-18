@@ -160,6 +160,71 @@ func TestPostgresPairCancellationIsAtomicAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestPostgresControllerResumesPreparedAttemptAfterArtifactPublicationFailure(t *testing.T) {
+	store := integrationStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	pair, _, err := store.CreatePair(ctx, pairInput(t, now, "same_subject_control", []string{"worker_lost"}))
+	if err != nil {
+		t.Fatalf("create execution pair: %v", err)
+	}
+	cleanupPair(t, store, pair.PairID)
+	if _, err := store.RequestCancel(ctx, pair.CandidateTaskID, 1, now); err != nil {
+		t.Fatalf("cancel unused candidate task: %v", err)
+	}
+	clock := testkit.NewManualClock(now)
+	worker := testkit.NewStatefulProvider(clock)
+	providerID := provider.Identity{Kind: "test-provider", ID: "artifact-recovery-test", Version: "1"}
+	newController := func(references artifact.ReferenceStore) *execution.Controller {
+		t.Helper()
+		controller, err := execution.NewController(store, worker, providerID, clock,
+			execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error { return nil }),
+			execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second, References: references})
+		if err != nil {
+			t.Fatalf("create controller: %v", err)
+		}
+		return controller
+	}
+
+	controller := newController(unavailableArtifactPublisher{})
+	if worked, err := controller.ProcessNext(ctx, "controller-1"); err != nil || !worked || worker.LaunchCount() != 0 {
+		t.Fatalf("publication failure: worked=%t err=%v launches=%d; want processed without launch", worked, err, worker.LaunchCount())
+	}
+	prepared, err := store.GetTask(ctx, pair.BaseTaskID)
+	if err != nil || prepared.Status != "dispatching" || prepared.AttemptCount != 1 || prepared.ActiveAttemptID == "" {
+		t.Fatalf("task after publication failure: %#v, err=%v; want one dispatching attempt", prepared, err)
+	}
+	var token, status string
+	if err := store.db.QueryRowContext(ctx, `SELECT submission_token, status FROM execution_attempts WHERE attempt_id = $1`, prepared.ActiveAttemptID).Scan(&token, &status); err != nil || status != "prepared" || token == "" {
+		t.Fatalf("attempt after publication failure: token=%q status=%q err=%v; want prepared with token", token, status, err)
+	}
+
+	restarted := newController(testkit.ReferenceStore{})
+	if worked, err := restarted.ProcessNext(ctx, "controller-2"); err != nil || worked {
+		t.Fatalf("recovery before next poll: worked=%t err=%v; want no due work", worked, err)
+	}
+	if err := clock.Advance(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if worked, err := restarted.ProcessNext(ctx, "controller-2"); err != nil || !worked || worker.LaunchCount() != 1 {
+		t.Fatalf("recovery at next poll: worked=%t err=%v launches=%d; want one launch", worked, err, worker.LaunchCount())
+	}
+	submitted, err := store.GetTask(ctx, pair.BaseTaskID)
+	if err != nil || submitted.Status != "submitted" || submitted.AttemptCount != 1 || submitted.ActiveAttemptID != prepared.ActiveAttemptID {
+		t.Fatalf("task after recovery: %#v, err=%v; want original attempt %q submitted", submitted, err, prepared.ActiveAttemptID)
+	}
+	launch, err := worker.SetStatus(token, provider.StatusRunning, "")
+	if err != nil || launch.AttemptID != prepared.ActiveAttemptID || launch.SubmissionToken != token {
+		t.Fatalf("provider launch for original token: %#v, err=%v; want attempt %q", launch, err, prepared.ActiveAttemptID)
+	}
+}
+
+type unavailableArtifactPublisher struct{ testkit.ReferenceStore }
+
+func (unavailableArtifactPublisher) Publish(context.Context, string, []byte) (artifact.Reference, error) {
+	return artifact.Reference{}, errors.New("artifact store unavailable")
+}
+
 func TestPostgresControllerReconcilesLostSubmissionAndAuthorizesOnlyPolicyRetries(t *testing.T) {
 	store := integrationStore(t)
 	ctx := context.Background()
@@ -177,7 +242,7 @@ func TestPostgresControllerReconcilesLostSubmissionAndAuthorizesOnlyPolicyRetrie
 	worker := testkit.NewStatefulProvider(clock)
 	worker.LoseNextSubmitAcknowledgement()
 	providerID := provider.Identity{Kind: "test-provider", ID: "controller-recovery-test", Version: "1"}
-	controller, err := execution.NewController(store, worker, providerID, clock, execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error { return nil }), execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second})
+	controller, err := execution.NewController(store, worker, providerID, clock, execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error { return nil }), execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second, References: testkit.ReferenceStore{}})
 	if err != nil {
 		t.Fatalf("create controller: %v", err)
 	}
@@ -254,7 +319,7 @@ func TestPostgresAdmissionRevocationBlocksBeforeProviderSubmission(t *testing.T)
 	providerID := provider.Identity{Kind: "test-provider", ID: "admission-test", Version: "1"}
 	controller, err := execution.NewController(store, worker, providerID, clock, execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error {
 		return execution.AdmissionError{Category: "profile_unapproved", Reason: "should not be persisted verbatim"}
-	}), execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second})
+	}), execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second, References: testkit.ReferenceStore{}})
 	if err != nil {
 		t.Fatalf("create controller: %v", err)
 	}
@@ -286,7 +351,7 @@ func TestPostgresEvidenceDeliveryIsProvisionalUntilCleanupIsConfirmed(t *testing
 	providerID := provider.Identity{Kind: "test-provider", ID: "result-test", Version: "1"}
 	controller, err := execution.NewController(store, worker, providerID, clock,
 		execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error { return nil }),
-		execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second},
+		execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second, References: testkit.ReferenceStore{}},
 	)
 	if err != nil {
 		t.Fatalf("create controller: %v", err)
@@ -415,7 +480,7 @@ func TestPostgresFailedAttemptRetainsItsEvidenceThroughCleanup(t *testing.T) {
 	providerID := provider.Identity{Kind: "test-provider", ID: "failed-result-test", Version: "1"}
 	controller, err := execution.NewController(store, worker, providerID, clock,
 		execution.AdmissionFunc(func(context.Context, execution.TaskSpec, provider.Identity) error { return nil }),
-		execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second},
+		execution.ControllerConfig{ClaimLease: 10 * time.Second, PollInterval: 5 * time.Second, References: testkit.ReferenceStore{}},
 	)
 	if err != nil {
 		t.Fatalf("create controller: %v", err)

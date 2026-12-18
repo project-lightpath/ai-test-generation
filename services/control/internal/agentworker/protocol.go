@@ -16,6 +16,14 @@ import (
 var providerRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 var findingID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
+const (
+	maxAnalysisFacts        = 4
+	maxAnalysisCitations    = 2
+	maxAnalysisItems        = 4
+	maxAnalysisTextBytes    = 1024
+	maxAnalysisSummaryBytes = 2048
+)
+
 type Prior struct {
 	AnalysisRef          string          `json:"analysis_ref,omitempty"`
 	Analysis             json.RawMessage `json:"analysis,omitempty"`
@@ -142,12 +150,26 @@ type AnalysisFinding struct {
 func text(s string) bool {
 	return strings.TrimSpace(s) != "" && len(s) <= 16384 && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
+func textBytes(s string, maximum int) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= maximum && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+}
 func texts(ss []string) bool {
 	if ss == nil || len(ss) > 128 {
 		return false
 	}
 	for _, s := range ss {
 		if !text(s) {
+			return false
+		}
+	}
+	return true
+}
+func analysisTexts(ss []string) bool {
+	if ss == nil || len(ss) > maxAnalysisItems {
+		return false
+	}
+	for _, s := range ss {
+		if !textBytes(s, maxAnalysisTextBytes) {
 			return false
 		}
 	}
@@ -264,7 +286,7 @@ func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 		files[f.Path] = f
 	}
 	var a Analysis
-	if t.Phase != "analyze" || strictJSON(raw, &a) != nil || !text(a.Summary) || a.Facts == nil || len(a.Facts) > 128 || !texts(a.Gaps) || !texts(a.Limitations) {
+	if t.Phase != "analyze" || strictJSON(raw, &a) != nil || !textBytes(a.Summary, maxAnalysisSummaryBytes) || a.Facts == nil || len(a.Facts) > maxAnalysisFacts || !analysisTexts(a.Gaps) || !analysisTexts(a.Limitations) {
 		return "", fmt.Errorf("invalid analysis output")
 	}
 	switch a.Outcome {
@@ -291,12 +313,12 @@ func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 		var findingFields map[string]json.RawMessage
 		_ = json.Unmarshal(fields["finding"], &findingFields)
 		if !t.Source.FindingBinding || !requiredJSON(fields["finding"], "id", "behavior", "behavior_fact_refs", "expected_behavior", "expected_behavior_basis", "expected_fact_refs") ||
-			string(findingFields["expected_behavior"]) == "null" || !findingID.MatchString(f.ID) || !text(f.Behavior) || len(f.BehaviorFactRefs) == 0 ||
+			string(findingFields["expected_behavior"]) == "null" || !findingID.MatchString(f.ID) || !textBytes(f.Behavior, maxAnalysisTextBytes) || len(f.BehaviorFactRefs) == 0 ||
 			!validFindingFactRefs(f.BehaviorFactRefs, len(a.Facts)) || !validFindingFactRefs(f.ExpectedFactRefs, len(a.Facts)) {
 			return "", fmt.Errorf("invalid Analyze finding or evidence references")
 		}
 		switch {
-		case a.Outcome == "actionable" && f.ExpectedBehaviorBasis == "attributable" && text(f.ExpectedBehavior) && len(f.ExpectedFactRefs) > 0:
+		case a.Outcome == "actionable" && f.ExpectedBehaviorBasis == "attributable" && textBytes(f.ExpectedBehavior, maxAnalysisTextBytes) && len(f.ExpectedFactRefs) > 0:
 		case a.Outcome == "needs_evidence" && f.ExpectedBehaviorBasis == "unresolved" && f.ExpectedBehavior == "" && len(f.ExpectedFactRefs) == 0:
 		default:
 			return "", fmt.Errorf("Analyze finding conflicts with its outcome or expected behavior basis")
@@ -305,7 +327,7 @@ func validateAnalysisOutput(t Task, raw []byte) (string, error) {
 		return "", fmt.Errorf("Analyze finding is missing or null")
 	}
 	for _, f := range a.Facts {
-		if !text(f.Claim) || len(f.Citations) < 1 || len(f.Citations) > 128 {
+		if !textBytes(f.Claim, maxAnalysisTextBytes) || len(f.Citations) < 1 || len(f.Citations) > maxAnalysisCitations {
 			return "", fmt.Errorf("analysis facts require bounded citations")
 		}
 		for _, c := range f.Citations {

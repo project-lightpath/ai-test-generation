@@ -77,6 +77,18 @@ type codeOutput struct {
 	Limitations            []string                `json:"limitations"`
 }
 
+const (
+	maxCodeFiles              = 2
+	maxCodeFileBytes          = 4096
+	maxCodeTestIDs            = 16
+	maxCodeLimitations        = 8
+	maxCodeTextChars          = 384
+	maxCodeTextBytes          = maxCodeTextChars * 4
+	maxCodeSummaryChars       = 1024
+	maxCodeSummaryBytes       = maxCodeSummaryChars * 4
+	maxUnimplementedScenarios = 8
+)
+
 var testPathPattern = regexp.MustCompile(`^src/test/java/(?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*Test\.java$`)
 var planTestIDPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+#[A-Za-z_][A-Za-z0-9_]*$`)
 var targetSymbolPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+#[A-Za-z_$][A-Za-z0-9_$]*$`)
@@ -96,6 +108,23 @@ func texts(values []string) bool {
 		}
 	}
 	return true
+}
+
+func boundedTexts(values []string, maximumItems, maximumBytes int) bool {
+	if values == nil || len(values) > maximumItems {
+		return false
+	}
+	for _, value := range values {
+		if !boundedText(value, maxCodeTextChars, maximumBytes) {
+			return false
+		}
+	}
+	return true
+}
+
+func boundedText(value string, maximumChars, maximumBytes int) bool {
+	return strings.TrimSpace(value) != "" && len(value) <= maximumBytes && utf8.ValidString(value) &&
+		utf8.RuneCountInString(value) <= maximumChars && !strings.ContainsRune(value, 0)
 }
 
 func (Adapter) ValidatePhaseOutput(task agentworker.Task, raw []byte) ([]string, error) {
@@ -205,7 +234,9 @@ func validatePlan(task agentworker.Task, raw []byte) error {
 
 func validateCode(task agentworker.Task, raw []byte) ([]string, error) {
 	var code codeOutput
-	if agentworker.DecodeStrictJSON(raw, &code) != nil || !text(code.Summary) || len(code.Files) < 1 || len(code.Files) > localworker.MaxGeneratedTestFiles || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > 128 || !texts(code.Limitations) {
+	if agentworker.DecodeStrictJSON(raw, &code) != nil || !boundedText(code.Summary, maxCodeSummaryChars, maxCodeSummaryBytes) ||
+		len(code.Files) < 1 || len(code.Files) > maxCodeFiles || code.SuggestedTestIDs == nil || len(code.SuggestedTestIDs) > maxCodeTestIDs ||
+		!boundedTexts(code.Limitations, maxCodeLimitations, maxCodeTextBytes) {
 		return nil, fmt.Errorf("invalid code output")
 	}
 	var fields map[string]json.RawMessage
@@ -228,12 +259,13 @@ func validateCode(task agentworker.Task, raw []byte) ([]string, error) {
 	for _, scenario := range plan.Scenarios {
 		allowed[scenario.TestPath] = scenario
 	}
-	if len(code.UnimplementedScenarios) > 128 {
+	if len(code.UnimplementedScenarios) > maxUnimplementedScenarios {
 		return nil, fmt.Errorf("unimplemented scenario count exceeds limit")
 	}
 	accounted := map[string]bool{}
 	for _, entry := range code.UnimplementedScenarios {
-		if !text(entry.Name) || !text(entry.Reason) || accounted[entry.Name] || !slices.ContainsFunc(plan.Scenarios, func(s Scenario) bool { return s.Name == entry.Name }) {
+		if !boundedText(entry.Name, 128, 512) || !boundedText(entry.Reason, maxCodeTextChars, maxCodeTextBytes) ||
+			accounted[entry.Name] || !slices.ContainsFunc(plan.Scenarios, func(s Scenario) bool { return s.Name == entry.Name }) {
 			return nil, fmt.Errorf("invalid or duplicate unimplemented scenario")
 		}
 		accounted[entry.Name] = true
@@ -242,7 +274,8 @@ func validateCode(task agentworker.Task, raw []byte) ([]string, error) {
 	paths := make([]string, 0, len(code.Files))
 	for _, file := range code.Files {
 		scenario, planned := allowed[file.Path]
-		if len(file.Path) > 240 || !testPathPattern.MatchString(file.Path) || !planned || scenario.TestLevel != "" && scenario.TestLevel != "unit" || seen[file.Path] || sourcePaths[file.Path] || strings.TrimSpace(file.Content) == "" || len(file.Content) > 128*1024 || !utf8.ValidString(file.Content) || strings.ContainsRune(file.Content, 0) || !strings.HasSuffix(file.Content, "\n") {
+		if len(file.Path) > 240 || !testPathPattern.MatchString(file.Path) || !planned || scenario.TestLevel != "" && scenario.TestLevel != "unit" || seen[file.Path] || sourcePaths[file.Path] ||
+			!boundedText(file.Content, maxCodeFileBytes, maxCodeFileBytes) || !strings.HasSuffix(file.Content, "\n") {
 			return nil, fmt.Errorf("code must contain only unique planned bounded test files")
 		}
 		seen[file.Path] = true

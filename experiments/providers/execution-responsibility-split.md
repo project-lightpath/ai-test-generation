@@ -1,11 +1,11 @@
 # Execution Responsibility Split — TG-S2 (FLPATH-5051)
 
-> **Status: evidence complete, verdict PROPOSED — not yet reviewed (§7).**
+> **Status: evidence complete; Option C accepted for the MVP (§7).**
 > Sections 1–2 define scope and criteria; §3–§5 evaluate the three options;
 > §4.1 surveys provider candidates; §6 carries the comparison matrix, the
-> Tekton verdict, and the proposed recommendation; §9 is the evidence
+> Tekton verdict, and the recommendation; §9 is the evidence
 > appendix (field deployment, five load waves, two functional ports).
-> Nothing is a decision until the review recorded in §7 is complete.
+> This records the responsibility split, not validation of a live ATG Job backend.
 
 ## 1. Purpose and scope
 
@@ -272,7 +272,7 @@ ecosystem (Chains signing, Results API) and already-deployed status.
 A thin ATG-side intake/reconciliation controller launches and monitors
 provider runs; the provider owns stage execution mechanics. (Mirrors the
 FLPATH-5018 candidate shape: thin controller + Tekton `PipelineRun`s —
-this spike's proposal instantiates it with Jobs as the primitive.)
+this split uses Jobs as the primitive.)
 
 - Which responsibilities stay with the service, which move to the
   provider, and where exactly the boundary sits: **the boundary is the
@@ -312,7 +312,7 @@ every cell cites its backing section. "Jobs" below means plain
 
 Cross-cutting criteria (§2 footer), recorded per option:
 
-| Cross-cutting | A: Jobs | B: provider-owned | C: hybrid (proposed) |
+| Cross-cutting | A: Jobs | B: provider-owned | C: hybrid (selected) |
 |---|---|---|---|
 | Operational effort | lowest (nothing to install; TTL built in) | highest (installs, tuning, retention config; §9.11 Argo needed parallelism + QPS diagnosis; §9.12 AWX needed image build) | low (controller is ATG's own code; Argo optional and pre-tuned) |
 | Local-kind development effort | trivial (Jobs are core k8s) | engine-specific (port-forward + CRDs per engine) | trivial for the Jobs path; Argo testable via the §9.13 template |
@@ -331,7 +331,7 @@ state must still be translated into ATG run events. The SSC demo keeps
 Tekton (already deployed, Chains signing, Results installed); the ATG
 service does not adopt it.
 
-**Recommendation (proposed, pending §7 review): Option C — hybrid, with
+**Accepted recommendation: Option C — hybrid, with
 plain Kubernetes Jobs as the execution primitive.** A thin ATG
 intake/reconciliation controller owns the run journal, enforces
 `expected_revision` CAS, performs stale-input checks, decides retries and
@@ -352,12 +352,13 @@ recommendation.
 
 ## 7. Review and decision record
 
-- Reviewed by: **PROPOSED — not yet reviewed**
-- Date: 2026-11-25 (proposal)
-- Outcome: **draft** — §6 verdict and recommendation proposed from the
-  §9 evidence (field deployment, five load waves, two functional ports,
-  three interim conclusions corrected by measurement). Requires review
-  per this section before TG-6 (FLPATH-5048) proceeds on it.
+- Review outcome recorded: 2026-12-11, following confirmation that the split
+  was reviewed and accepted as proposed.
+- Outcome: **Option C for the MVP.** ATG owns lifecycle state and decisions;
+  Kubernetes Jobs execute individual ATG-authorized attempts. Tekton remains
+  in use for the SSC demo and is not required by the ATG service MVP.
+- The decision is based on the §9 evidence; live ATG Job wiring and validation
+  remain implementation work.
 
 ## 8. Reproduction and evidence
 
@@ -389,7 +390,7 @@ failure modes — from the SSC deployment environment).
 
 | Ticket requirement | Status |
 |---|---|
-| AC1 — *reviewed* matrix comparing service-owned / provider-owned / hybrid | matrix complete (§6, 11 rows + cross-cutting); **"reviewed" is the open item** — §7 records PROPOSED; the ticket cannot close until the §7 review happens |
+| AC1 — *reviewed* matrix comparing service-owned / provider-owned / hybrid | Matrix complete (§6, 11 rows + cross-cutting); review outcome recorded in §7. |
 | AC2 — each option covers the 11 named concerns | met — §3/§4/§5 address every row, §6 matrix carries the comparison |
 | AC3 — recommendation names supporting components and follow-up without changing contract semantics | met — §6 names the controller/launcher, intake receiver, and optional Argo engine; states explicitly that no contract changes are required |
 | AC4 — Tekton explicitly selected / optional / rejected for the MVP | met — §6 records OPTIONAL (not selected for the ATG service MVP; retained for the SSC demo) with reasoning |
@@ -717,7 +718,7 @@ automatic etcd defrag then took the db *below* the pre-wave baseline. This
 quantifies the "wrapper tax": Tekton's CR orchestration costs roughly 2–3x
 the etcd writes and an order of magnitude more db bytes per unit of work
 than plain Jobs. Correction applied to the §4.1 table: Jobs *do* have
-built-in retention via the TTL controller (`ttlSecondsAfterCompletion`),
+built-in retention via the TTL controller (`ttlSecondsAfterFinished`),
 opt-in per Job.
 
 **Argo Workflows v4.1.6** (namespace install; CRDs required server-side

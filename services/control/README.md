@@ -8,9 +8,10 @@ make check
 make race
 ```
 
-`make package` creates a local binary archive. OCI image composition is deferred
-until the deployment platform and target architecture are selected; the module
-does not depend on the Docker daemon to build or test.
+`make package` creates local binary archives. `make control-image` cross-builds a
+static Linux controller and packages it as a non-root `scratch` image using the
+repository's digest-pinned certificate layer. Set `CONTROL_ARCH` and
+`CONTAINER_ENGINE` for the target cluster and build engine.
 
 The default executable exposes liveness and fail-closed production execution
 routes. Default-mode readiness remains blocked until its production dependencies
@@ -21,19 +22,24 @@ development FileStore artifacts, and isolated local OCI workers. Local readiness
 does not claim production readiness or live generation.
 
 Run locally with `go run ./cmd/atg-control`. `GET /health/live` reports process
-liveness; `GET /health/ready` reports runtime dependency initialization and returns
-503 while any required dependency is unavailable. The service does not execute
-repository commands in its own process.
+liveness; `GET /health/ready` returns 503 while any required runtime dependency
+is unavailable. `ATG_MODE=production` composes PostgreSQL, S3, the approved
+execution catalog, Kubernetes Jobs, TokenReview/SubjectAccessReview access
+control, and the durable execution reconciler. It requires in-cluster
+credentials and the complete fail-closed configuration described by the
+[standalone Helm release](../../deploy/README.md#standalone-atg-lab). Quality
+evaluation remains optional and unavailable in this execution profile. The
+controller does not execute repository commands in its own process.
 
 The `internal/provider` package defines the normalized provider boundary, and
 `internal/store/postgres` contains the durable ledger/migration implementation.
 The HTTP component defines `POST /execution-pairs`, `GET /execution-pairs/{id}`,
 `GET /executions/{id}`, and revision-checked `POST /execution-pairs/{id}/cancel`.
-Creation accepts run/generation/profile/selection references only; an injected
-resolver must produce matching approved task specifications. Authentication,
-authorization, resolution, and audit are required ports, and unconfigured
-operations return 503. The executable deliberately wires none of these adapters
-until their production implementations are selected. PostgreSQL integration tests
+Creation accepts run/generation/profile/selection references only; the pinned
+catalog resolves them to matching approved task specifications. Kubernetes
+TokenReview authenticates caller tokens and SubjectAccessReview authorizes each
+operation; authorization decisions are durably audited in PostgreSQL.
+PostgreSQL integration tests
 run when `ATG_TEST_DATABASE_URL` is set. Run all database-backed control flows,
 including the HTTP quality decision/persistence/replay path, with
 `ATG_TEST_DATABASE_URL=<disposable PostgreSQL URL> make test-integration`; the
@@ -42,12 +48,11 @@ target fails instead of silently skipping when the variable is unset. The
 includes startup, readiness, CI profile/asset settings, and cleanup. The quality
 flow uses test-only authorization and evidence adapters and seeds terminal task
 records, so it verifies the API and durable decision boundary without claiming a
-production adapter composition. `internal/testkit` contains only
-deterministic development/test substitutes; the production executable does not
-import or select them. S3-compatible storage and a concrete cluster API client
-remain open. `internal/provider/tekton` supplies provisional resource rendering,
-identity checks, and observation normalization against pinned fixtures; no
-production provider or runtime wiring is selected.
+production quality adapter. `internal/testkit` contains only deterministic
+development/test substitutes; the production executable does not import or
+select them. Kubernetes Jobs are the selected worker primitive.
+`internal/provider/tekton`
+is retained as an offline historical adapter fixture, not the selected backend.
 See [`flpath-5048-runtime.md`](../../docs/architecture/flpath-5048-runtime.md)
 for the selected control boundary and
 [`repository-layout.md`](../../docs/architecture/repository-layout.md#provisional-phase-runtime-boundaries)
@@ -65,6 +70,16 @@ failed, skipped, missing, and unexpected test identities without asserting pass.
 `execution.DecodeBoundProfile` strictly decodes profile bytes against the task's
 artifact and approval digests but does not authenticate the reviewer or execute
 profile commands; those require the approved authorization and worker adapters.
+Provider submissions carry URI/digest/media-type/size references for the exact
+task-spec bytes and approved profile. The controller publishes task-spec bytes
+after admission and blocks if the returned reference differs from the deterministic
+reference used by reconciliation. `internal/artifact.S3Store` implements both
+artifact interfaces with a pre-provisioned bucket and an AWS SDK client supplied
+by the caller. The endpoint must enforce conditional `PutObject` (`If-None-Match:
+*`). The adapter checks existing bytes before accepting a repeated publication
+and checks SHA-256 on bounded reads. Production loads the AWS credential chain
+with EC2 metadata disabled, supports a separately mounted S3 CA bundle, and
+checks PostgreSQL, the bucket, and the Kubernetes API during readiness.
 `internal/evidence.Publisher` verifies stored evidence bytes, records a provisional
 result before cleanup, then publishes and records a final result only after cleanup
 and termination are known. The PostgreSQL ledger binds both deliveries to their
@@ -75,6 +90,132 @@ proof; the initial migration remains unchanged. `execution-result.schema.json`
 describes operational
 evidence and does not claim test pass; no application-specific commands or worker
 platform are selected by these framework-neutral components.
+
+## S3 Artifact Integration
+
+**OpenShift workspace preparation.** Build the Git-capable preparation image
+with `make -C services/control worker-prepare-image`; use `WORKER_INPUTS_ARCH`
+to select the cluster architecture. The standalone `atg-control
+render-preparation-job` command reads one authorized dispatch envelope on stdin
+and emits a `batch/v1` Job as JSON. It does not contact Kubernetes or submit a Job.
+
+```bash
+services/control/bin/atg-control render-preparation-job < dispatch.json > preparation-job.json
+```
+
+Set `ATG_PREPARE_IMAGE` and `ATG_EXECUTION_IMAGE` to digest-pinned image
+references. Set `ATG_PREPARE_SERVICE_ACCOUNT`, `ATG_PREPARE_WORKSPACE_CLAIM`,
+`ATG_PREPARE_CREDENTIALS_SECRET`, `ATG_WORKER_S3_ENDPOINT`,
+`ATG_WORKER_S3_BUCKET`, and `AWS_REGION`. For the OpenShift deployment, set
+`ATG_PREPARE_REQUIRED_SCC=restricted-v2` and reference the RGW trust ConfigMap
+through `ATG_PREPARE_CA_CONFIGMAP` as required. The Secret must be read-only in
+RGW and grant reads of the approved task, profile, and materialization artifacts.
+Use a fresh attempt-exclusive PVC writable by the admitted worker UID, and
+enforce acquisition egress to the approved Git and S3 endpoints before
+submitting the rendered Job. The renderer does not provision these resources.
+
+This Job only prepares a workspace and emits `workspace_prepared`. It does not
+run Maven. A later execution stage needs its own network policy and must not
+receive the preparation Secret or ServiceAccount privileges. Do not use a
+shared writable PVC between different attempts.
+
+`make package` also builds `dist/atg-worker-inputs.tar.gz`. The
+`atg-worker-inputs` executable accepts a dispatch envelope on stdin or via
+`-request <file>`, with at most 16 KiB of JSON. The verifier Job launcher in
+`internal/provider/kubejob` uses `-request-json` to pass the same envelope
+without needing a shared volume. Only references and attempt identity belong
+in the envelope. The command uses
+`ATG_WORKER_S3_ENDPOINT`, `ATG_WORKER_S3_BUCKET`, and the AWS SDK region and
+credential chain (EC2 instance metadata is disabled). The endpoint must be
+HTTPS except for literal loopback development endpoints. The command emits an
+`inputs_verified` receipt only after both objects are verified. This receipt is
+not an execution result. The executable neither checks out source nor runs
+profile commands. `make worker-inputs-image` packages it in a dedicated non-root
+Linux image (Podman by default; set `CONTAINER_ENGINE=docker` to use Docker).
+The verifier image does not include Maven and is not a substitute for the
+execution worker image.
+
+`kubejob.NewClient` binds Job submission, observation, and Pod receipt lookup
+to an explicit API connection and a single namespace. The production Role
+grants the Job, Pod (create/get/list/delete and exec), Pod/log, PVC, and
+NetworkPolicy operations used by staged execution: pods/exec backs receipt
+streaming, and pods create/delete backs the Maven report reader pod that
+`OpenMavenReport` launches and removes during completion processing.
+Cleanup requests foreground deletion by recorded UID only after evidence is
+durably retained; a successful cleanup request does not itself confirm removal.
+On OpenShift, `restricted-v2` is pinned on worker Pods but the chart does not
+grant SCC privileges. The production chart wires this client; the model-free
+Kind one-shot remains a separate verification gate:
+
+```bash
+make -C services/control test-kind-verifier
+```
+
+Requires Kind and a running Podman VM (or `CONTAINER_ENGINE=docker`). The test
+creates and removes its own cluster with a temporary kubeconfig, loads images
+locally, and provisions SeaweedFS over HTTPS with disposable credentials. It
+checks same-UID recovery, receipt retention in S3, Job and Pod removal, recovery
+after cleanup, and rejection of corrupt and missing inputs. It uses disposable
+storage credentials and does not validate OpenShift workload identity, access
+separation, ODF, or test execution.
+
+The opt-in OpenShift RGW smoke test uses the cluster's
+`ocs-storagecluster-ceph-rgw` provisioner. It needs permission to create a
+disposable namespace, bucket claims, and the namespaced verifier resources,
+and to read the resulting ObjectBucket metadata. Use an approved OpenShift
+context and an already-published, digest-pinned verifier image. Start a
+loopback port-forward to the RGW service's HTTPS port for host-side S3 calls;
+the verifier Pod connects directly to the service. From the repository root:
+
+```bash
+ATG_TEST_REPOSITORY_ASSETS="$PWD" \
+ATG_TEST_OCP_API_SERVER="$EXPECTED_API_SERVER" \
+ATG_TEST_OCP_CONTEXT="$APPROVED_CONTEXT" \
+ATG_TEST_RGW_FORWARD_ADDRESS="$LOOPBACK_FORWARD_ADDRESS" \
+ATG_TEST_WORKER_INPUTS_IMAGE="$PINNED_VERIFIER_IMAGE" \
+go -C services/control test -count=1 -v ./cmd/atg-worker-inputs -run '^TestWorkerInputsOpenShiftRGW$'
+```
+
+The smoke test creates separate input, worker, and evidence bucket-claim
+identities, grants the worker read access only to the two fixtures, and checks
+that worker writes to inputs and evidence are denied. It requires
+`restricted-v2`, validates receipt retention and recovery after Job cleanup,
+and removes the disposable namespace and claims. The logged evidence digest is
+for the fixture run; its evidence bucket is removed with the test resources.
+
+CI runs the S3 adapter and worker-command composition tests against a disposable
+endpoint, exercising both the native executable and the read-only verifier image.
+Run the same lane locally from the repository root using the following recipe.
+It does not test Kubernetes dispatch or deployment identity:
+
+```bash
+(
+  set -euo pipefail
+  export ATG_TEST_WORKER_INPUTS_IMAGE=localhost/atg-worker-inputs:local
+  export ATG_TEST_CONTAINER_ENGINE=podman
+  make -C services/control worker-inputs-image WORKER_INPUTS_IMAGE="$ATG_TEST_WORKER_INPUTS_IMAGE"
+  name="atg-s3-test-$(openssl rand -hex 6)"
+  ATG_TEST_S3_ACCESS_KEY="atg-$(openssl rand -hex 8)"
+  ATG_TEST_S3_SECRET_KEY="$(openssl rand -hex 24)"
+  export ATG_TEST_S3_ACCESS_KEY ATG_TEST_S3_SECRET_KEY
+  AWS_ACCESS_KEY_ID="$ATG_TEST_S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$ATG_TEST_S3_SECRET_KEY" \
+    podman run --detach --rm --name "$name" --publish 127.0.0.1::8333 \
+      --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY \
+      docker.io/chrislusf/seaweedfs:4.00 server -s3 -ip.bind=0.0.0.0 -volume.max=16 -master.volumeSizeLimitMB=64
+  trap 'podman stop "$name" >/dev/null' EXIT
+  export ATG_TEST_S3_GATEWAY_CONTAINER="$name"
+  mapping="$(podman port "$name" 8333/tcp)"
+  export ATG_TEST_S3_ENDPOINT="http://127.0.0.1:${mapping##*:}"
+  for ((attempt=0; attempt<30; attempt++)); do
+    if curl --silent --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"; then break; fi
+    sleep 1
+  done
+  curl --silent --show-error --output /dev/null --max-time 2 "$ATG_TEST_S3_ENDPOINT/"
+  make -C services/control test-s3-integration
+  # Optional model-free preparation test. Needs HTTPS egress to the pinned public Git fixture.
+  make -C services/control worker-prepare-image test-prepare-container
+)
+```
 
 ## Real Local Execution
 

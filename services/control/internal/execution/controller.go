@@ -8,11 +8,18 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/project-lightpath/ai-test-generation/services/control/internal/artifact"
 	"github.com/project-lightpath/ai-test-generation/services/control/internal/provider"
 )
 
 type Admission interface {
 	Check(context.Context, TaskSpec, provider.Identity) error
+}
+
+// CompletionProcessor retains result evidence and completes the durable result
+// lifecycle for an attempt whose provider observation is completed.
+type CompletionProcessor interface {
+	Process(context.Context, Claim, provider.SubmitRequest, time.Time) error
 }
 
 type AdmissionFunc func(context.Context, TaskSpec, provider.Identity) error
@@ -33,6 +40,8 @@ func (e AdmissionError) Error() string {
 type ControllerConfig struct {
 	ClaimLease   time.Duration
 	PollInterval time.Duration
+	References   artifact.ReferenceStore
+	Completion   CompletionProcessor
 }
 
 type Controller struct {
@@ -45,8 +54,8 @@ type Controller struct {
 }
 
 func NewController(repository Repository, executionProvider provider.Provider, providerID provider.Identity, clock Clock, admission Admission, config ControllerConfig) (*Controller, error) {
-	if repository == nil || executionProvider == nil || providerID.Kind == "" || providerID.ID == "" || admission == nil {
-		return nil, fmt.Errorf("repository, provider identity, provider adapter, and admission checker are required")
+	if repository == nil || executionProvider == nil || providerID.Kind == "" || providerID.ID == "" || admission == nil || config.References == nil {
+		return nil, fmt.Errorf("repository, provider identity, provider adapter, admission checker, and artifact references are required")
 	}
 	if config.ClaimLease <= 0 || config.PollInterval <= 0 {
 		return nil, fmt.Errorf("claim lease and provider poll interval must be positive")
@@ -94,6 +103,18 @@ func (c *Controller) ProcessNext(ctx context.Context, holder string) (bool, erro
 			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
 		}
 		return true, c.recordObservation(ctx, *claim, observation, now)
+	case ActionCollect:
+		if c.config.Completion == nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		request, err := c.providerRequest(*claim)
+		if err != nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		if err := c.config.Completion.Process(ctx, *claim, request, now); err != nil {
+			return true, c.repository.ScheduleReconciliation(ctx, *claim, now, c.config.PollInterval)
+		}
+		return true, nil
 	default:
 		return true, fmt.Errorf("unsupported execution claim action %q", claim.Action)
 	}
@@ -114,6 +135,13 @@ func (c *Controller) submit(ctx context.Context, claim Claim, now time.Time) err
 			return c.repository.BlockClaim(ctx, claim, admissionErr.Category, "dispatch admission denied: "+admissionErr.Category, now)
 		}
 		return c.repository.BlockClaim(ctx, claim, "capability_unavailable", "dispatch prerequisites are not satisfied", now)
+	}
+	published, err := c.config.References.Publish(ctx, "application/json", claim.TaskSpec)
+	if err != nil {
+		return c.repository.ScheduleReconciliation(ctx, claim, now, c.config.PollInterval)
+	}
+	if published != request.TaskSpecArtifact {
+		return c.repository.BlockClaim(ctx, claim, "capability_unavailable", "task specification artifact reference is inconsistent", now)
 	}
 	job, err := c.provider.Submit(ctx, request)
 	if err != nil {
@@ -164,13 +192,32 @@ func (c *Controller) providerRequest(claim Claim) (provider.SubmitRequest, error
 	if spec.TaskSpecID != claim.TaskID || DigestTaskSpec(claim.TaskSpec) != claim.TaskSpecDigest {
 		return provider.SubmitRequest{}, ErrStoredTaskCorrupt
 	}
+	taskSpecArtifact, err := c.config.References.Resolve("application/json", claim.TaskSpecDigest, int64(len(claim.TaskSpec)))
+	if err != nil {
+		return provider.SubmitRequest{}, err
+	}
+	if taskSpecArtifact.SizeBytes != int64(len(claim.TaskSpec)) {
+		return provider.SubmitRequest{}, ErrStoredTaskCorrupt
+	}
+	profileArtifact := artifact.Reference{
+		URI: spec.Profile.Artifact.URI, Digest: spec.Profile.Artifact.Digest,
+		MediaType: spec.Profile.Artifact.MediaType, SizeBytes: spec.Profile.Artifact.SizeBytes,
+	}
+	if profileArtifact.URI == "" {
+		resolvedProfile, err := c.config.References.Resolve(profileArtifact.MediaType, profileArtifact.Digest, profileArtifact.SizeBytes)
+		if err != nil {
+			return provider.SubmitRequest{}, err
+		}
+		profileArtifact = resolvedProfile
+	}
 	request := provider.SubmitRequest{
 		SubmissionToken: claim.SubmissionToken, TaskID: claim.TaskID, AttemptID: claim.AttemptID,
 		TaskSpecDigest: claim.TaskSpecDigest, ProfileID: spec.Profile.ProfileID,
 		ProfileVersion: spec.Profile.ProfileVersion, ProfileDigest: spec.Profile.Artifact.Digest,
+		TaskSpecArtifact: taskSpecArtifact, ProfileArtifact: profileArtifact,
 		KnownJob: claim.ProviderJob,
 	}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateForDispatch(); err != nil {
 		return provider.SubmitRequest{}, err
 	}
 	return request, nil

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: standalone-atg
+description: Standalone AI Test Generation controller for Kubernetes and OpenShift
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+# The worker PID admission policy requires ValidatingAdmissionPolicy
+# (Kubernetes 1.30 / OpenShift 4.17) and the Job controller-uid label the
+# provider matches on requires Kubernetes 1.27; the CRI-O PID mode further
+# requires CRI-O with unified cgroup v2. The chart renders on any cluster,
+# but these features gate their respective modes at controller startup.
+kubeVersion: ">= 1.30-0"
