@@ -3,8 +3,6 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ include "standalone-atg.fullname" . }}-worker-pids
-  annotations:
-    helm.sh/resource-policy: keep
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -110,9 +108,15 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: {{ include "standalone-atg.fullname" . }}-worker-pids
-  annotations:
-    helm.sh/resource-policy: keep
 spec:
   policyName: {{ include "standalone-atg.fullname" . }}-worker-pids
   validationActions: [Deny]
+  # The policy keys on service-account names and CRI-O annotations, which are
+  # not globally unique. Scope enforcement to the release namespace so a
+  # name collision or a legitimate CRI-O annotation in any other namespace
+  # is never denied by this release.
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
 {{- end }}

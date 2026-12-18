@@ -76,7 +76,7 @@ Fixture mode expects the bundle above to have been seeded into the configured
 artifact bucket and catalog ConfigMap. Bind the caller to the namespaced
 execution client Role. For an operator-prepared namespace and backing services,
 add `--values /path/to/approved-atg-values.yaml` to install/update the
-[execution-only chart](../README.md#standalone-atg) before submitting. The
+[execution-only chart](../README.md#standalone-atg-lab) before submitting. The
 wrapper retains the submission and pair state under `results/` and checks one
 completed attempt and a final result reference per subject. It does not download
 the result bodies, provision PostgreSQL/RGW, or tear down the ATG deployment. A timeout

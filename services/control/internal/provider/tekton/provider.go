@@ -98,7 +98,10 @@ func (p *Provider) Submit(ctx context.Context, request provider.SubmitRequest) (
 		return jobReference(actual), nil
 	}
 	if !errors.Is(err, ErrNotFound) {
-		return provider.JobRef{}, &provider.SubmissionError{Category: "provider_unavailable", Err: err}
+		// The run may still exist or be executing: the failed lookup is an
+		// observation failure, not a definite submit outcome, so the attempt
+		// must stay unknown until the run is observed again.
+		return provider.JobRef{}, &provider.SubmissionError{Category: "provider_unavailable", Err: err, OutcomeUnknown: true}
 	}
 	if request.KnownJob.ID != "" {
 		return provider.JobRef{}, ErrNotFound

@@ -205,6 +205,19 @@ func TestProviderPropagatesStatusApiInterruptionWithoutInventingOutcome(t *testi
 	}
 }
 
+func TestProviderSubmitPreFlightLookupFailureKeepsOutcomeUnknown(t *testing.T) {
+	api := newFakeAPI()
+	providerAdapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})
+	request := validRequest()
+	api.getErr = errors.New("run lookup interrupted")
+	var submission *provider.SubmissionError
+	if _, err := providerAdapter.Submit(context.Background(), request); err == nil {
+		t.Fatal("interrupted pre-flight lookup unexpectedly succeeded")
+	} else if !errors.As(err, &submission) || submission.Category != "provider_unavailable" || !submission.OutcomeUnknown {
+		t.Fatalf("interrupted pre-flight lookup must keep the submit outcome unknown: %#v", err)
+	}
+}
+
 func TestProviderJobIdentityIncludesResourceUID(t *testing.T) {
 	api := newFakeAPI()
 	providerAdapter := newTestProvider(t, validConfig(TaskRunKind, "atg-worker"), api, &fakeEvidence{durable: true})

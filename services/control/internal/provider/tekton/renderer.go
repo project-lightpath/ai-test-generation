@@ -236,10 +236,18 @@ func RenderNetworkPolicies(config Config, request provider.SubmitRequest) (isola
 	if submission == "" || task == "" {
 		return nil, nil, ErrInvalidConfig
 	}
+	// Tekton labels worker pods by the owning run kind: TaskRun pods carry
+	// tekton.dev/taskRun, PipelineRun pods carry tekton.dev/pipelineRun.
+	// Selecting the wrong label matches zero pods, so the isolation policy
+	// must use the label matching the rendered kind.
+	ownerLabel, ownerValue := "tekton.dev/taskRun", run.Metadata.Name
+	if config.Kind == PipelineRunKind {
+		ownerLabel = "tekton.dev/pipelineRun"
+	}
 	selector := metav1.LabelSelector{MatchLabels: map[string]string{
-		"atg-submission":     submission,
-		"atg-task":           task,
-		"tekton.dev/taskRun": run.Metadata.Name,
+		"atg-submission": submission,
+		"atg-task":       task,
+		ownerLabel:       ownerValue,
 	}}
 	isolationSpec := networkingv1.NetworkPolicySpec{
 		PodSelector: selector,

@@ -27,7 +27,7 @@ is unavailable. `ATG_MODE=production` composes PostgreSQL, S3, the approved
 execution catalog, Kubernetes Jobs, TokenReview/SubjectAccessReview access
 control, and the durable execution reconciler. It requires in-cluster
 credentials and the complete fail-closed configuration described by the
-[standalone Helm release](../../deploy/README.md#standalone-atg). Quality
+[standalone Helm release](../../deploy/README.md#standalone-atg-lab). Quality
 evaluation remains optional and unavailable in this execution profile. The
 controller does not execute repository commands in its own process.
 
@@ -136,8 +136,11 @@ The verifier image does not include Maven and is not a substitute for the
 execution worker image.
 
 `kubejob.NewClient` binds Job submission, observation, and Pod receipt lookup
-to an explicit API connection and a single namespace. The production Role grants
-only the Job, Pod/log, PVC, and NetworkPolicy operations used by staged execution.
+to an explicit API connection and a single namespace. The production Role
+grants the Job, Pod (create/get/list/delete and exec), Pod/log, PVC, and
+NetworkPolicy operations used by staged execution: pods/exec backs receipt
+streaming, and pods create/delete backs the Maven report reader pod that
+`OpenMavenReport` launches and removes during completion processing.
 Cleanup requests foreground deletion by recorded UID only after evidence is
 durably retained; a successful cleanup request does not itself confirm removal.
 On OpenShift, `restricted-v2` is pinned on worker Pods but the chart does not

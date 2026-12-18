@@ -67,19 +67,20 @@ Kubernetes `batch/v1` Jobs execute individual authorized attempts. Tekton remain
 in use for the SSC demo pipeline and is not an ATG service dependency. See the
 [decision record](../../experiments/providers/execution-responsibility-split.md#7-review-and-decision-record).
 
-The current `services/control/internal/provider/tekton` package remains an
-offline fixture/provider-boundary implementation. It is not selected for the
-ATG service backend. A production Kubernetes Job client and service composition
-are still implementation work; this decision does not authorize cluster access
-or establish that an installed cluster accepts any worker manifest.
+The `services/control/internal/provider/tekton` package is a working provider
+implementation kept on the separate Tekton portability track; the direct-Job
+backend (`kubejob`/`kubeengine` composition) is what the standalone OpenShift
+service selects today. The production service wires the Kubernetes Job client,
+the S3-backed verifier, and durable result collection
+(`services/control/cmd/atg-control/production.go`); see
+`services/control/README.md` for the Kind and OpenShift verification lanes.
 
 The provider request boundary carries credential-free URI, digest, media type,
 and size references for the exact task-spec bytes and approved profile. The
 controller publishes the task spec after dispatch admission and checks that the
 published reference is identical to the deterministic reference used for
-reconciliation. The S3 adapter is tested against a disposable endpoint but is
-not wired into the service. Workload identity and object-store authorization
-must be implemented before worker Jobs can retrieve these inputs.
+reconciliation. The S3 adapter is wired into the production service and tested
+against a disposable endpoint in the Kind lanes.
 
 The control component remains the sole authority for task/attempt creation,
 retry, deadlines, cancellation intent, reconciliation, and evidence acceptance.
@@ -337,9 +338,9 @@ repository.
 
 For the local development path, use the Go control component with the local
 profile-driven worker while keeping provider APIs behind the provider boundary.
-Kubernetes Jobs are the selected OpenShift execution primitive, but the backend
-is not yet wired. Keep the existing Tekton offline provider fixtures isolated
-behind their package seam. The existing Python
+Kubernetes Jobs are the selected OpenShift execution primitive and the
+production service wires them (`production.go`); the Tekton provider remains a
+separate portability track behind its package seam. The existing Python
 `GenerationService` remains a reference, not the production generator. Calling
 this path from the legacy demo and adapting its request/result handoff is an
 optional stretch goal if time permits, not a prerequisite for 5048 completion.

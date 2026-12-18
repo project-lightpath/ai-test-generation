@@ -142,7 +142,8 @@ def probe(adapter: OutputAdapter) -> dict:
 def versions(harness: str) -> dict[str, str]:
     distribution, _ = EXPECTED_VERSIONS[harness]
     return {"worker": __version__, "python": platform.python_version(),
-            distribution: installed_version(distribution) or "not_installed", "live_integration": "not_verified"}
+            distribution: installed_version(distribution) or "not_installed", "live_integration": "not_verified",
+            "prompt": PROMPT_VERSION}
 
 
 class PydanticAIHarness:

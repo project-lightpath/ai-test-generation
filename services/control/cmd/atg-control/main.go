@@ -24,11 +24,18 @@ func main() {
 		}
 		return
 	}
+	os.Exit(run())
+}
+
+// run executes the control service and returns the process exit code so the
+// deferred driver drain and Close run on every exit path; os.Exit inside the
+// body would skip them.
+func run() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	handler, addr, err := serverConfiguration(os.Getenv("ATG_MODE"), os.Getenv("ATG_LISTEN_ADDR"))
 	if err != nil {
 		logger.Error("invalid control service configuration", "error", err)
-		os.Exit(2)
+		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -39,12 +46,17 @@ func main() {
 		cancel()
 		if err != nil {
 			logger.Error("local development startup failed", "error", err)
-			os.Exit(2)
+			return 2
 		}
 		handler = local.service.Handler()
 		driverCtx, cancelDriver := context.WithCancel(ctx)
 		driverDone := make(chan struct{})
-		go func() { defer close(driverDone); _ = local.service.Run(driverCtx) }()
+		go func() {
+			defer close(driverDone)
+			if err := local.service.Run(driverCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("local execution driver stopped", "error", err)
+			}
+		}()
 		defer func() { cancelDriver(); <-driverDone; local.Close() }()
 	} else if os.Getenv("ATG_MODE") == "openshift-lab" || os.Getenv("ATG_MODE") == "production" {
 		startupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -52,12 +64,17 @@ func main() {
 		cancel()
 		if productionErr != nil {
 			logger.Error("OpenShift lab startup failed", "error", productionErr)
-			os.Exit(2)
+			return 2
 		}
 		handler = production.handler
 		driverCtx, cancelDriver := context.WithCancel(ctx)
 		driverDone := make(chan struct{})
-		go func() { defer close(driverDone); _ = production.Run(driverCtx) }()
+		go func() {
+			defer close(driverDone)
+			if err := production.Run(driverCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("execution driver stopped", "error", err)
+			}
+		}()
 		defer func() { cancelDriver(); <-driverDone; _ = production.Close() }()
 	}
 
@@ -78,16 +95,17 @@ func main() {
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("control service stopped", "error", err)
-			os.Exit(1)
+			return 1
 		}
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			logger.Error("graceful shutdown failed", "error", err)
-			os.Exit(1)
+			return 1
 		}
 	}
+	return 0
 }
 
 func serverConfiguration(mode, configuredAddress string) (http.Handler, string, error) {

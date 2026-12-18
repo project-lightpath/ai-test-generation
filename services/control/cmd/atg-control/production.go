@@ -356,9 +356,9 @@ func newProductionRuntime(ctx context.Context, getenv func(string) string, logge
 			QualityOptional: true, ApplicationReady: ready,
 		})
 	} else {
-		if err := generation.Ready(ctx); err != nil {
-			return fail(fmt.Errorf("test-generation application readiness failed: %w", err))
-		}
+		// The construction path already probed the generation worker
+		// (newProductionTestGeneration); re-probing here would double the
+		// startup budget spent on image pulls for no new information.
 		runtime.generation = generation
 		runtime.handler = runtime.generationHandler(api, ready)
 	}

@@ -2,9 +2,11 @@
 
 Deployment files compose the ATG service with external environments. They do not define ATG domain contracts.
 
-- `local/`: temporary local development composition.
 - `development-harness/`: development-hosted test-generation integration guidance.
-- `final-demo/`: separately approved final-demo composition for A&P/VPE and ATG.
+- `lab/`: tracked deployment configuration for concrete lab environments (for
+  example `lab/ocp-edge94`), including Helm values and the execution profile
+  loaded into the target cluster.
+- `policies/`: environment-neutral generation policies.
 - `standalone-atg/`: disposable Kubernetes/OpenShift lab deployment for direct ATG execution and opt-in test generation.
 
 Use GitOps for shared environments. Keep credentials in approved secret references, not source. Record environment-specific workarounds separately from portable service configuration.

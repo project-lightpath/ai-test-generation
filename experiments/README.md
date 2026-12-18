@@ -33,7 +33,7 @@ durability/cleanup ordering, not a fake's unconditional success response.
 
 For a Tekton candidate, add pinned resource/API fixtures and adapter-level tests
 between the domain-level simulator and real cluster integration. See the
-[Tekton boundary](../deploy/development-harness/README.md#provisional-tekton-boundary).
+[Tekton boundary](../deploy/development-harness/README.md#historical-tekton-boundary).
 
 Record provisional assumptions, supported capabilities, limitations, and the
 conditions for replacing each substitute. Later spike findings should normally

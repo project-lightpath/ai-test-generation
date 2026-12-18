@@ -91,6 +91,14 @@ work, reusing checkout and task execution patterns from the TSSC blueprints
 without depending on the TSSC deployment or sharing its workspace. This
 supersedes the direct-Job choice for the OpenShift demo in the
 [FLPATH-5051 spike](../../experiments/providers/execution-responsibility-split.md#6-comparison-matrix-and-tekton-verdict).
+**Scope reconciliation (2026-12-18):** the
+[repository layout](repository-layout.md) and FLPATH-5048 statements that
+Kubernetes Jobs are the selected OpenShift primitive remain true for the
+deployed backend: the direct-Job composition (`kubejob`/`kubeengine`) is what
+the standalone service and the TSSC demo run, and all retained validation
+evidence (including both MR runs) used it. This Tekton decision governs new
+provider work on the portability track only; it did not change the deployed
+backend, and the direct-Job path remains the reference for Kind and the lab.
 The spike measured lower control-plane churn for equivalent no-op Jobs, not the
 operational cost of maintaining a Job orchestration layer. Tekton adds an
 operator dependency and more runtime objects; on TSSC-aligned clusters it reuses

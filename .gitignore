@@ -7,5 +7,7 @@ PR-SUMMARY-*.md
 /.atg-model.local.json
 /results/
 /services/control/bin/
+/services/control/atg-control
+/services/control/atg-worker-inputs
 /services/control/dist/
 **/.DS_Store

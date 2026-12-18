@@ -213,6 +213,26 @@ func TestRenderNetworkPoliciesHaveDenyFloorAndBoundedAllowlist(t *testing.T) {
 	}
 }
 
+func TestRenderNetworkPoliciesSelectPipelineRunPodsByOwningRunKind(t *testing.T) {
+	config, request := validConfig(PipelineRunKind, "atg-worker"), validRequest()
+	run, err := Render(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolation, egress, err := RenderNetworkPolicies(config, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, policy := range map[string]*networkingv1.NetworkPolicy{"isolation": isolation, "egress": egress} {
+		if value, ok := policy.Spec.PodSelector.MatchLabels["tekton.dev/pipelineRun"]; !ok || value != run.Metadata.Name {
+			t.Fatalf("%s policy does not select the PipelineRun pods: %#v", name, policy.Spec.PodSelector)
+		}
+		if _, ok := policy.Spec.PodSelector.MatchLabels["tekton.dev/taskRun"]; ok {
+			t.Fatalf("%s policy selects the TaskRun label for a PipelineRun: %#v", name, policy.Spec.PodSelector)
+		}
+	}
+}
+
 func TestRunCancellationRequestedRecognizesTektonV1Values(t *testing.T) {
 	for _, status := range []string{
 		"TaskRunCancelled", "TaskRunCancelledByUser", "TaskRunStopped",

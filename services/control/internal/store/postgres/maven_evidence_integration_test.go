@@ -123,8 +123,8 @@ func TestPostgresCompletedAttemptSchedulesCollectionClaim(t *testing.T) {
 		}
 		t.Fatalf("completed attempt collection claim action=%q attempt=%q job=%q task_revision=%d started_at=%s err=%v; want fenced collection at task revision 4", collection.Action, collection.AttemptID, collection.ProviderJob.ID, collection.TaskRevision, collection.StartedAt, err)
 	}
-	if _, err := store.ClaimNext(ctx, "second-collection-controller", claim.Provider, now.Add(2*time.Second), time.Minute, time.Second); err != nil {
-		t.Fatalf("concurrent collection claim: %v", err)
+	if retry2, err := store.ClaimNext(ctx, "second-collection-controller", claim.Provider, now.Add(2*time.Second), time.Minute, time.Second); err != nil || retry2 != nil {
+		t.Fatalf("concurrent collection claim must not double-claim: claim=%#v err=%v", retry2, err)
 	}
 	if err := store.ScheduleReconciliation(ctx, *collection, now.Add(2*time.Second), time.Second); err != nil {
 		t.Fatalf("reschedule incomplete collection: %v", err)
