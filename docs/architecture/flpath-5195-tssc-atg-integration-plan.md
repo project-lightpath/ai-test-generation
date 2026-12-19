@@ -449,8 +449,9 @@ while the cluster DNS Service `172.30.0.10:53` forwards to DNS Pods listening on
 5353. A narrowly scoped lab override now allows the DNS Service IP on 53 and
 the `openshift-dns` endpoints on 53/5353, UDP/TCP. The next Job-backed run
 resolved GitHub and fetched the pinned source. These egress overrides are in
-the ignored `.kilo/atg-demo-values.yaml`; the lab deployment configuration
-is now tracked under `deploy/lab/ocp-edge94/`.
+the ignored `.kilo/atg-demo-values.yaml`; the tracked lab configuration
+under `deploy/lab/ocp-edge94/` lands with the follow-on enablement range,
+not this PR.
 
 Three subsequent fresh runs exposed output-token failures in Analyze and Code
 under the approved 8,192-token limit. The generation worker was tightened
