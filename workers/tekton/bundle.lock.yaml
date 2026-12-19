@@ -1,6 +1,6 @@
 # The bundle digest binds the checked-in Task; the registry host is
-# environment-specific and is recorded in the Git-ignored .kilo/ lab config.
-# The digest is the contract, not the host.
+# environment-specific and is provided by the operator's ignored local
+# configuration. The digest is the contract, not the host.
 bundle: registry.invalid/atg-control@sha256:a3a952603253bbafbe12311ffed3ca89e3f9b102b360c60f09f77d6e7381855c
 task: atg-source-checkout
 tag: flpath-5195-atg-source-checkout-20261216

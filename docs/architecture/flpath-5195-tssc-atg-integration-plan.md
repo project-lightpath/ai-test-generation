@@ -431,8 +431,12 @@ redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
 Image identities below are recorded by digest; the publication registry
-is environment-specific and lives in the Git-ignored `.kilo/` lab
-configuration, not in this tracked document.
+is environment-specific. An operator provides it in an ignored local
+configuration file (never tracked): the registry identity, the three
+image digests (controller, Maven worker, generation worker), the
+execution/model egress rules, the source CA ConfigMap reference, and the
+published Tekton bundle reference. The tracked lab configuration under
+`deploy/lab/ocp-edge94/` (follow-on range) documents the full shape.
 - Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
 - Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
 - Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
@@ -452,7 +456,7 @@ while the cluster DNS Service `172.30.0.10:53` forwards to DNS Pods listening on
 5353. A narrowly scoped lab override now allows the DNS Service IP on 53 and
 the `openshift-dns` endpoints on 53/5353, UDP/TCP. The next Job-backed run
 resolved GitHub and fetched the pinned source. These egress overrides are in
-the ignored `.kilo/atg-demo-values.yaml`; the tracked lab configuration
+an ignored local values file; the tracked lab configuration
 under `deploy/lab/ocp-edge94/` lands with the follow-on enablement range,
 not this PR.
 
@@ -506,12 +510,12 @@ objective under the deployed admission principal. Controller image
 digests recorded above, so only the controller image rotates.
 
 Deployment and service configuration that is NOT reconstructed from tracked
-files, recorded here so a rebuild can restore it (the `.kilo/` values and
-out-of-band secrets must be recreated separately; the secret handling itself
+files, recorded here so a rebuild can restore it (the ignored local values
+and out-of-band secrets must be provided separately; the secret handling itself
 remains name-only in this document):
 
 - Helm release `atg-demo-run3` (namespace `atg-demo-flpath-5195`), upgraded from
-  the ignored local `.kilo/atg-demo-values.yaml`. That file remains the only
+  an ignored local values file. That file remains the only
   authoritative copy of the current values: controller digest
   `sha256:bb847cac...`, `testGeneration.requestPinnedSource: true`,
   `testGeneration.sourceCAConfigMap: atg-gitlab-ca`, and the execution-egress
@@ -523,7 +527,7 @@ remains name-only in this document):
   `https://gitlab-gitlab.apps.ocp-edge94.qe.lab.redhat.com/development/spring-boot-example-application.git`
   at commit `8d08ccfff213d3046e3ad7e78e0bd4d43b800c6a`, with the seven-test
   `StatementImportServiceTest` baseline inventory. Local copy:
-  `.kilo/atg-demo-profile-gitlab.json` (ignored). Raw-profile digest
+  an ignored local profile copy. Raw-profile digest
   `sha256:c94f4e0a2d180fb7aa46e7abd579a28e070c24b884b7b05d7af2189b6383abfd`;
   the server-bound profile digest (profile plus execution image) that requests
   and the consumer must use is
@@ -581,7 +585,7 @@ under the approved DeepSeek Flash configuration — and EnMaaS was entering a
 maintenance window during the final attempts, which further degraded model
 availability. None of those failures produced partial or applied output.
 Remaining follow-ups when work resumes: merge-or-reject decision on MR 2
-(human review), moving the `.kilo/`-based deployment config into a tracked
+(human review), moving the ignored local deployment config into a tracked
 lab profile, and the CVE-scenario sequence (driver-type oracle derivation,
 evidence-level objective, Inkling 2 Small) on top of the now-proven binding.
 
@@ -636,8 +640,8 @@ workers, and separate restricted execution/model egress. Different supported
 scenarios may require replacing the single active profile configuration and
 redeploying the disposable ATG service.
 
-Before a live request, consult the Git-ignored local approval record at
-`.kilo/local-context.md`. It records the active-development approval for EnMaaS
+Before a live request, consult the ignored local approval record (kept
+outside the repository). It records the active-development approval for EnMaaS
 DeepSeek Flash, the endpoint/model, and the generation policy's hard per-phase
 request/token/time limits. Reuse that scope for the supported FLPATH-5195
 scenarios without asking again. Do not exceed the limits, fall back to another
