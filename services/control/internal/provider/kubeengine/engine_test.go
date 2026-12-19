@@ -524,3 +524,49 @@ func TestJobReuseRejectsPreCAWorker(t *testing.T) {
 		t.Fatalf("pre-CA Job reuse must conflict: %v", err)
 	}
 }
+
+func TestCreateJobSetsWorkerTTLWhenConfigured(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.WorkerTTLSeconds = 3600
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "ttl-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != 3600 {
+		t.Fatalf("worker TTL not set on the Job: %#v", job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestCreateJobOmitsWorkerTTLWhenDisabled(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.WorkerTTLSeconds = 0
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "no-ttl-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Spec.TTLSecondsAfterFinished != nil {
+		t.Fatalf("disabled worker TTL must stay unset: %#v", job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestNewRejectsSubMinuteWorkerTTL(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	_, err := New(Config{
+		RESTConfig: &rest.Config{}, Client: client, Namespace: "workers", ServiceAccount: "worker",
+		Image: "registry.example/worker@sha256:" + strings.Repeat("a", 64), WorkerLabel: "generation-v8", WorkerHarness: "pydantic_ai",
+		RequiredSCC: "restricted-v2", PodPIDsLimit: 128, PIDLimitMode: PIDLimitModeCRIOLab,
+		NodeSelector:     map[string]string{"node-role.kubernetes.io/atg-worker": ""},
+		WorkerTTLSeconds: 30,
+	}, nil)
+	if err == nil {
+		t.Fatal("sub-minute worker TTL must be rejected")
+	}
+}

@@ -22,6 +22,10 @@ workers:
   executionImage: ""
   reportReaderImage: ""
   requiredSCC: restricted-v2
+  # Seconds after a worker Job finishes before Kubernetes reclaims it and its
+  # pods. Zero disables the TTL. Must exceed the reconciliation window so sealed
+  # evidence is always observed before cleanup.
+  ttlSeconds: 3600
 
 database:
   secretName: ""

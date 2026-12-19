@@ -62,6 +62,7 @@ type productionTestGenerationConfig struct {
 	generationPIDsLimit  int
 	requestPinnedSource  bool
 	sourceCAConfigMap    string
+	workerTTLSeconds     int32
 }
 
 func loadProductionTestGenerationConfig(getenv func(string) string) (productionTestGenerationConfig, error) {
@@ -166,6 +167,18 @@ func loadProductionTestGenerationConfig(getenv func(string) string) (productionT
 	if config.sourceCAConfigMap != "" && !kubernetesName.MatchString(config.sourceCAConfigMap) {
 		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_SOURCE_CA_CONFIG_MAP must be a Kubernetes config map name")
 	}
+	switch raw := strings.TrimSpace(getenv("ATG_WORKER_TTL_SECONDS")); raw {
+	case "":
+		// Default: finished worker Jobs are reclaimed after one hour so test
+		// runs do not accumulate dead pods; 0 disables the TTL explicitly.
+		config.workerTTLSeconds = 3600
+	default:
+		parsed, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || parsed < 0 || (parsed > 0 && parsed < 60) {
+			return productionTestGenerationConfig{}, errors.New("ATG_WORKER_TTL_SECONDS must be zero or at least 60")
+		}
+		config.workerTTLSeconds = int32(parsed)
+	}
 	return config, nil
 }
 
@@ -195,7 +208,8 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		Image: config.executionImage, WorkerLabel: profile.WorkerRecipe, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.executionEgress, PodPIDsLimit: profile.Sandbox.PIDs,
 		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector, SourceCAConfigMap: config.sourceCAConfigMap,
-		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
+		WorkerTTLSeconds: config.workerTTLSeconds,
+		MaxMemory:        fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
 		MaxWork: fmt.Sprintf("%dMi", profile.Sandbox.WorkspaceMiB), MaxTemp: fmt.Sprintf("%dMi", profile.Sandbox.TemporaryMiB),
 	}, nil)
 	if err != nil {
@@ -220,6 +234,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		Egress: config.generationEgress, ModelCredentialSecret: config.generationCredential, ModelCredentialKey: config.generationKey,
 		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
 		PodPIDsLimit: config.generationPIDsLimit, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",
+		WorkerTTLSeconds: config.workerTTLSeconds,
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes generation worker: %w", err)

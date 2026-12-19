@@ -169,6 +169,8 @@ spec:
               value: {{ .Values.execution.resultsSize | quote }}
             - name: ATG_REQUIRED_SCC
               value: {{ .Values.workers.requiredSCC | quote }}
+            - name: ATG_WORKER_TTL_SECONDS
+              value: {{ .Values.workers.ttlSeconds | quote }}
             - name: ATG_API_AUDIENCE
               value: {{ .Values.authentication.apiAudience | quote }}
             - name: ATG_AUTHORIZATION_REF

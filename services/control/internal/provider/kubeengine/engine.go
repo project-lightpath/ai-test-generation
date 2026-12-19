@@ -74,6 +74,11 @@ type Config struct {
 	CPURequest            string
 	MaxWork               string
 	MaxTemp               string
+	// WorkerTTLSeconds auto-deletes finished worker Jobs (and their pods)
+	// after they complete, bounding API-object accumulation from test runs.
+	// It must exceed the reconciliation window so sealed-evidence paths
+	// always observe the completed Job before cleanup; 0 disables the TTL.
+	WorkerTTLSeconds int32
 }
 
 type Executor interface {
@@ -96,6 +101,9 @@ func New(config Config, executor Executor) (*Engine, error) {
 	}
 	if config.PIDLimitMode != PIDLimitModeCRIOLab || len(config.NodeSelector) == 0 {
 		return nil, errors.New("Kubernetes worker requires an explicit CRI-O PID enforcer and worker node selector")
+	}
+	if config.WorkerTTLSeconds < 0 || config.WorkerTTLSeconds > 0 && config.WorkerTTLSeconds < 60 {
+		return nil, errors.New("Kubernetes worker TTL must be zero or at least one minute")
 	}
 	if config.WorkerLabel == "generation-v8" && config.WorkerHarness != "pydantic_ai" && config.WorkerHarness != "aider" {
 		return nil, errors.New("Kubernetes generation worker requires a supported harness identity")
@@ -414,6 +422,15 @@ func envValueFor(job *batchv1.Job, name string) string {
 	return ""
 }
 
+// ttlSeconds returns the finished-Job TTL pointer, nil when disabled.
+func (e *Engine) ttlSeconds() *int32 {
+	if e.config.WorkerTTLSeconds <= 0 {
+		return nil
+	}
+	ttl := e.config.WorkerTTLSeconds
+	return &ttl
+}
+
 func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Job, error) {
 	if options.network == "bridge" && len(e.config.Egress) == 0 {
 		return nil, errors.New("worker egress policy is required")
@@ -489,6 +506,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations}, Spec: batchv1.JobSpec{
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &deadline, Parallelism: &parallelism, Completions: &completions,
 		CompletionMode: &completionMode, Suspend: boolptr(true),
+		TTLSecondsAfterFinished: e.ttlSeconds(),
 		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: workerAnnotations}, Spec: corev1.PodSpec{
 			ServiceAccountName: e.config.ServiceAccount, AutomountServiceAccountToken: boolptr(false), RestartPolicy: corev1.RestartPolicyNever, TerminationGracePeriodSeconds: int64ptr(10),
 			ImagePullSecrets: e.config.ImagePullSecrets, NodeSelector: e.config.NodeSelector, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: boolptr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Volumes: volumes,
