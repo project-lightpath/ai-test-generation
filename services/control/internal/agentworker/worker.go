@@ -160,7 +160,7 @@ func (w *Worker) task(ctx context.Context, r StageRequest) (Task, []byte, error)
 		if p.ref == "" {
 			continue
 		}
-		e, prior, output, err := w.loadEvidence(ctx, p.ref)
+		e, prior, output, err := w.loadEvidence(ctx, p.ref, x.Request.Revision)
 		if err != nil || e.Partial || output.Status != "completed" || prior.RunID != t.RunID || prior.Phase != p.phase || prior.ProfileDigest != t.ProfileDigest || prior.PolicyDigest != t.PolicyDigest || prior.Source.Commit != t.Source.Commit || prior.Source.TreeID != t.Source.TreeID || prior.Source.ArtifactRef != t.Source.ArtifactRef || (p.phase != "code" && prior.Source.ComparisonMode != t.Source.ComparisonMode) || prior.Objective != t.Objective || !bytes.Equal(prior.ContextInput, t.ContextInput) || (p.phase != "code" && prior.Attempt != t.Attempt) || (p.phase == "code" && prior.Attempt >= t.Attempt) {
 			return Task{}, nil, fmt.Errorf("prior generation artifact identity mismatch")
 		}

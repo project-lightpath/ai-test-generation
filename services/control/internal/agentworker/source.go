@@ -81,7 +81,7 @@ func (w *Worker) source(ctx context.Context, r testgenflow.WorkRequest) (Source,
 		return Source{}, err
 	}
 	parts := strings.Split(string(identity), "\n")
-	if len(parts) != 3 || parts[0] != r.ResolvedCommit || !commitPattern.MatchString(parts[1]) || parts[2] != "" {
+	if len(parts) != 3 || parts[0] != r.ResolvedCommit || parts[0] != r.Request.Revision || !commitPattern.MatchString(parts[1]) || parts[2] != "" {
 		return Source{}, fmt.Errorf("invalid source commit/tree identity")
 	}
 	archiveRef := selected.Artifacts["source.tar.gz"]

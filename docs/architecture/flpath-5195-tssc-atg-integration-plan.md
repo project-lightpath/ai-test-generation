@@ -5,7 +5,9 @@ revision baked into ATG's profile. This is **not valid validation of the TSSC
 demo target**: those independently pinned inputs can drift from the application
 TSSC actually checks out. TSSC uses local GitLab, while the ATG profile points
 to a different GitHub repository and commit. The opt-in consumer is implemented
-and applied, but no PipelineRun has been submitted. The next gate is to bind
+and applied, and a comment-triggered PipelineRun validated the full handoff
+(see the GitLab end-to-end validation checkpoint below). The earlier source
+binding gate is closed; the TSSC-target CVE differential is follow-on work.
 ATG's admitted source and execution to the actual TSSC checkout, not merely to
 make independently configured pins agree. Tekton provider work is partial
 portability work, not a prerequisite for this first TSSC demo; it is not
@@ -376,8 +378,9 @@ preserve; it does not gate standalone ATG deployment work.
      GitHub commit `01a18a1b40e151ffcc1d7bef86bf335f87999750`, tree
      `c1e0a8d33a60ba807947cfef7802be076895ae72`; GitLab returns 404 for that
      commit. The trees differ. The fail-closed TSSC client must not submit this
-     pipeline as currently configured. No new GitLab issue has been created and
-     no TSSC PipelineRun has been submitted.
+     pipeline as currently configured. (Historical: this recorded the state
+     before the request-pinned contract; the GitLab end-to-end validation
+     checkpoint below records the completed handoff.)
   7. **Bind the actual TSSC checkout, then run the first TSSC PipelineRun.**
      The source identity must originate from the TSSC clone (repository origin,
      resolved commit, and tree) and be carried into ATG admission and the
@@ -488,17 +491,19 @@ checkout before it can serve as evidence for the first demo.
 
 ### Request-pinned source deployment state (2026-12-17)
 
-The request-carried source contract is implemented (commit `ca19b75`), and the
+The request-carried source contract is implemented (commit `e4f02ab`), and the
 TSSC consumer now submits the resolved checkout revision with a canonical
 objective under the deployed admission principal. Controller image
-`flpath-5195-request-pinned-ca19b75-amd64`:
+`flpath-5195-request-pinned-ca19b75-amd64` (built from the pre-rebase twin of `e4f02ab`; the content is identical):
 `quay.io/rh-ee-tstetson/atg-control@sha256:bb847cacc135226a9515d653bccacabbaf6ee5e1386b3e0936f631d6add1face`
 (chart knob `testGeneration.requestPinnedSource`/`sourceCAConfigMap` in commit
-`d8a0abc`). The execution and generation worker images are unchanged from the
+`2b89f70`). The execution and generation worker images are unchanged from the
 digests recorded above, so only the controller image rotates.
 
 Deployment and service configuration that is NOT reconstructed from tracked
-files, recorded here so a rebuild can restore it exactly:
+files, recorded here so a rebuild can restore it (the `.kilo/` values and
+out-of-band secrets must be recreated separately; the secret handling itself
+remains name-only in this document):
 
 - Helm release `atg-demo-run3` (namespace `atg-demo-flpath-5195`), upgraded from
   the ignored local `.kilo/atg-demo-values.yaml`. That file remains the only
@@ -527,7 +532,8 @@ files, recorded here so a rebuild can restore it exactly:
   deliberately untracked; it must be recreated from the same credential
   source, never committed.
 - The ATG repository branch carrying this work has no fork remote configured;
-  its commits are local-only until one is added. The TSSC consumer bundle is
+  its commits are on the fork branch (a fork remote was added after this was
+  first written). The TSSC consumer bundle is
   Argo-managed from `testetson22/tssc-validated-pattern` branch
   `flpath-5195-tssc-atg-integration` through the `tekton-config`, `tekton-tasks`,
   `tekton-pipelines`, and `tekton-triggers` Applications; the development
@@ -632,12 +638,12 @@ request/token/time limits. Reuse that scope for the supported FLPATH-5195
 scenarios without asking again. Do not exceed the limits, fall back to another
 provider, or parallelize scenario calls. Request new approval only for a
 different endpoint/model, higher budget, or work outside the recorded scope.
-The pinned-input direct-Job flow completed for `creditcheck`, but the OpenShift
-demo/target gate remains open because the run was not bound to TSSC's actual
-checkout. Retain the bundle as non-target flow evidence; do not advance the
-paused Inkling run. The separate Tekton backend remains unproven for full
-generation/execution and is not a prerequisite for the first TSSC consumer
-demo.
+The `creditcheck` direct-Job run consumed the profile's pinned inputs and is
+recorded as non-target flow evidence only; the later wiring validation DID
+bind ATG to the TSSC checkout via the request-carried revision (see the
+checkpoint). Retain both bundles; do not advance the paused Inkling run. The
+separate Tekton backend remains unproven for full generation/execution and is
+not a prerequisite for the first TSSC consumer demo.
 
 ## Validation
 
@@ -662,13 +668,14 @@ demo.
   cleanup flag without upgrading `false` to success. `kubectl kustomize` and
   server-side dry-runs pass. The `atg-api-caller` Secret was provisioned in
   `tssc-app-ci` from the authorized lab token, and the opt-in Pipeline,
-  TriggerTemplate, and `/generate-tests-atg` EventListener are applied. No
-  TSSC PipelineRun has been made. The consumer's hardcoded revision
-  `01a18a1b40e151ffcc1d7bef86bf335f87999750` is not evidence of target identity;
-  its checkout guard only compares against that same configured value. The
-  current tests do not bind the live GitLab origin/commit/tree into ATG. Dynamic
-  source input and execution against the verified checkout require separate
-  contract work.
+  TriggerTemplate, and `/generate-tests-atg` EventListener are applied. The
+  first comment-triggered PipelineRun then validated the full handoff
+  end to end (see the GitLab end-to-end validation checkpoint): the consumer
+  bound the request to the actual GitLab checkout revision, ATG ran the full
+  lifecycle against it, and the digest-verified test-only patch reached an
+  issue-linked MR. The consumer's configured revision remains a deployment
+  default, not evidence of target identity; the request-carried revision is
+  the binding the run and manifest verify.
 - **TSSC acceptance:** Choose a new issue IID or authorize a second MR for
   existing issue 7 (legacy run `agentic-test-generation-unit-issue-vkwjq`
   already opened MR 1). First bind the actual clone origin, commit, and tree to

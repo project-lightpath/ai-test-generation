@@ -250,6 +250,7 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 		selector := w.profile.testSelector(phase, a)
 		args := append([]string{"create"}, w.sandboxArgs(name, runLabel(r.RunID), input, "bridge", w.profile.DeadlineSeconds+w.profile.RetentionSeconds)...)
 		args = append(args, "--label=io.lightpath.atg.phase="+phase)
+		args = append(args, "--label=io.lightpath.atg.subject.commit="+subject.commit)
 		if subject.name != "" {
 			args = append(args, "--label=io.lightpath.atg.subject="+subject.name)
 		}
@@ -263,7 +264,7 @@ func (w *Worker) operation(ctx context.Context, r testgenflow.WorkRequest, phase
 	owns := func(state containerState) bool {
 		labels := state.Config.Labels
 		return labels["io.lightpath.atg.worker"] == w.profile.WorkerRecipe && labels["io.lightpath.atg.run"] == runLabel(r.RunID) &&
-			labels["io.lightpath.atg.input"] == input && labels["io.lightpath.atg.subject"] == subject.name && state.Image == imageID
+			labels["io.lightpath.atg.input"] == input && labels["io.lightpath.atg.subject"] == subject.name && labels["io.lightpath.atg.subject.commit"] == subject.commit && state.Image == imageID
 	}
 	if !owns(state) {
 		return testgenflow.ExecutionResult{}, unknown("named worker input or image identity conflict", nil)

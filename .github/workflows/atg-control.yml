@@ -108,6 +108,20 @@ jobs:
             echo "chart accepted unrestricted or empty preparation egress"
             exit 1
           fi
+          # Request-pinned source knobs: presence when enabled, absence otherwise.
+          generation_rendered="$RUNNER_TEMP/atg-generation-rendered.yaml"
+          if grep -q 'ATG_TESTGEN_REQUEST_PINNED_SOURCE' "$generation_rendered"; then
+            echo "generation render must not enable request-pinned source by default"
+            exit 1
+          fi
+          "$RUNNER_TEMP/linux-amd64/helm" template ci deploy/standalone-atg --namespace atg-ci --values tests/component/standalone-atg-generation-ci-values.yaml \
+            --set testGeneration.requestPinnedSource=true --set testGeneration.sourceCAConfigMap=atg-git-ca > "$RUNNER_TEMP/atg-request-pinned-rendered.yaml"
+          grep -A1 'ATG_TESTGEN_REQUEST_PINNED_SOURCE' "$RUNNER_TEMP/atg-request-pinned-rendered.yaml" | grep -q 'value: "true"'
+          grep -A1 'ATG_TESTGEN_SOURCE_CA_CONFIG_MAP' "$RUNNER_TEMP/atg-request-pinned-rendered.yaml" | grep -q 'value: "atg-git-ca"'
+          if grep -q 'ATG_TESTGEN_SOURCE_CA_CONFIG_MAP' "$generation_rendered"; then
+            echo "source CA env must be absent when sourceCAConfigMap is unset"
+            exit 1
+          fi
       - name: Race tests
         working-directory: services/control
         run: make race

@@ -392,6 +392,28 @@ func maxDuration(seconds, fallback int64) int64 {
 	return fallback
 }
 
+// volumeMountFor returns the named mount on the single worker container, or
+// nil when the container has no such mount.
+func volumeMountFor(job *batchv1.Job, name string) *corev1.VolumeMount {
+	for i, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if mount.Name == name {
+			return &job.Spec.Template.Spec.Containers[0].VolumeMounts[i]
+		}
+	}
+	return nil
+}
+
+// envValueFor returns the value of the named plain env var, or "" when the
+// container does not define it with a literal value.
+func envValueFor(job *batchv1.Job, name string) string {
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == name && env.Value != "" {
+			return env.Value
+		}
+	}
+	return ""
+}
+
 func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Job, error) {
 	if options.network == "bridge" && len(e.config.Egress) == 0 {
 		return nil, errors.New("worker egress policy is required")
@@ -479,11 +501,13 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	created, err := e.client.BatchV1().Jobs(e.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		got, getErr := e.client.BatchV1().Jobs(e.config.Namespace).Get(ctx, name, metav1.GetOptions{})
+		caConfigured := volumeMountFor(got, "source-ca") != nil && envValueFor(got, "GIT_SSL_CAINFO") == "/etc/atg-source-ca/ca.crt"
 		if getErr != nil || got.Annotations[logicalNameAnnotation] != options.name || len(got.Spec.Template.Spec.Containers) != 1 ||
 			got.Spec.Template.Spec.Containers[0].Image != e.config.Image ||
 			!apiequality.Semantic.DeepEqual(got.Spec.Template.Spec.NodeSelector, e.config.NodeSelector) ||
 			got.Spec.Template.Annotations[workerPIDsAnnotation] != "enabled" ||
-			got.Spec.Template.Annotations[crioUnifiedPIDsWorker] != fmt.Sprintf("pids.max=%d", options.pids) {
+			got.Spec.Template.Annotations[crioUnifiedPIDsWorker] != fmt.Sprintf("pids.max=%d", options.pids) ||
+			caConfigured != (e.config.SourceCAConfigMap != "") {
 			return nil, errors.New("existing worker Job identity conflicts")
 		}
 		return got, nil

@@ -119,6 +119,7 @@ func (r Run) encodeAdmissionDocuments() (json.RawMessage, error) {
 		"contract": "atg.request", "version": "1.0", "mode": "full", "request_id": requestID, "run_id": r.RunID,
 		"submitted_at": r.CreatedAt, "source": map[string]any{"identity": source, "locator": "urn:atg:submission:" + sourceDigest, "content_digest": sourceDigest},
 		"repository": repository, "environment": environment, "objective_ids": []string{a.Objective.ID},
+		"issue_iid":    r.Request.IssueIID,
 		"requested_by": a.Principal.RequesterID, "tenant_id": a.Principal.TenantID, "authorization_ref": a.Principal.AuthorizationRef,
 		"requested_capabilities": a.Capabilities,
 	}
