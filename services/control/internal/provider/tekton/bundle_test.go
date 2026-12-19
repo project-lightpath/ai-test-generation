@@ -14,7 +14,7 @@ import (
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
-var sourceBundleDigestPattern = regexp.MustCompile(`^quay\.io/rh-ee-tstetson/atg-control@sha256:[a-f0-9]{64}$`)
+var sourceBundleDigestPattern = regexp.MustCompile(`^[a-z0-9.\-]+/atg-control@sha256:[a-f0-9]{64}$`)
 
 func TestSourceCheckoutTaskMatchesPinnedBundle(t *testing.T) {
 	_, sourceFile, _, ok := runtime.Caller(0)

@@ -229,8 +229,10 @@ make -C services/control build
 
 One recipe, dependency base and entrypoint serve local and eventual Tekton
 execution. There is no local-specific image variant. No login/push is necessary;
-`quay.io/rh-ee-tstetson` is only an available development destination if remote
-distribution is later needed. Public base-image pulls are not publishing.
+an approved development registry is only an available destination if remote
+distribution is later needed — its identity is environment-specific and lives
+in the Git-ignored `.kilo/` lab configuration, not in tracked files. Public
+base-image pulls are not publishing.
 Only the rootless Linux Podman engine adapter is implemented at present; on
 macOS this uses its Linux VM. Readiness probes actual cgroup/UID/image behavior
 and the offline profile's nested network namespace capability.

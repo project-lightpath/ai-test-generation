@@ -198,7 +198,7 @@ preserve; it does not gate standalone ATG deployment work.
     before worker Pod creation. After approval to publish an ATG-owned bundle,
     `workers/tekton/tasks/atg-source-checkout.yaml` was packaged with Tekton CLI
     v0.47.1 and published under tag
-    `quay.io/rh-ee-tstetson/atg-control:flpath-5195-atg-source-checkout-20261216`.
+    `atg-control:flpath-5195-atg-source-checkout-20261216`.
     The checked-in lock binds Task SHA-256
     `sha256:6c610cd54513f067637fdf16e5bc01dcb7857f037316a678a2adbfccdbd1f484`
     to bundle digest
@@ -430,9 +430,12 @@ profile-limited probes and the pinned-SDK suite, with worker-side credential
 redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
-- Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
-- Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
-- Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
+Image identities below are recorded by digest; the publication registry
+is environment-specific and lives in the Git-ignored `.kilo/` lab
+configuration, not in this tracked document.
+- Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
+- Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
+- Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
 
 These tags record the direct-Job checkpoint, not the latest verified controller
 image or the planned Tekton backend. Commits `efbcfdd` and `cbcc933` fixed
@@ -459,7 +462,7 @@ without increasing that budget: Analyze is now limited to four facts, two
 citations per fact, and bounded concise text; Code returns at most two new test
 files, each capped at 4 KiB. The pinned-SDK tests, network-disabled image suite,
 and worker probes passed. The final amd64 worker is
-`quay.io/rh-ee-tstetson/atg-control@sha256:30b6c953e79eb2d6462f4ed41f14bbc25f501d8c9cf8dd9d2eafe89e20502684`
+`atg-control@sha256:30b6c953e79eb2d6462f4ed41f14bbc25f501d8c9cf8dd9d2eafe89e20502684`
 (`flpath-5195-generation-analyze-tight-935fee0-amd64`). It completed the fresh
 direct-Job run `testgen-run-d9893aeebbf075c7f22bdd246b641ab8` against profile
 `ssc-java17-maven@1.0.10`, digest
@@ -497,7 +500,7 @@ The request-carried source contract is implemented (commit `e4f02ab`), and the
 TSSC consumer now submits the resolved checkout revision with a canonical
 objective under the deployed admission principal. Controller image
 `flpath-5195-request-pinned-ca19b75-amd64` (built from the pre-rebase twin of `e4f02ab`; the content is identical):
-`quay.io/rh-ee-tstetson/atg-control@sha256:bb847cacc135226a9515d653bccacabbaf6ee5e1386b3e0936f631d6add1face`
+`atg-control@sha256:bb847cacc135226a9515d653bccacabbaf6ee5e1386b3e0936f631d6add1face`
 (chart knob `testGeneration.requestPinnedSource`/`sourceCAConfigMap` in commit
 `2b89f70`). The execution and generation worker images are unchanged from the
 digests recorded above, so only the controller image rotates.
