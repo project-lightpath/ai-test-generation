@@ -13,6 +13,13 @@ Use GitOps for shared environments. Keep credentials in approved secret referenc
 
 ## Standalone ATG Lab
 
+The controller manages its own worker Jobs directly (the `kubeengine`
+backend): each execution and generation worker is a Kubernetes Job the
+controller creates, observes, seals, and reclaims via a TTL. This is the
+deployed backend; the `internal/provider/tekton` package is a separate
+portability track and is not selected. The TSSC demo's Tekton pipelines
+orchestrate the consumer side and call this controller over HTTP.
+
 The `standalone-atg` chart installs the controller Deployment and Service,
 namespace-scoped Job/PVC/NetworkPolicy permissions, TokenReview and
 SubjectAccessReview permissions, and separate controller/worker service

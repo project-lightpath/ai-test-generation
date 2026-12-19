@@ -47,13 +47,32 @@ target fails instead of silently skipping when the variable is unset. The
 [disposable PostgreSQL recipe](../../deploy/development-harness/README.md#postgresql-integration-tests)
 includes startup, readiness, CI profile/asset settings, and cleanup. The quality
 flow uses test-only authorization and evidence adapters and seeds terminal task
-records, so it verifies the API and durable decision boundary without claiming a
-production quality adapter. `internal/testkit` contains only deterministic
+records, so it verifies the API and durable decision boundary without claiming
+a production quality adapter. `internal/testkit` contains only deterministic
 development/test substitutes; the production executable does not import or
-select them. Kubernetes Jobs are the selected worker primitive.
-`internal/provider/tekton`
-is retained as an offline historical adapter fixture, not the selected backend.
-See [`flpath-5048-runtime.md`](../../docs/architecture/flpath-5048-runtime.md)
+select them.
+
+**Execution backends.** Three distinct roles exist and must not be conflated:
+
+- **Managed workers (deployed backend):** the controller directly creates
+  and manages Kubernetes Jobs for both the Maven execution worker and the
+  model-call generation worker (`internal/provider/kubeengine`). The
+  controller owns the full lifecycle — suspend, start, observe, collect,
+  seal, reclaim — with admission binding, receipt gates, and a finished-Job
+  TTL. All retained validation evidence (including both MR runs) used this
+  backend.
+- **Tekton provider (portability track):** `internal/provider/tekton` holds
+  a renderer, namespaced API client, and TaskRun-result persistence, tested
+  against deterministic API fakes. It is not selected by the production
+  executable; a future backend selection would wire it behind the same
+  provider contract.
+- **TSSC pipelines (consumer side):** the demo's own Tekton pipelines
+  orchestrate clone → package → ATG submission → re-run → open-pr. The ATG
+  consumer runs inside a Tekton TaskRun on the TSSC cluster and talks to
+  ATG over HTTP; ATG's workers are never Tekton TaskRuns.
+
+Kubernetes Jobs are the selected worker primitive. See
+[`flpath-5048-runtime.md`](../../docs/architecture/flpath-5048-runtime.md)
 for the selected control boundary and
 [`repository-layout.md`](../../docs/architecture/repository-layout.md#provisional-phase-runtime-boundaries)
 for phase-language and harness guidance.

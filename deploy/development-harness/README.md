@@ -1307,12 +1307,21 @@ lifecycle/reconciliation with Kubernetes Jobs for individual attempts. This does
 not prove a live Job backend; retain the required isolation, recovery, and evidence
 gates during implementation.
 
-## Historical Tekton Boundary
+## Tekton Portability Boundary
 
-Tekton was evaluated as a candidate, but is not selected for the ATG service MVP.
-The notes below describe its existing offline adapter and are retained as boundary
-design input; implement the equivalent checks for Kubernetes Jobs rather than
-promoting Tekton to the production backend:
+**What runs today:** the deployed ATG backend is managed Kubernetes Jobs
+(`internal/provider/kubeengine`) — the controller creates, observes, seals,
+and TTL-reclaims each worker Job. All retained validation evidence used this
+backend. The TSSC demo's own Tekton pipelines orchestrate its side (clone →
+package → ATG consumer → re-run → open-pr) but call ATG over HTTP; ATG's
+workers are never Tekton TaskRuns.
+
+**The Tekton provider** (`internal/provider/tekton`) is the portability track:
+a renderer, namespaced API client, and TaskRun-result persistence tested
+against deterministic fakes — not selected by the production executable.
+A FLPATH-5195 decision records Tekton for new OpenShift provider work on
+that separate track. The boundary notes below remain design input; implement
+the equivalent checks for any future backend, Kubernetes Jobs or Tekton:
 
 - The controller supplies an authorized task/attempt intent, immutable
   specification digest, stable submission token, and approved profile reference.
