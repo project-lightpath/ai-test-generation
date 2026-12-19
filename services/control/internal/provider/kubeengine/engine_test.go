@@ -241,6 +241,39 @@ func TestGenerationProbeMountsCredentialReadOnlyForReadinessValidation(t *testin
 	}
 }
 
+func TestSourceCAConfigMapBindsGitTrustStore(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.SourceCAConfigMap = "atg-git-ca"
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "ca-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := job.Spec.Template.Spec
+	var foundVolume, foundMount, foundEnv bool
+	for _, volume := range pod.Volumes {
+		if volume.Name == "source-ca" && volume.ConfigMap != nil && volume.ConfigMap.Name == "atg-git-ca" && len(volume.ConfigMap.Items) == 1 && volume.ConfigMap.Items[0].Key == "ca.crt" {
+			foundVolume = true
+		}
+	}
+	for _, mount := range pod.Containers[0].VolumeMounts {
+		if mount.Name == "source-ca" && mount.MountPath == "/etc/atg-source-ca" && mount.ReadOnly {
+			foundMount = true
+		}
+	}
+	for _, env := range pod.Containers[0].Env {
+		if env.Name == "GIT_SSL_CAINFO" && env.Value == "/etc/atg-source-ca/ca.crt" {
+			foundEnv = true
+		}
+	}
+	if !foundVolume || !foundMount || !foundEnv {
+		t.Fatalf("source CA binding incomplete: volume=%t mount=%t env=%t", foundVolume, foundMount, foundEnv)
+	}
+}
+
 func TestWorkerJobCreationIsSuspendedUntilExplicitStart(t *testing.T) {
 	engine := newTestEngine(t)
 	job, err := engine.createJob(t.Context(), jobOptions{
@@ -444,3 +477,96 @@ func TestCreateJobRejectsSchedulerRequestAbovePhaseLimit(t *testing.T) {
 }
 
 func protocolPtr(value corev1.Protocol) *corev1.Protocol { return &value }
+
+func TestJobReuseRejectsPreCAWorker(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.SourceCAConfigMap = "atg-git-ca"
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "reuse-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a suspended Job created before the CA config existed: strip the
+	// source-ca mount and env from the stored Job, then attempt reuse via the
+	// AlreadyExists path. The fake client deep-copies on Get, so the stored
+	// object must be updated through the client itself.
+	stored, err := engine.client.BatchV1().Jobs("workers").Get(t.Context(), job.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored = stored.DeepCopy()
+	container := &stored.Spec.Template.Spec.Containers[0]
+	mounts := container.VolumeMounts[:0]
+	for _, mount := range container.VolumeMounts {
+		if mount.Name != "source-ca" {
+			mounts = append(mounts, mount)
+		}
+	}
+	container.VolumeMounts = mounts
+	env := container.Env[:0]
+	for _, e := range container.Env {
+		if e.Name != "GIT_SSL_CAINFO" {
+			env = append(env, e)
+		}
+	}
+	container.Env = env
+	if _, err := engine.client.BatchV1().Jobs("workers").Update(t.Context(), stored, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.createJob(t.Context(), jobOptions{
+		name: "reuse-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	}); err == nil || !strings.Contains(err.Error(), "identity conflicts") {
+		t.Fatalf("pre-CA Job reuse must conflict: %v", err)
+	}
+}
+
+func TestCreateJobSetsWorkerTTLWhenConfigured(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.WorkerTTLSeconds = 3600
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "ttl-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != 3600 {
+		t.Fatalf("worker TTL not set on the Job: %#v", job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestCreateJobOmitsWorkerTTLWhenDisabled(t *testing.T) {
+	engine := newTestEngine(t)
+	engine.config.WorkerTTLSeconds = 0
+	job, err := engine.createJob(t.Context(), jobOptions{
+		name: "no-ttl-probe", network: "none", command: []string{"probe"}, pids: 128,
+		memory: resource.MustParse("1Gi"), cpu: resource.MustParse("1"),
+		workSize: resource.MustParse("64Mi"), tempSize: resource.MustParse("16Mi"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Spec.TTLSecondsAfterFinished != nil {
+		t.Fatalf("disabled worker TTL must stay unset: %#v", job.Spec.TTLSecondsAfterFinished)
+	}
+}
+
+func TestNewRejectsSubMinuteWorkerTTL(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	_, err := New(Config{
+		RESTConfig: &rest.Config{}, Client: client, Namespace: "workers", ServiceAccount: "worker",
+		Image: "registry.example/worker@sha256:" + strings.Repeat("a", 64), WorkerLabel: "generation-v8", WorkerHarness: "pydantic_ai",
+		RequiredSCC: "restricted-v2", PodPIDsLimit: 128, PIDLimitMode: PIDLimitModeCRIOLab,
+		NodeSelector:     map[string]string{"node-role.kubernetes.io/atg-worker": ""},
+		WorkerTTLSeconds: 30,
+	}, nil)
+	if err == nil {
+		t.Fatal("sub-minute worker TTL must be rejected")
+	}
+}

@@ -852,6 +852,113 @@ func fixture(t *testing.T) (*Worker, testgenflow.WorkRequest, *memoryStore) {
 	return w, r, s
 }
 
+func TestRequestPinnedSourceBinding(t *testing.T) {
+	p := unitProfile(t)
+	s := &memoryStore{objects: map[string][]byte{}}
+	w, err := New(Config{Profile: p, Artifacts: s, RequestPinnedSource: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.imageID = "sha256:" + strings.Repeat("a", 64)
+	if _, err = s.Put(context.Background(), p.raw); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := s.Put(context.Background(), boundProfile(p, w.imageID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.boundDigest.Store(bound.Digest)
+	requestCommit := strings.Repeat("e", 40)
+	r := testgenflow.WorkRequest{RunID: "request-pinned-run", IdempotencyKey: "request-pinned-run:source", Request: testgenflow.Request{RepositoryURL: SourceURL, Revision: requestCommit, BaseBranch: "main", Subdirectory: ".", ProfileID: p.ID, ProfileVersion: p.Version, ProfileDigest: w.ProfileDigest(), InputMode: "model_generation", CompletionMode: "patch_only"}}
+	if err := w.validateRequest(r); err != nil {
+		t.Fatalf("request-pinned validation rejected a bound request: %v", err)
+	}
+	if subject := w.executionSubjectFor(r); subject.commit != requestCommit || subject.name != "" {
+		t.Fatalf("request-pinned subject = %#v", subject)
+	}
+	r.ResolvedCommit = strings.Repeat("f", 40)
+	if err := w.validateRequest(r); err == nil {
+		t.Fatal("request-pinned validation accepted a resolved commit that differs from the request revision")
+	}
+	r.ResolvedCommit = requestCommit
+	r.Request.RepositoryURL = "https://other.example.invalid/source.git"
+	if err := w.validateRequest(r); err == nil {
+		t.Fatal("request-pinned validation accepted a request outside the profile origin")
+	}
+	r.Request.RepositoryURL = SourceURL
+	r.Request.VerifyCommit = true
+	if err := w.validateRequest(r); err == nil {
+		t.Fatal("request-pinned validation accepted commit signature verification outside the supported profile")
+	}
+	if _, err := New(Config{Profile: pairProfile(t), Artifacts: s, RequestPinnedSource: true}); err == nil {
+		t.Fatal("request-pinned source accepted a differential pair profile")
+	}
+}
+
+func TestRequestPinnedSourceSealsRetainedEvidenceAtRequestRevision(t *testing.T) {
+	p := unitProfile(t)
+	s := &memoryStore{objects: map[string][]byte{}}
+	w, err := New(Config{Profile: p, Artifacts: s, RequestPinnedSource: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.imageID = "sha256:" + strings.Repeat("a", 64)
+	if _, err = s.Put(context.Background(), p.raw); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := s.Put(context.Background(), boundProfile(p, w.imageID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.boundDigest.Store(bound.Digest)
+	// The request revision deliberately differs from the profile pin: this is
+	// the non-degenerate request-pinned case the receipt gate must accept.
+	requestCommit := strings.Repeat("e", 40)
+	r := testgenflow.WorkRequest{RunID: "request-pinned-receipt-run", IdempotencyKey: "request-pinned-receipt-run:source", Request: testgenflow.Request{RepositoryURL: SourceURL, Revision: requestCommit, BaseBranch: "main", Subdirectory: ".", ProfileID: p.ID, ProfileVersion: p.Version, ProfileDigest: w.ProfileDigest(), InputMode: "model_generation", CompletionMode: "patch_only"}}
+	f := &pairEngine{
+		t: t, jobs: map[string]*pairJob{},
+		filesBySubject: map[string]map[string][]byte{
+			"": {"exit": []byte("0\n"), "source-identity": []byte(requestCommit + "\ntree\n"), "source.tar.gz": []byte("source snapshot"), "toolchain": []byte("java17 maven"), "command.log": []byte("source checkout")},
+		},
+	}
+	w.exec = f.run
+	commit, err := w.ResolveSource(context.Background(), r)
+	if err != nil || commit != requestCommit {
+		t.Fatalf("request-pinned source resolution: %q %v", commit, err)
+	}
+	for _, call := range f.calls {
+		if call[0] == "create" && call[len(call)-1] != requestCommit {
+			t.Fatalf("source container not pinned to the request revision: %v", call)
+		}
+	}
+	refs, err := w.RunEvidence(context.Background(), r.RunID)
+	if err != nil || len(refs) != 1 {
+		t.Fatalf("request-pinned receipt must be retained for the request revision: %v %v", refs, err)
+	}
+	// The retained evidence must carry the request revision, not the profile pin.
+	retained, err := s.Get(context.Background(), refs[0], 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := struct {
+		SourceCommit string `json:"source_commit"`
+		Subject      string `json:"subject"`
+	}{}
+	if err := json.Unmarshal(retained, &evidence); err != nil {
+		t.Fatal(err)
+	}
+	if evidence.SourceCommit != requestCommit || evidence.Subject != "" {
+		t.Fatalf("retained evidence lost the request subject: commit=%q subject=%q", evidence.SourceCommit, evidence.Subject)
+	}
+	// The cancellation subject must reconstruct the request revision from the
+	// container labels (the pre-fix code reconstructed the profile commit).
+	for _, job := range f.jobs {
+		if subject := w.subjectFromState(job.state); subject.commit != requestCommit || subject.name != "" {
+			t.Fatalf("cancellation subject reconstructed from labels = %#v", subject)
+		}
+	}
+}
+
 func bundle(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()
 	var b bytes.Buffer

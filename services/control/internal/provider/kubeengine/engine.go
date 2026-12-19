@@ -65,6 +65,7 @@ type Config struct {
 	Egress                []networkingv1.NetworkPolicyEgressRule
 	ModelCredentialSecret string
 	ModelCredentialKey    string
+	SourceCAConfigMap     string
 	PodPIDsLimit          int
 	PIDLimitMode          string
 	NodeSelector          map[string]string
@@ -73,6 +74,11 @@ type Config struct {
 	CPURequest            string
 	MaxWork               string
 	MaxTemp               string
+	// WorkerTTLSeconds auto-deletes finished worker Jobs (and their pods)
+	// after they complete, bounding API-object accumulation from test runs.
+	// It must exceed the reconciliation window so sealed-evidence paths
+	// always observe the completed Job before cleanup; 0 disables the TTL.
+	WorkerTTLSeconds int32
 }
 
 type Executor interface {
@@ -95,6 +101,9 @@ func New(config Config, executor Executor) (*Engine, error) {
 	}
 	if config.PIDLimitMode != PIDLimitModeCRIOLab || len(config.NodeSelector) == 0 {
 		return nil, errors.New("Kubernetes worker requires an explicit CRI-O PID enforcer and worker node selector")
+	}
+	if config.WorkerTTLSeconds < 0 || config.WorkerTTLSeconds > 0 && config.WorkerTTLSeconds < 60 {
+		return nil, errors.New("Kubernetes worker TTL must be zero or at least one minute")
 	}
 	if config.WorkerLabel == "generation-v8" && config.WorkerHarness != "pydantic_ai" && config.WorkerHarness != "aider" {
 		return nil, errors.New("Kubernetes generation worker requires a supported harness identity")
@@ -391,6 +400,37 @@ func maxDuration(seconds, fallback int64) int64 {
 	return fallback
 }
 
+// volumeMountFor returns the named mount on the single worker container, or
+// nil when the container has no such mount.
+func volumeMountFor(job *batchv1.Job, name string) *corev1.VolumeMount {
+	for i, mount := range job.Spec.Template.Spec.Containers[0].VolumeMounts {
+		if mount.Name == name {
+			return &job.Spec.Template.Spec.Containers[0].VolumeMounts[i]
+		}
+	}
+	return nil
+}
+
+// envValueFor returns the value of the named plain env var, or "" when the
+// container does not define it with a literal value.
+func envValueFor(job *batchv1.Job, name string) string {
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == name && env.Value != "" {
+			return env.Value
+		}
+	}
+	return ""
+}
+
+// ttlSeconds returns the finished-Job TTL pointer, nil when disabled.
+func (e *Engine) ttlSeconds() *int32 {
+	if e.config.WorkerTTLSeconds <= 0 {
+		return nil
+	}
+	ttl := e.config.WorkerTTLSeconds
+	return &ttl
+}
+
 func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Job, error) {
 	if options.network == "bridge" && len(e.config.Egress) == 0 {
 		return nil, errors.New("worker egress policy is required")
@@ -431,6 +471,17 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "GIT_CONFIG", "SCM_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "OPENAI_API_KEY"} {
 		env = append(env, corev1.EnvVar{Name: key, Value: ""})
 	}
+	if e.config.SourceCAConfigMap != "" {
+		// Trust anchor for cloning the request-bound repository origin over
+		// TLS (for example a lab Git route with a private certificate
+		// authority). The worker harness verifies the fetched commit against
+		// the request revision regardless of the transport trust store.
+		volumes = append(volumes, corev1.Volume{Name: "source-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: e.config.SourceCAConfigMap}, Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+		}}})
+		mounts = append(mounts, corev1.VolumeMount{Name: "source-ca", MountPath: "/etc/atg-source-ca", ReadOnly: true})
+		env = append(env, corev1.EnvVar{Name: "GIT_SSL_CAINFO", Value: "/etc/atg-source-ca/ca.crt"})
+	}
 	if e.config.ModelCredentialSecret != "" && e.config.WorkerLabel == "generation-v8" {
 		volumes = append(volumes, corev1.Volume{Name: "model-credential", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: e.config.ModelCredentialSecret, Items: []corev1.KeyToPath{{Key: e.config.ModelCredentialKey, Path: "credential"}}, DefaultMode: int32ptr(0o440)}}})
 		mounts = append(mounts, corev1.VolumeMount{Name: "model-credential", MountPath: "/run/atg-secret/credential", SubPath: "credential", ReadOnly: true})
@@ -455,6 +506,7 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: annotations}, Spec: batchv1.JobSpec{
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &deadline, Parallelism: &parallelism, Completions: &completions,
 		CompletionMode: &completionMode, Suspend: boolptr(true),
+		TTLSecondsAfterFinished: e.ttlSeconds(),
 		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: workerAnnotations}, Spec: corev1.PodSpec{
 			ServiceAccountName: e.config.ServiceAccount, AutomountServiceAccountToken: boolptr(false), RestartPolicy: corev1.RestartPolicyNever, TerminationGracePeriodSeconds: int64ptr(10),
 			ImagePullSecrets: e.config.ImagePullSecrets, NodeSelector: e.config.NodeSelector, SecurityContext: &corev1.PodSecurityContext{RunAsNonRoot: boolptr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, Volumes: volumes,
@@ -467,11 +519,13 @@ func (e *Engine) createJob(ctx context.Context, options jobOptions) (*batchv1.Jo
 	created, err := e.client.BatchV1().Jobs(e.config.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		got, getErr := e.client.BatchV1().Jobs(e.config.Namespace).Get(ctx, name, metav1.GetOptions{})
+		caConfigured := volumeMountFor(got, "source-ca") != nil && envValueFor(got, "GIT_SSL_CAINFO") == "/etc/atg-source-ca/ca.crt"
 		if getErr != nil || got.Annotations[logicalNameAnnotation] != options.name || len(got.Spec.Template.Spec.Containers) != 1 ||
 			got.Spec.Template.Spec.Containers[0].Image != e.config.Image ||
 			!apiequality.Semantic.DeepEqual(got.Spec.Template.Spec.NodeSelector, e.config.NodeSelector) ||
 			got.Spec.Template.Annotations[workerPIDsAnnotation] != "enabled" ||
-			got.Spec.Template.Annotations[crioUnifiedPIDsWorker] != fmt.Sprintf("pids.max=%d", options.pids) {
+			got.Spec.Template.Annotations[crioUnifiedPIDsWorker] != fmt.Sprintf("pids.max=%d", options.pids) ||
+			caConfigured != (e.config.SourceCAConfigMap != "") {
 			return nil, errors.New("existing worker Job identity conflicts")
 		}
 		return got, nil

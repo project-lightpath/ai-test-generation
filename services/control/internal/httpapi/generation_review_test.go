@@ -284,6 +284,53 @@ func TestCanonicalAdmissionUsesAuthenticatedPrincipalAndPinnedSource(t *testing.
 	}
 }
 
+func TestCanonicalAdmissionAcceptsIssueLinkageAndRequestPinnedRevision(t *testing.T) {
+	f := newGenerationReviewTestAPI(t)
+	f.api.Config.AdmissionPrincipal = testgenflow.AdmissionPrincipal{RequesterID: "local-operator", TenantID: "demo-team", AuthorizationRef: "local-test-policy"}
+	f.api.Config.RequestPinnedSource = true
+	token := f.api.Config.BearerToken
+	objective := `"canonical_objective":{"contract":"atg.objective","version":"1.0","objective_id":"objective-request-pinned","statement":"Verify the request-bound source","kind":"coverage","priority":"medium","acceptance":["The generated tests pass on the submitted source"],"evidence_refs":[]}`
+	create := func(body, key string) *httptest.ResponseRecorder {
+		return testGenerationRequest(f.handler, http.MethodPost, "/test-generation-runs", body, key, token)
+	}
+	if response := create(`{`+objective+`,"requested_capabilities":["local-test-generation"]}`, "request-pinned-missing-revision"); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "revision_required") {
+		t.Fatalf("missing request revision status = %d %s", response.Code, response.Body.String())
+	}
+	if response := create(`{`+objective+`,"revision":"not-a-commit","requested_capabilities":["local-test-generation"]}`, "request-pinned-invalid-revision"); response.Code != http.StatusBadRequest || len(f.repository.runs) != 0 {
+		t.Fatalf("invalid request revision status = %d %s", response.Code, response.Body.String())
+	}
+	revision := strings.Repeat("e", 40)
+	response := create(`{`+objective+`,"issue_iid":"42","revision":"`+revision+`","requested_capabilities":["local-test-generation"]}`, "request-pinned")
+	var body TestGenerationResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != http.StatusCreated {
+		t.Fatalf("request-pinned admission status = %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	run := body.Run
+	if run.Request.Revision != revision || run.Request.RepositoryURL != f.api.Config.RepositoryURL || run.Request.IssueIID != "42" || run.Request.ProfileID != f.api.Config.ProfileID {
+		t.Fatalf("request-pinned run lost its request identity: %#v", run.Request)
+	}
+	var docs struct {
+		Request struct {
+			Repository struct{ ID, Version string }
+		}
+		Result struct{ Status string }
+	}
+	if err := json.Unmarshal(run.Admission, &docs); err != nil || docs.Result.Status != "admitted" || docs.Request.Repository.ID != f.api.Config.RepositoryURL || docs.Request.Repository.Version != revision {
+		t.Fatalf("admission did not bind the request-carried revision: %s (%v)", run.Admission, err)
+	}
+	if replay := create(`{`+objective+`,"issue_iid":"42","revision":"`+strings.Repeat("f", 40)+`","requested_capabilities":["local-test-generation"]}`, "request-pinned"); replay.Code != http.StatusConflict {
+		t.Fatalf("changed revision reused idempotency key: %d %s", replay.Code, replay.Body.String())
+	}
+
+	f.api.Config.RequestPinnedSource = false
+	if response := create(`{`+objective+`,"revision":"`+revision+`","requested_capabilities":["local-test-generation"]}`, "pinned-rejects-revision"); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "unsupported_revision_option") {
+		t.Fatalf("profile-pinned deployment accepted a caller revision: %d %s", response.Code, response.Body.String())
+	}
+	if response := create(`{`+objective+`,"issue_iid":"43","requested_capabilities":["local-test-generation"]}`, "pinned-accepts-issue"); response.Code != http.StatusCreated {
+		t.Fatalf("profile-pinned canonical admission rejected the issue linkage: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestGenerationReviewIdentityIsServerOwnedAndPlanApprovalResumesRun(t *testing.T) {
 	f := newGenerationReviewTestAPI(t)
 	run := f.planCheckpoint(t)

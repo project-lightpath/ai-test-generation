@@ -229,8 +229,10 @@ make -C services/control build
 
 One recipe, dependency base and entrypoint serve local and eventual Tekton
 execution. There is no local-specific image variant. No login/push is necessary;
-`quay.io/rh-ee-tstetson` is only an available development destination if remote
-distribution is later needed. Public base-image pulls are not publishing.
+an approved development registry is only an available destination if remote
+distribution is later needed — its identity is environment-specific and is
+provided in an ignored local configuration file, never in tracked files.
+Public base-image pulls are not publishing.
 Only the rootless Linux Podman engine adapter is implemented at present; on
 macOS this uses its Linux VM. Readiness probes actual cgroup/UID/image behavior
 and the offline profile's nested network namespace capability.
@@ -255,7 +257,7 @@ Configure and launch the service, reusing the same database password:
 export ATG_MODE=local-development
 export ATG_LISTEN_ADDR=127.0.0.1:18080
 export ATG_DATABASE_URL="postgres://atg:${ATG_LOCAL_DB_PASSWORD:?}@127.0.0.1:55432/atg?sslmode=disable"
-export ATG_ARTIFACT_ROOT="$PWD/.kilo/local-execution-artifacts"
+export ATG_ARTIFACT_ROOT="$PWD/.local/artifacts"
 export ATG_LOCAL_PROFILE="$PWD/workers/java17-maven/profile-unit.json"
 export ATG_LOCAL_ENGINE=podman
 export ATG_LOCAL_IMAGE=localhost/atg-java17-maven-v3:local
@@ -332,9 +334,9 @@ lowercase XML deposit behavior, and independently verifies retained patches,
 XML inventories and hashes over authenticated HTTP:
 
 ```bash
-python3 scripts/validate_local_execution.py --output .kilo/local-validation.json
+python3 scripts/validate_local_execution.py --output .local/local-validation.json
 python3 scripts/validate_local_execution.py --cancel-after-baseline-start \
-  --timeout-seconds 120 --output .kilo/local-cancellation.json
+  --timeout-seconds 120 --output .local/local-cancellation.json
 ```
 
 Each output path must be new. `--run-id <id>` verifies/observes an existing run
@@ -399,8 +401,8 @@ tests. The API/controller was killed during the baseline and restarted; the
 same OCI baseline worker completed, without a replacement. A second run was
 cancelled during Maven and retained partial evidence plus confirmed termination.
 The client verified 65 artifacts for the successful run. Local validation
-summaries remain under ignored `.kilo/`; these are not production-durable or
-published evidence. The earlier cluster probe below remains separate evidence.
+summaries live in an ignored local directory; these are not production-durable
+or published evidence. The earlier cluster probe below remains separate evidence.
 
 ## Live Control-Service Smoke Test
 
@@ -1305,12 +1307,21 @@ lifecycle/reconciliation with Kubernetes Jobs for individual attempts. This does
 not prove a live Job backend; retain the required isolation, recovery, and evidence
 gates during implementation.
 
-## Historical Tekton Boundary
+## Tekton Portability Boundary
 
-Tekton was evaluated as a candidate, but is not selected for the ATG service MVP.
-The notes below describe its existing offline adapter and are retained as boundary
-design input; implement the equivalent checks for Kubernetes Jobs rather than
-promoting Tekton to the production backend:
+**What runs today:** the deployed ATG backend is managed Kubernetes Jobs
+(`internal/provider/kubeengine`) — the controller creates, observes, seals,
+and TTL-reclaims each worker Job. All retained validation evidence used this
+backend. The TSSC demo's own Tekton pipelines orchestrate its side (clone →
+package → ATG consumer → re-run → open-pr) but call ATG over HTTP; ATG's
+workers are never Tekton TaskRuns.
+
+**The Tekton provider** (`internal/provider/tekton`) is the portability track:
+a renderer, namespaced API client, and TaskRun-result persistence tested
+against deterministic fakes — not selected by the production executable.
+A FLPATH-5195 decision records Tekton for new OpenShift provider work on
+that separate track. The boundary notes below remain design input; implement
+the equivalent checks for any future backend, Kubernetes Jobs or Tekton:
 
 - The controller supplies an authorized task/attempt intent, immutable
   specification digest, stable submission token, and approved profile reference.

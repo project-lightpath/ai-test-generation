@@ -22,6 +22,10 @@ workers:
   executionImage: ""
   reportReaderImage: ""
   requiredSCC: restricted-v2
+  # Seconds after a worker Job finishes before Kubernetes reclaims it and its
+  # pods. Zero disables the TTL. Must exceed the reconciliation window so sealed
+  # evidence is always observed before cleanup.
+  ttlSeconds: 3600
 
 database:
   secretName: ""
@@ -91,6 +95,12 @@ testGeneration:
   tenantID: ""
   admissionAuthorizationRef: ""
   baseBranch: main
+  # When true, callers must carry the immutable source revision per request;
+  # the profile continues to pin the repository origin.
+  requestPinnedSource: false
+  # Optional ConfigMap (key ca.crt) trusted by the execution worker when it
+  # clones the request-bound repository origin over TLS.
+  sourceCAConfigMap: ""
 
 authentication:
   apiAudience: atg-api

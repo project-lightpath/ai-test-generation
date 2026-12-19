@@ -5,7 +5,9 @@ revision baked into ATG's profile. This is **not valid validation of the TSSC
 demo target**: those independently pinned inputs can drift from the application
 TSSC actually checks out. TSSC uses local GitLab, while the ATG profile points
 to a different GitHub repository and commit. The opt-in consumer is implemented
-and applied, but no PipelineRun has been submitted. The next gate is to bind
+and applied, and a comment-triggered PipelineRun validated the full handoff
+(see the GitLab end-to-end validation checkpoint below). The earlier source
+binding gate is closed; the TSSC-target CVE differential is follow-on work.
 ATG's admitted source and execution to the actual TSSC checkout, not merely to
 make independently configured pins agree. Tekton provider work is partial
 portability work, not a prerequisite for this first TSSC demo; it is not
@@ -196,7 +198,7 @@ preserve; it does not gate standalone ATG deployment work.
     before worker Pod creation. After approval to publish an ATG-owned bundle,
     `workers/tekton/tasks/atg-source-checkout.yaml` was packaged with Tekton CLI
     v0.47.1 and published under tag
-    `quay.io/rh-ee-tstetson/atg-control:flpath-5195-atg-source-checkout-20261216`.
+    `atg-control:flpath-5195-atg-source-checkout-20261216`.
     The checked-in lock binds Task SHA-256
     `sha256:6c610cd54513f067637fdf16e5bc01dcb7857f037316a678a2adbfccdbd1f484`
     to bundle digest
@@ -376,8 +378,9 @@ preserve; it does not gate standalone ATG deployment work.
      GitHub commit `01a18a1b40e151ffcc1d7bef86bf335f87999750`, tree
      `c1e0a8d33a60ba807947cfef7802be076895ae72`; GitLab returns 404 for that
      commit. The trees differ. The fail-closed TSSC client must not submit this
-     pipeline as currently configured. No new GitLab issue has been created and
-     no TSSC PipelineRun has been submitted.
+     pipeline as currently configured. (Historical: this recorded the state
+     before the request-pinned contract; the GitLab end-to-end validation
+     checkpoint below records the completed handoff.)
   7. **Bind the actual TSSC checkout, then run the first TSSC PipelineRun.**
      The source identity must originate from the TSSC clone (repository origin,
      resolved commit, and tree) and be carried into ATG admission and the
@@ -427,9 +430,16 @@ profile-limited probes and the pinned-SDK suite, with worker-side credential
 redaction verified. The amd64 images are now published in the existing public
 Quay repository under fresh lab tags:
 
-- Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
-- Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
-- Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `quay.io/rh-ee-tstetson/atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
+Image identities below are recorded by digest; the publication registry
+is environment-specific. An operator provides it in an ignored local
+configuration file (never tracked): the registry identity, the three
+image digests (controller, Maven worker, generation worker), the
+execution/model egress rules, the source CA ConfigMap reference, and the
+published Tekton bundle reference. The tracked lab configuration under
+`deploy/lab/ocp-edge94/` (follow-on range) documents the full shape.
+- Controller (`flpath-5195-lab-control-fd87e4c-amd64`): `atg-control@sha256:f0cb196157496922af4942dd03dae51743fa2adbea665964d3ede94b44ae19a4` (CRI-O PID profile enforcement, worker-pool node selection, admission guard)
+- Maven worker (`flpath-5195-lab-maven-fd87e4c-amd64`): `atg-control@sha256:dcd384549bfb2d79214f4303ca92fc541a4f17153d2342c440f6b8effc0eb115`
+- Pydantic generation worker (`flpath-5195-lab-generation-fd87e4c-amd64`): `atg-control@sha256:8487be11be4f84b38c98b4e154c8fe927ee135681e7cc04feea8f6d0953235b4`
 
 These tags record the direct-Job checkpoint, not the latest verified controller
 image or the planned Tekton backend. Commits `efbcfdd` and `cbcc933` fixed
@@ -446,7 +456,9 @@ while the cluster DNS Service `172.30.0.10:53` forwards to DNS Pods listening on
 5353. A narrowly scoped lab override now allows the DNS Service IP on 53 and
 the `openshift-dns` endpoints on 53/5353, UDP/TCP. The next Job-backed run
 resolved GitHub and fetched the pinned source. These egress overrides are in
-the ignored `.kilo/atg-demo-values.yaml`, not yet a tracked lab profile.
+an ignored local values file; the tracked lab configuration
+under `deploy/lab/ocp-edge94/` lands with the follow-on enablement range,
+not this PR.
 
 Three subsequent fresh runs exposed output-token failures in Analyze and Code
 under the approved 8,192-token limit. The generation worker was tightened
@@ -454,7 +466,7 @@ without increasing that budget: Analyze is now limited to four facts, two
 citations per fact, and bounded concise text; Code returns at most two new test
 files, each capped at 4 KiB. The pinned-SDK tests, network-disabled image suite,
 and worker probes passed. The final amd64 worker is
-`quay.io/rh-ee-tstetson/atg-control@sha256:30b6c953e79eb2d6462f4ed41f14bbc25f501d8c9cf8dd9d2eafe89e20502684`
+`atg-control@sha256:30b6c953e79eb2d6462f4ed41f14bbc25f501d8c9cf8dd9d2eafe89e20502684`
 (`flpath-5195-generation-analyze-tight-935fee0-amd64`). It completed the fresh
 direct-Job run `testgen-run-d9893aeebbf075c7f22bdd246b641ab8` against profile
 `ssc-java17-maven@1.0.10`, digest
@@ -485,6 +497,97 @@ This run does not establish which worker backend is viable for the actual TSSC
 target. Tekton migration may remain a separate portability track, but the
 direct-Job path must first be exercised against source bound to TSSC's real
 checkout before it can serve as evidence for the first demo.
+
+### Request-pinned source deployment state (2026-12-17)
+
+The request-carried source contract is implemented (commit `e4f02ab`), and the
+TSSC consumer now submits the resolved checkout revision with a canonical
+objective under the deployed admission principal. Controller image
+`flpath-5195-request-pinned-ca19b75-amd64` (built from the pre-rebase twin of `e4f02ab`; the content is identical):
+`atg-control@sha256:bb847cacc135226a9515d653bccacabbaf6ee5e1386b3e0936f631d6add1face`
+(chart knob `testGeneration.requestPinnedSource`/`sourceCAConfigMap` in commit
+`2b89f70`). The execution and generation worker images are unchanged from the
+digests recorded above, so only the controller image rotates.
+
+Deployment and service configuration that is NOT reconstructed from tracked
+files, recorded here so a rebuild can restore it (the ignored local values
+and out-of-band secrets must be provided separately; the secret handling itself
+remains name-only in this document):
+
+- Helm release `atg-demo-run3` (namespace `atg-demo-flpath-5195`), upgraded from
+  an ignored local values file. That file remains the only
+  authoritative copy of the current values: controller digest
+  `sha256:bb847cac...`, `testGeneration.requestPinnedSource: true`,
+  `testGeneration.sourceCAConfigMap: atg-gitlab-ca`, and the execution-egress
+  addition `192.168.30.10/32:443` (the GitLab route VIP resolved in-cluster).
+  The pre-existing DNS egress rules are unchanged.
+- ConfigMap `atg-testgen-config` (same namespace), key `profile.json`, was
+  updated out-of-band to the GitLab single-revision profile
+  `ssc-java17-maven@1.0.6` pinned to repository
+  `https://gitlab-gitlab.apps.ocp-edge94.qe.lab.redhat.com/development/spring-boot-example-application.git`
+  at commit `8d08ccfff213d3046e3ad7e78e0bd4d43b800c6a`, with the seven-test
+  `StatementImportServiceTest` baseline inventory. Local copy:
+  an ignored local profile copy. Raw-profile digest
+  `sha256:c94f4e0a2d180fb7aa46e7abd579a28e070c24b884b7b05d7af2189b6383abfd`;
+  the server-bound profile digest (profile plus execution image) that requests
+  and the consumer must use is
+  `sha256:a0f5829eb6fdab67a2fa1c2bd2c2a0ae7181985b1464c051291776fa87e3b557`.
+  Helm does not reconcile this ConfigMap.
+- ConfigMap `atg-gitlab-ca` (same namespace), key `ca.crt`, created out-of-band
+  from the `ca-bundle.crt` key of `ssc-router-ca` in `tssc-app-ci`. The
+  execution worker mounts it read-only with `GIT_SSL_CAINFO` pointing at it so
+  the source clone trusts the lab route certificate.
+- Secret `atg-api-caller` in `tssc-app-ci` (authorized lab caller token) is
+  deliberately untracked; it must be recreated from the same credential
+  source, never committed.
+- The ATG repository branch carrying this work has no fork remote configured;
+  its commits are on the fork branch (a fork remote was added after this was
+  first written). The TSSC consumer bundle is
+  Argo-managed from `testetson22/tssc-validated-pattern` branch
+  `flpath-5195-tssc-atg-integration` through the `tekton-config`, `tekton-tasks`,
+  `tekton-pipelines`, and `tekton-triggers` Applications; the development
+  copies with the consumer's tests live on branch `tls-keycloak-tweaks` of
+  `testetson22/ssc-demo`.
+
+Validation-run state on GitLab issue 8 (notes 8-16): the consumer required four
+fixes on live evidence — Secret-workspace token symlinks, tolerance for the
+shared Maven task's untracked `maven-generate/settings.xml` build-support file,
+a PipelineRun-UID Task parameter (Tekton does not substitute
+`$(context.pipelineRun.uid)` in step env), and the server-bound profile digest
+above. A fifth fix matched the legacy unit pipeline's re-run semantics (`mvn
+test`, not `verify`: the application pom binds `**/*FT.java` to failsafe and
+those tests need an `APP_BASE_URL` no plain pipeline run provides; commit
+`dfcd4b7` in the pattern repo, `74483cd` in ssc-demo).
+
+**Checkpoint (2026-12-17, EnMaaS maintenance pause): the end-to-end GitLab
+demo integration is validated.** PipelineRun
+`agentic-test-generation-atg-issue-p5pfc` (issue 8, note 16) completed every
+task: clone → package → ATG consumer → unit re-run → open-pr. ATG run
+`testgen-run-43e34fe28b3e0c5c5b0f705707ed933b` completed against the actual
+TSSC checkout — request-carried revision `8d08ccff...` equals the resolved
+commit, bound to profile `ssc-java17-maven@1.0.6` digest `sha256:a0f5829e...`
+under canonical `tssc-unit-additive` admission — and produced test-only patch
+`sha256:0901c2da1940b82f8172d98e58ae3f8c7a75450e189d419e1cc383aa7e149c77`
+adding `src/test/java/com/redhat/lightwell/service/TransactionTransferInsufficientFundsTest.java`
+(test artifact `sha256:9fb35f36157c40834e92eef606e3dae0a94469559787b7b1ff0f428318507207`,
+result manifest `sha256:43c08331bed02779e22be6231e31bf293400d5f82676d88f2eff9459f84b458d`,
+`cleanup_confirmed: true`). The consumer verified and applied the patch, the
+unit re-run passed, and GitLab MR 2
+(`ai-tests/generated-1797545413` -> `main`, "Add AI-generated unit tests") was
+opened referencing issue 8. The MR is left open for human review.
+
+Repeatability and known limits at this checkpoint: a second ATG run
+(`testgen-run-60512dba03fe54aca3ac51b0337838ab`) also completed the lifecycle
+(adding `AccountServiceFindByCustomerIdTest.java`), so the flow is not a
+one-off. Other attempts failed closed in Analyze on generation-harness
+rejections — `array_bounds`, `schema_validation`, and `output_token_limit`
+under the approved DeepSeek Flash configuration — and EnMaaS was entering a
+maintenance window during the final attempts, which further degraded model
+availability. None of those failures produced partial or applied output.
+Remaining follow-ups when work resumes: merge-or-reject decision on MR 2
+(human review), moving the ignored local deployment config into a tracked
+lab profile, and the CVE-scenario sequence (driver-type oracle derivation,
+evidence-level objective, Inkling 2 Small) on top of the now-proven binding.
 
 Generation-enabled Helm attempts exposed and fixed two startup gates: the
 optional quality-approval ConfigMap item is now conditionally rendered, and Job
@@ -537,19 +640,19 @@ workers, and separate restricted execution/model egress. Different supported
 scenarios may require replacing the single active profile configuration and
 redeploying the disposable ATG service.
 
-Before a live request, consult the Git-ignored local approval record at
-`.kilo/local-context.md`. It records the active-development approval for EnMaaS
+Before a live request, consult the ignored local approval record (kept
+outside the repository). It records the active-development approval for EnMaaS
 DeepSeek Flash, the endpoint/model, and the generation policy's hard per-phase
 request/token/time limits. Reuse that scope for the supported FLPATH-5195
 scenarios without asking again. Do not exceed the limits, fall back to another
 provider, or parallelize scenario calls. Request new approval only for a
 different endpoint/model, higher budget, or work outside the recorded scope.
-The pinned-input direct-Job flow completed for `creditcheck`, but the OpenShift
-demo/target gate remains open because the run was not bound to TSSC's actual
-checkout. Retain the bundle as non-target flow evidence; do not advance the
-paused Inkling run. The separate Tekton backend remains unproven for full
-generation/execution and is not a prerequisite for the first TSSC consumer
-demo.
+The `creditcheck` direct-Job run consumed the profile's pinned inputs and is
+recorded as non-target flow evidence only; the later wiring validation DID
+bind ATG to the TSSC checkout via the request-carried revision (see the
+checkpoint). Retain both bundles; do not advance the paused Inkling run. The
+separate Tekton backend remains unproven for full generation/execution and is
+not a prerequisite for the first TSSC consumer demo.
 
 ## Validation
 
@@ -574,13 +677,14 @@ demo.
   cleanup flag without upgrading `false` to success. `kubectl kustomize` and
   server-side dry-runs pass. The `atg-api-caller` Secret was provisioned in
   `tssc-app-ci` from the authorized lab token, and the opt-in Pipeline,
-  TriggerTemplate, and `/generate-tests-atg` EventListener are applied. No
-  TSSC PipelineRun has been made. The consumer's hardcoded revision
-  `01a18a1b40e151ffcc1d7bef86bf335f87999750` is not evidence of target identity;
-  its checkout guard only compares against that same configured value. The
-  current tests do not bind the live GitLab origin/commit/tree into ATG. Dynamic
-  source input and execution against the verified checkout require separate
-  contract work.
+  TriggerTemplate, and `/generate-tests-atg` EventListener are applied. The
+  first comment-triggered PipelineRun then validated the full handoff
+  end to end (see the GitLab end-to-end validation checkpoint): the consumer
+  bound the request to the actual GitLab checkout revision, ATG ran the full
+  lifecycle against it, and the digest-verified test-only patch reached an
+  issue-linked MR. The consumer's configured revision remains a deployment
+  default, not evidence of target identity; the request-carried revision is
+  the binding the run and manifest verify.
 - **TSSC acceptance:** Choose a new issue IID or authorize a second MR for
   existing issue 7 (legacy run `agentic-test-generation-unit-issue-vkwjq`
   already opened MR 1). First bind the actual clone origin, commit, and tree to

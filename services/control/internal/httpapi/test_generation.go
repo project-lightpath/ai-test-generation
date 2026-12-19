@@ -23,6 +23,7 @@ type TestGenerationConfig struct {
 	BearerToken            string
 	RepositoryURL          string
 	PinnedRevision         string
+	RequestPinnedSource    bool
 	DefaultBaseBranch      string
 	Subdirectory           string
 	ProfileID              string
@@ -60,6 +61,7 @@ type TestGenerationAPI struct {
 
 type StartTestGenerationRequest struct {
 	BaseBranch            string                          `json:"base_branch,omitempty"`
+	Revision              string                          `json:"revision,omitempty"`
 	IssueIID              string                          `json:"issue_iid,omitempty"`
 	Subdirectory          string                          `json:"subdirectory,omitempty"`
 	VerifyCommit          bool                            `json:"verify_commit,omitempty"`
@@ -156,6 +158,9 @@ func (a *TestGenerationAPI) Ready() bool {
 	if p := a.Config.AdmissionPrincipal; p != (testgenflow.AdmissionPrincipal{}) && (!p.Valid() || a.Config.InputMode != testgenflow.InputModeModelGeneration) {
 		return false
 	}
+	if a.Config.RequestPinnedSource && a.Config.InputMode != testgenflow.InputModeModelGeneration {
+		return false
+	}
 	request := testgenflow.Request{
 		RepositoryURL:  a.Config.RepositoryURL,
 		Revision:       a.Config.PinnedRevision,
@@ -237,6 +242,16 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 		CompletionMode:      a.Config.CompletionMode,
 		InputArtifactDigest: input.InputArtifactDigest,
 	}
+	if a.Config.RequestPinnedSource {
+		if input.Revision == "" {
+			writeTestGenerationError(w, http.StatusBadRequest, "revision_required")
+			return
+		}
+		request.Revision = input.Revision
+	} else if input.Revision != "" {
+		writeTestGenerationError(w, http.StatusBadRequest, "unsupported_revision_option")
+		return
+	}
 	if a.Config.InputMode == testgenflow.InputModeModelGeneration {
 		if input.InputArtifactDigest != "" || input.VerifyCommit || baseBranch != a.Config.DefaultBaseBranch || subdirectory != a.Config.Subdirectory {
 			writeTestGenerationError(w, http.StatusBadRequest, "unsupported_model_generation_options")
@@ -244,7 +259,7 @@ func (a *TestGenerationAPI) createRun(w http.ResponseWriter, r *http.Request) {
 		}
 		objective := input.Objective
 		if principal := a.Config.AdmissionPrincipal; principal.Valid() {
-			if input.CanonicalObjective == nil || input.Objective != "" || input.IssueIID != "" {
+			if input.CanonicalObjective == nil || input.Objective != "" {
 				writeTestGenerationError(w, http.StatusBadRequest, "canonical_objective_required")
 				return
 			}

@@ -13,6 +13,13 @@ Use GitOps for shared environments. Keep credentials in approved secret referenc
 
 ## Standalone ATG Lab
 
+The controller manages its own worker Jobs directly (the `kubeengine`
+backend): each execution and generation worker is a Kubernetes Job the
+controller creates, observes, seals, and reclaims via a TTL. This is the
+deployed backend; the `internal/provider/tekton` package is a separate
+portability track and is not selected. The TSSC demo's Tekton pipelines
+orchestrate the consumer side and call this controller over HTTP.
+
 The `standalone-atg` chart installs the controller Deployment and Service,
 namespace-scoped Job/PVC/NetworkPolicy permissions, TokenReview and
 SubjectAccessReview permissions, and separate controller/worker service
@@ -73,6 +80,17 @@ and execution workers. The model Secret is mounted only into generation Jobs.
 PostgreSQL and S3 remain BYOI dependencies; the chart creates neither. A
 profile-bound quality approval file is optional and enables the same approved
 differential quality projection as the local path.
+When `testGeneration.requestPinnedSource=true` and the target repository is
+served over TLS with a private CA, set `testGeneration.sourceCAConfigMap` to a
+ConfigMap with a `ca.crt` key: the execution worker mounts it read-only and
+points `GIT_SSL_CAINFO` at it. The mount is mandatory once the value is set —
+a missing or misnamed ConfigMap leaves worker Pods in `ContainerCreating`
+until the mount resolves.
+Worker pods are reclaimed automatically: finished Jobs are deleted
+(`workers.ttlSeconds` after completion, one hour by default), so test runs
+do not accumulate dead pods. Sealed evidence lives in the artifact store,
+not in the reclaimed pods.
+
 The lab's `testGeneration.executionCPURequest` and
 `testGeneration.generationCPURequest` values affect Kubernetes scheduling
 requests only; worker CPU limits remain bound to the selected profile/policy.

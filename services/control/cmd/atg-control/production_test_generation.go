@@ -60,6 +60,9 @@ type productionTestGenerationConfig struct {
 	workerNodeSelector   map[string]string
 	executionPIDsLimit   int
 	generationPIDsLimit  int
+	requestPinnedSource  bool
+	sourceCAConfigMap    string
+	workerTTLSeconds     int32
 }
 
 func loadProductionTestGenerationConfig(getenv func(string) string) (productionTestGenerationConfig, error) {
@@ -152,6 +155,30 @@ func loadProductionTestGenerationConfig(getenv func(string) string) (productionT
 	if err != nil || kubejob.ValidatePreparationEgress(config.generationEgress) != nil {
 		return productionTestGenerationConfig{}, errors.New("test-generation model egress must be explicit and restricted")
 	}
+	switch getenv("ATG_TESTGEN_REQUEST_PINNED_SOURCE") {
+	case "":
+		config.requestPinnedSource = false
+	case "true":
+		config.requestPinnedSource = true
+	default:
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_REQUEST_PINNED_SOURCE must be \"true\" when set")
+	}
+	config.sourceCAConfigMap = getenv("ATG_TESTGEN_SOURCE_CA_CONFIG_MAP")
+	if config.sourceCAConfigMap != "" && !kubernetesName.MatchString(config.sourceCAConfigMap) {
+		return productionTestGenerationConfig{}, errors.New("ATG_TESTGEN_SOURCE_CA_CONFIG_MAP must be a Kubernetes config map name")
+	}
+	switch raw := strings.TrimSpace(getenv("ATG_WORKER_TTL_SECONDS")); raw {
+	case "":
+		// Default: finished worker Jobs are reclaimed after one hour so test
+		// runs do not accumulate dead pods; 0 disables the TTL explicitly.
+		config.workerTTLSeconds = 3600
+	default:
+		parsed, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || parsed < 0 || (parsed > 0 && parsed < 60) {
+			return productionTestGenerationConfig{}, errors.New("ATG_WORKER_TTL_SECONDS must be zero or at least 60")
+		}
+		config.workerTTLSeconds = int32(parsed)
+	}
 	return config, nil
 }
 
@@ -180,15 +207,20 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		RESTConfig: connection, Client: kubeClient, Namespace: getenv("ATG_NAMESPACE"), ServiceAccount: config.executionService,
 		Image: config.executionImage, WorkerLabel: profile.WorkerRecipe, RequiredSCC: getenv("ATG_REQUIRED_SCC"),
 		Egress: config.executionEgress, PodPIDsLimit: profile.Sandbox.PIDs,
-		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
-		MaxMemory: fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
+		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector, SourceCAConfigMap: config.sourceCAConfigMap,
+		WorkerTTLSeconds: config.workerTTLSeconds,
+		MaxMemory:        fmt.Sprintf("%dMi", profile.Sandbox.MemoryMiB), MaxCPU: strconv.Itoa(profile.Sandbox.CPUs), CPURequest: config.executionCPURequest,
 		MaxWork: fmt.Sprintf("%dMi", profile.Sandbox.WorkspaceMiB), MaxTemp: fmt.Sprintf("%dMi", profile.Sandbox.TemporaryMiB),
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes Maven worker: %w", err)
 	}
+	if config.requestPinnedSource && profile.ExecutionPair != nil {
+		return nil, nil, "", errors.New("request-pinned source requires a single-revision execution profile")
+	}
 	worker, err := localworker.New(localworker.Config{
 		Engine: "kubernetes", Runner: mavenRunner.Run, Image: config.executionImage, Profile: profile, Artifacts: objects,
+		RequestPinnedSource: config.requestPinnedSource,
 	})
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure test-generation execution worker: %w", err)
@@ -202,6 +234,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 		Egress: config.generationEgress, ModelCredentialSecret: config.generationCredential, ModelCredentialKey: config.generationKey,
 		PIDLimitMode: config.pidLimitMode, NodeSelector: config.workerNodeSelector,
 		PodPIDsLimit: config.generationPIDsLimit, MaxMemory: "1Gi", MaxCPU: "1", CPURequest: config.generationCPURequest, MaxWork: "64Mi", MaxTemp: "16Mi",
+		WorkerTTLSeconds: config.workerTTLSeconds,
 	}, nil)
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes generation worker: %w", err)
@@ -209,7 +242,7 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	generation, err := agentworker.New(agentworker.Config{
 		Runner: generationRunner.Run, Image: config.generationImage, OutputAdapterID: profile.GenerationAdapter,
 		Policy: policy, PhaseOutput: phaseAdapter, Artifacts: objects, SourceEvidence: worker.RunEvidence,
-		CredentialMounted: true, AllowModelCalls: true,
+		CredentialMounted: true, AllowModelCalls: true, RequestPinnedSource: config.requestPinnedSource,
 	})
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("configure Kubernetes model worker: %w", err)
@@ -245,7 +278,8 @@ func newProductionTestGeneration(ctx context.Context, getenv func(string) string
 	}
 	apiConfig := httpapi.TestGenerationConfig{
 		BearerToken: config.bearerToken, RepositoryURL: profile.RepositoryURL, PinnedRevision: profile.Commit,
-		DefaultBaseBranch: getenv("ATG_TESTGEN_BASE_BRANCH"), Subdirectory: profile.Subdirectory,
+		RequestPinnedSource: config.requestPinnedSource,
+		DefaultBaseBranch:   getenv("ATG_TESTGEN_BASE_BRANCH"), Subdirectory: profile.Subdirectory,
 		ProfileID: profile.ID, ProfileVersion: profile.Version, ProfileDigest: worker.ProfileDigest(),
 		MaxAttempts: config.maxAttempts, InputMode: testgenflow.InputModeModelGeneration,
 		CompletionMode: testgenflow.CompletionModePatchOnly, GenerationPolicyDigest: generation.PolicyDigest(),

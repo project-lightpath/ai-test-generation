@@ -162,6 +162,39 @@ func TestSourceEvidenceRejectsWrongSourceProfileAndMissingArtifacts(t *testing.T
 	}
 }
 
+func TestRequestPinnedSourceBindsRequestRevision(t *testing.T) {
+	w, _, r, s := fixture(t)
+	w.requestPinned = true
+	requestCommit := strings.Repeat("e", 40)
+	refs, err := w.sourceEvidence(context.Background(), r.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e localworker.Evidence
+	if err := json.Unmarshal(s.data[refs[0]], &e); err != nil {
+		t.Fatal(err)
+	}
+	e.SourceCommit = requestCommit
+	e.Artifacts["source-identity"] = retain(t, s, []byte(requestCommit+"\n"+strings.Repeat("b", 40)+"\n"))
+	ref := retain(t, s, e)
+	w.sourceEvidence = func(context.Context, string) ([]string, error) { return []string{ref}, nil }
+	r.ResolvedCommit = requestCommit
+	r.Request.Revision = requestCommit
+	src, err := w.source(context.Background(), r)
+	if err != nil || src.Commit != requestCommit || src.RepositoryURL != r.Request.RepositoryURL || src.ComparisonMode != "single_revision" || !src.FindingBinding {
+		t.Fatalf("request-pinned source = %#v %v", src, err)
+	}
+	r.Request.RepositoryURL = "https://other.example.invalid/source.git"
+	if _, err := w.source(context.Background(), r); err == nil {
+		t.Fatal("request-pinned source accepted a request outside the profile origin")
+	}
+	r.Request.RepositoryURL = src.RepositoryURL
+	r.ResolvedCommit = strings.Repeat("f", 40)
+	if _, err := w.source(context.Background(), r); err == nil {
+		t.Fatal("request-pinned source accepted a resolved commit that differs from the request revision")
+	}
+}
+
 func TestPolicyStrictDecodeAndBounds(t *testing.T) {
 	p, err := DecodePolicy([]byte(fixturePolicy))
 	if err != nil {

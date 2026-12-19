@@ -333,7 +333,7 @@ func (w *Worker) receipt(ctx context.Context, state containerState, input string
 	if err = strictJSON(content, &e); err != nil {
 		return e, "", err
 	}
-	if e.SchemaVersion != "1" || e.WorkerID != state.ID || e.InputDigest != input || e.ProfileDigest != w.ProfileDigest() || e.ImageID != state.Image || !w.validSubjectEvidence(e) || (len(e.Artifacts) == 0 && !e.Partial) {
+	if e.SchemaVersion != "1" || e.WorkerID != state.ID || e.InputDigest != input || e.ProfileDigest != w.ProfileDigest() || e.ImageID != state.Image || !w.validSubjectEvidence(e, w.subjectFromState(state)) || (len(e.Artifacts) == 0 && !e.Partial) {
 		return e, "", fmt.Errorf("retained worker receipt identity mismatch")
 	}
 	for _, digest := range e.Artifacts {
@@ -424,24 +424,22 @@ func (w *Worker) ConfirmOperations(ctx context.Context, runID string, keys []str
 	return nil
 }
 
-// validSubjectEvidence binds retained evidence to the profile's immutable
-// subject set: single-subject profiles pin the profile commit with no subject
-// name; pair profiles require a named subject matching its pinned commit.
-func (w *Worker) validSubjectEvidence(e Evidence) bool {
-	if w.profile.ExecutionPair == nil {
-		return e.Subject == "" && e.SourceCommit == w.profile.Commit
-	}
-	switch e.Subject {
-	case "base":
-		return e.SourceCommit == w.profile.ExecutionPair.BaseCommit
-	case "candidate":
-		return e.SourceCommit == w.profile.ExecutionPair.CandidateCommit
-	}
-	return false
+// validSubjectEvidence binds retained evidence to the immutable subject the
+// container was created for. The subject is carried on the container labels at
+// creation time, so request-pinned subjects bind exactly like profile-pinned
+// ones: the name and commit must match the receipt.
+func (w *Worker) validSubjectEvidence(e Evidence, subject executionSubject) bool {
+	return e.Subject == subject.name && e.SourceCommit == subject.commit
 }
 
-// subjectFromState reconstructs a container's execution subject from its label.
+// subjectFromState reconstructs a container's execution subject from its
+// labels. The commit label is authoritative; the profile-derived fallback
+// covers containers created before the label existed.
 func (w *Worker) subjectFromState(state containerState) executionSubject {
+	commit := state.Config.Labels["io.lightpath.atg.subject.commit"]
+	if commit != "" && commitSHAPattern.MatchString(commit) {
+		return executionSubject{name: state.Config.Labels["io.lightpath.atg.subject"], commit: commit}
+	}
 	if w.profile.ExecutionPair != nil {
 		switch state.Config.Labels["io.lightpath.atg.subject"] {
 		case "base":

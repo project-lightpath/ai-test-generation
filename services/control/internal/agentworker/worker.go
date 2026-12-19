@@ -24,17 +24,18 @@ import (
 var ErrExternalOperationsDisabled = errors.New("generation external operations are disabled")
 
 type Config struct {
-	Engine            string
-	Runner            workerengine.Runner
-	Image             string
-	OutputAdapterID   string
-	Policy            Policy
-	PhaseOutput       PhaseOutputCodec
-	Artifacts         artifact.Store
-	SourceEvidence    func(context.Context, string) ([]string, error)
-	CredentialFile    string
-	CredentialMounted bool
-	AllowModelCalls   bool
+	Engine              string
+	Runner              workerengine.Runner
+	Image               string
+	OutputAdapterID     string
+	Policy              Policy
+	PhaseOutput         PhaseOutputCodec
+	Artifacts           artifact.Store
+	SourceEvidence      func(context.Context, string) ([]string, error)
+	CredentialFile      string
+	CredentialMounted   bool
+	AllowModelCalls     bool
+	RequestPinnedSource bool
 }
 
 type Worker struct {
@@ -49,6 +50,7 @@ type Worker struct {
 	credentialFile               string
 	credentialMounted            bool
 	allowModelCalls              bool
+	requestPinned                bool
 	secrets                      []string
 	operationGate                chan struct{}
 }
@@ -88,7 +90,7 @@ func New(c Config) (*Worker, error) {
 	if c.CredentialMounted && c.CredentialFile != "" || !c.CredentialMounted && c.CredentialFile == "" {
 		return nil, errors.New("generation credential source configuration is inconsistent")
 	}
-	return &Worker{exec: runner, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, credentialMounted: c.CredentialMounted, allowModelCalls: c.AllowModelCalls, operationGate: make(chan struct{}, 1)}, nil
+	return &Worker{exec: runner, image: c.Image, outputAdapterID: c.OutputAdapterID, policy: p, phaseOutput: c.PhaseOutput, store: c.Artifacts, sourceEvidence: c.SourceEvidence, credentialFile: c.CredentialFile, credentialMounted: c.CredentialMounted, allowModelCalls: c.AllowModelCalls, requestPinned: c.RequestPinnedSource, operationGate: make(chan struct{}, 1)}, nil
 }
 
 func (w *Worker) allowed() error {
@@ -158,7 +160,7 @@ func (w *Worker) task(ctx context.Context, r StageRequest) (Task, []byte, error)
 		if p.ref == "" {
 			continue
 		}
-		e, prior, output, err := w.loadEvidence(ctx, p.ref)
+		e, prior, output, err := w.loadEvidence(ctx, p.ref, x.Request.Revision)
 		if err != nil || e.Partial || output.Status != "completed" || prior.RunID != t.RunID || prior.Phase != p.phase || prior.ProfileDigest != t.ProfileDigest || prior.PolicyDigest != t.PolicyDigest || prior.Source.Commit != t.Source.Commit || prior.Source.TreeID != t.Source.TreeID || prior.Source.ArtifactRef != t.Source.ArtifactRef || (p.phase != "code" && prior.Source.ComparisonMode != t.Source.ComparisonMode) || prior.Objective != t.Objective || !bytes.Equal(prior.ContextInput, t.ContextInput) || (p.phase != "code" && prior.Attempt != t.Attempt) || (p.phase == "code" && prior.Attempt >= t.Attempt) {
 			return Task{}, nil, fmt.Errorf("prior generation artifact identity mismatch")
 		}

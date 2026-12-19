@@ -188,18 +188,21 @@ func (w *Worker) collect(ctx context.Context, s containerState, t Task, taskRaw 
 	return StageResult{ArtifactRef: ref, Status: e.Status, AnalysisOutcome: e.AnalysisOutcome, Diagnostic: e.Diagnostic, Retryable: e.Retryable, DiagnosticDetails: e.DiagnosticDetails}, err
 }
 
-func (w *Worker) loadEvidence(ctx context.Context, ref string) (Evidence, Task, Result, error) {
-	return w.loadEvidenceDepth(ctx, ref, 0)
+func (w *Worker) loadEvidence(ctx context.Context, ref string, expectedCommit string) (Evidence, Task, Result, error) {
+	return w.loadEvidenceDepth(ctx, ref, 0, expectedCommit)
 }
 
 // ReadPhaseOutput returns independently revalidated retained phase evidence.
 // Profile adapters interpret Result.Output; it is never an approval by itself.
+// The ref alone does not carry the run's request revision, so the positive
+// request-revision re-anchor is unavailable here; the retained task remains
+// bound by its input digest and the profile/repository checks.
 func (w *Worker) ReadPhaseOutput(ctx context.Context, ref string) (RetainedPhaseOutput, error) {
 	var retained RetainedPhaseOutput
 	if err := w.allowed(); err != nil {
 		return retained, err
 	}
-	e, t, r, err := w.loadEvidence(ctx, ref)
+	e, t, r, err := w.loadEvidence(ctx, ref, "")
 	if err != nil {
 		return retained, err
 	}
@@ -219,7 +222,7 @@ func (w *Worker) ReadPhaseOutput(ctx context.Context, ref string) (RetainedPhase
 	return retained, nil
 }
 
-func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (Evidence, Task, Result, error) {
+func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int, expectedCommit string) (Evidence, Task, Result, error) {
 	var e Evidence
 	var t Task
 	var r Result
@@ -259,10 +262,10 @@ func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (
 	if strictJSON(taskRaw, &t) != nil || digestBytes(taskRaw) != e.InputDigest || t.JobID != e.JobID || t.RunID != e.RunID || t.Phase != e.Phase || t.PolicyDigest != e.PolicyDigest || t.Model != w.policy.Model || t.Harness != w.policy.Harness || t.Limits != w.policy.Limits {
 		return e, t, r, fmt.Errorf("retained task binding mismatch")
 	}
-	if err = w.validateTaskSource(ctx, t); err != nil {
+	if err = w.validateTaskSource(ctx, t, expectedCommit); err != nil {
 		return e, t, r, err
 	}
-	if err = w.validateTaskPriors(ctx, t, depth); err != nil {
+	if err = w.validateTaskPriors(ctx, t, depth, expectedCommit); err != nil {
 		return e, t, r, err
 	}
 	if e.Partial {
@@ -295,7 +298,7 @@ func (w *Worker) loadEvidenceDepth(ctx context.Context, ref string, depth int) (
 	return e, t, r, nil
 }
 
-func (w *Worker) validateTaskPriors(ctx context.Context, t Task, depth int) error {
+func (w *Worker) validateTaskPriors(ctx context.Context, t Task, depth int, expectedCommit string) error {
 	if (t.Phase == "analyze" && (t.Prior.AnalysisRef != "" || t.Prior.PlanRef != "" || len(t.Prior.Analysis) > 0 || len(t.Prior.Plan) > 0)) || (t.Phase == "plan" && (t.Prior.AnalysisRef == "" || t.Prior.PlanRef != "" || len(t.Prior.Plan) > 0)) || (t.Phase == "code" && (t.Prior.AnalysisRef == "" || t.Prior.PlanRef == "")) {
 		return fmt.Errorf("retained phase prior inventory mismatch")
 	}
@@ -306,7 +309,7 @@ func (w *Worker) validateTaskPriors(ctx context.Context, t Task, depth int) erro
 		if prior.ref == "" {
 			continue
 		}
-		e, p, r, err := w.loadEvidenceDepth(ctx, prior.ref, depth+1)
+		e, p, r, err := w.loadEvidenceDepth(ctx, prior.ref, depth+1, expectedCommit)
 		if err != nil || e.Partial || r.Status != "completed" || p.Phase != prior.phase || p.RunID != t.RunID || p.Attempt != t.Attempt || p.ProfileDigest != t.ProfileDigest || p.Objective != t.Objective {
 			return fmt.Errorf("retained prior artifact binding mismatch")
 		}
@@ -345,12 +348,15 @@ func samePriorOutput(phase string, embedded, referenced []byte) bool {
 	return strictJSON(embedded, &embeddedOutput) == nil && strictJSON(referenced, &referencedOutput) == nil && reflect.DeepEqual(embeddedOutput, referencedOutput)
 }
 
-func (w *Worker) validateTaskSource(ctx context.Context, t Task) error {
+func (w *Worker) validateTaskSource(ctx context.Context, t Task, expectedCommit string) error {
 	if t.SchemaVersion != "1" || (t.Phase != "analyze" && t.Phase != "plan" && t.Phase != "code") || t.Attempt < 1 || t.Attempt > 100 || !text(t.Objective) || !commitPattern.MatchString(t.Source.Commit) || !commitPattern.MatchString(t.Source.TreeID) || !digestPattern.MatchString(t.ProfileDigest) || len(t.Source.Files) < 1 || len(t.Source.Files) > 128 {
 		return fmt.Errorf("invalid retained generation task")
 	}
 	p, _, err := w.sourceProfile(ctx, t.ProfileDigest)
-	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || p.Commit != t.Source.Commit || (t.Source.ComparisonMode != "" && t.Source.ComparisonMode != profileComparisonMode(p)) || (t.Source.FindingBinding && t.Source.ComparisonMode != "single_revision") {
+	if expectedCommit != "" && t.Source.Commit != expectedCommit {
+		return fmt.Errorf("retained source differs from the run's request revision")
+	}
+	if err != nil || p.RepositoryURL != t.Source.RepositoryURL || (!w.requestPinned && p.Commit != t.Source.Commit) || (t.Source.ComparisonMode != "" && t.Source.ComparisonMode != profileComparisonMode(p)) || (t.Source.FindingBinding && t.Source.ComparisonMode != "single_revision") {
 		return fmt.Errorf("retained source/profile binding mismatch")
 	}
 	archive, err := w.get(ctx, t.Source.ArtifactRef, maxArchiveBytes)
@@ -386,7 +392,7 @@ func (w *Worker) receipt(ctx context.Context, s containerState, input string) (E
 		return Evidence{}, "", fmt.Errorf("missing unambiguous generation receipt")
 	}
 	ref := strings.TrimPrefix(line, receiptMarker)
-	e, _, _, err := w.loadEvidence(ctx, ref)
+	e, _, _, err := w.loadEvidence(ctx, ref, "")
 	if err != nil || e.WorkerID != s.ID || e.InputDigest != input || !w.owns(s, e.RunID, input, e.Phase) {
 		return Evidence{}, "", fmt.Errorf("generation receipt identity mismatch")
 	}
@@ -493,7 +499,7 @@ func (w *Worker) cancelContainer(ctx context.Context, s containerState, runID st
 	t := Task{RunID: runID, JobID: ""}
 	result, err := w.collect(ctx, s, t, nil, partial)
 	if err == nil {
-		retained, _, _, loadErr := w.loadEvidence(ctx, result.ArtifactRef)
+		retained, _, _, loadErr := w.loadEvidence(ctx, result.ArtifactRef, "")
 		if loadErr != nil {
 			err = loadErr
 		} else {
