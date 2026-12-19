@@ -79,6 +79,11 @@ ConfigMap with a `ca.crt` key: the execution worker mounts it read-only and
 points `GIT_SSL_CAINFO` at it. The mount is mandatory once the value is set —
 a missing or misnamed ConfigMap leaves worker Pods in `ContainerCreating`
 until the mount resolves.
+Worker pods are reclaimed automatically: finished Jobs are deleted
+(`workers.ttlSeconds` after completion, one hour by default), so test runs
+do not accumulate dead pods. Sealed evidence lives in the artifact store,
+not in the reclaimed pods.
+
 The lab's `testGeneration.executionCPURequest` and
 `testGeneration.generationCPURequest` values affect Kubernetes scheduling
 requests only; worker CPU limits remain bound to the selected profile/policy.
